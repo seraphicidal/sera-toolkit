@@ -98,8 +98,4 @@ object HealthModel {
         HealthLight.RED -> if (state.failures >= FAILURES_BEFORE_DOWN) "Not reachable" else "Not working"
         HealthLight.UNKNOWN -> "Checking"
     }
-
-    fun summarizeHealth(state: HealthState): String {
-        return "Service status: ${headlineHealth(state).lowercase()}"
-    }
 }

@@ -1,7 +1,6 @@
 package dev.sera.toolkit.domain
 
 import dev.sera.toolkit.model.DownloadOption
-import dev.sera.toolkit.model.JobState
 import dev.sera.toolkit.model.MediaKind
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -9,8 +8,6 @@ import kotlin.math.roundToLong
 
 object Formatters {
     private val units = listOf("B", "KB", "MB", "GB", "TB")
-
-    val PIPELINE_STEPS = listOf("Resolving", "Downloading", "Transcoding", "Tagging", "Done")
 
     fun formatBytes(bytes: Long?): String {
         if (bytes == null || bytes < 0L) return ""
@@ -150,41 +147,10 @@ object Formatters {
         return badges
     }
 
-    private val doneTextPattern = Regex("\\bdone\\b|\\bcomplete|\\bfinished\\b")
-    private val tagTextPattern = Regex("tag|metadata|embed|packag|finaliz|zip|archiv")
-    private val transcodeTextPattern = Regex("transcod|convert|merg|mux|trim|ffmpeg|re-encod")
-    private val downloadTextPattern = Regex("download|fetch|receiv|stream|upload")
-
-    fun resolvePipelineStepIndex(state: JobState, step: String?): Int {
-        val text = (step ?: "").lowercase()
-        return when {
-            state == JobState.READY || doneTextPattern.containsMatchIn(text) -> 4
-            state == JobState.PACKAGING ||
-                state == JobState.FINALIZING ||
-                tagTextPattern.containsMatchIn(text) -> 3
-            state == JobState.MERGING ||
-                state == JobState.CONVERTING ||
-                transcodeTextPattern.containsMatchIn(text) -> 2
-            state == JobState.DOWNLOADING || downloadTextPattern.containsMatchIn(text) -> 1
-            else -> 0
-        }
-    }
-
     fun isSafeDownloadPath(path: String?): Boolean {
         if (path.isNullOrBlank() || path.length > 2_048) return false
         if (!path.startsWith("/api/") || path.startsWith("//")) return false
         if (path.contains('\\') || path.contains("..") || path.contains('@')) return false
         return path.none { it.code < 0x20 || it.code == 0x7f }
-    }
-
-    fun mediaKindFromFilename(name: String): MediaKind? {
-        val lower = name.lowercase()
-        return when {
-            Regex("\\.(mp4|webm|mov|mkv)$").containsMatchIn(lower) -> MediaKind.VIDEO
-            Regex("\\.(mp3|m4a|aac|opus|ogg|wav|flac)$").containsMatchIn(lower) -> MediaKind.AUDIO
-            Regex("\\.(jpg|jpeg|png|webp|gif|avif)$").containsMatchIn(lower) -> MediaKind.IMAGE
-            Regex("\\.(pdf|zip|tar|7z|apk|epub|iso|dmg|exe|bin)$").containsMatchIn(lower) -> MediaKind.FILE
-            else -> null
-        }
     }
 }

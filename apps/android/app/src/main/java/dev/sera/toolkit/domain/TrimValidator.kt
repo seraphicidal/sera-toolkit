@@ -133,19 +133,4 @@ object TrimValidator {
             "End"
         }
     }
-
-    fun trimSuffix(range: TrimRange, durationSeconds: Double? = null): String {
-        fun part(seconds: Long): String {
-            val h = seconds / 3600L
-            val m = (seconds % 3600L) / 60L
-            val s = seconds % 60L
-            return if (h > 0L) {
-                "${h}h${m.toString().padStart(2, '0')}m${s.toString().padStart(2, '0')}s"
-            } else {
-                "${m}m${s.toString().padStart(2, '0')}s"
-            }
-        }
-        val endSeconds = range.end ?: durationSeconds?.roundToLong()
-        return "-trim-${part(range.start)}${if (endSeconds != null) "-${part(endSeconds)}" else "-end"}"
-    }
 }

@@ -33,7 +33,6 @@ data class UserSettings(
     val serverUrl: String = DEFAULT_SERVER_URL,
     val themePreference: ThemePreference = ThemePreference.SYSTEM,
     val preferredKind: MediaKind? = null,
-    val autoSaveToDevice: Boolean = true,
     val quickDownload: Boolean = false,
     val wifiOnly: Boolean = false,
     val notificationsPrompted: Boolean = false,
@@ -51,7 +50,6 @@ class SeraPreferences(private val context: Context) {
         val SERVER_URL = stringPreferencesKey("sera_server_url")
         val THEME = stringPreferencesKey("sera_theme")
         val PREFERRED_KIND = stringPreferencesKey("sera_preferred_kind")
-        val AUTO_SAVE = booleanPreferencesKey("sera_auto_save")
         val QUICK_DOWNLOAD = booleanPreferencesKey("sera_quick_download")
         val WIFI_ONLY = booleanPreferencesKey("sera_wifi_only")
         val NOTIFICATIONS_PROMPTED = booleanPreferencesKey("sera_notifications_prompted")
@@ -71,7 +69,6 @@ class SeraPreferences(private val context: Context) {
             "file" -> MediaKind.FILE
             else -> null
         }
-        val autoSave = prefs[Keys.AUTO_SAVE] ?: true
         val quickDownload = prefs[Keys.QUICK_DOWNLOAD] ?: false
         val wifiOnly = prefs[Keys.WIFI_ONLY] ?: false
         val notificationsPrompted = prefs[Keys.NOTIFICATIONS_PROMPTED] ?: false
@@ -79,7 +76,6 @@ class SeraPreferences(private val context: Context) {
             serverUrl = serverUrl,
             themePreference = theme,
             preferredKind = kind,
-            autoSaveToDevice = autoSave,
             quickDownload = quickDownload,
             wifiOnly = wifiOnly,
             notificationsPrompted = notificationsPrompted,
@@ -135,12 +131,6 @@ class SeraPreferences(private val context: Context) {
             } else {
                 prefs[Keys.PREFERRED_KIND] = value
             }
-        }
-    }
-
-    suspend fun setAutoSaveToDevice(enabled: Boolean) {
-        context.seraDataStore.edit { prefs ->
-            prefs[Keys.AUTO_SAVE] = enabled
         }
     }
 
