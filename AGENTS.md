@@ -8,7 +8,7 @@ SERA.toolkit is a universal media toolkit for resolving, downloading, trimming, 
 - **Backend (`@sera/api`, `@sera/worker`, `@sera/extractor`, `@sera/engine`, `@sera/contracts`)**: Fastify `^5.12.8`, BullMQ `6.3.11`, `ioredis` `6.0.0`, Zod `^4.6.7`, `undici` `^8.12.4`, `cheerio` `1.2.0`, `yazl` `3.3.1`, `pino` `10.4.0`.
 - **Web (`@sera/web`)**: Next.js `16.4.5` (App Router, `output: 'standalone'`), React `19.3.0`, Tailwind CSS `4.3.3`.
 - **Media Binaries**: Pinned in `scripts/tools.manifest.json`: `yt-dlp` `2026.10.26`, `ffmpeg`/`ffprobe` `n8.1.3-32-g760d10603e`, optional `gallery-dl`.
-- **Android (`apps/android`)**: Kotlin `2.0.21`, AGP `8.7.3`, Jetpack Compose BOM `2024.12.01`, Navigation Compose `2.8.5`, WorkManager `2.10.0`, OkHttp `4.12.0`, DataStore `1.1.1`, Coil `2.7.0`, Media3 `1.5.1`.
+- **Android (`apps/android`)**: Kotlin `2.0.21`, AGP `8.7.3`, Jetpack Compose BOM `2024.12.01`, Navigation Compose `2.8.5`, WorkManager `2.10.0`, OkHttp `4.12.0`, DataStore `1.1.1`, Coil `2.7.0`.
 
 ## Commands (unverified; inspect `package.json` / `.github/workflows/ci.yml`)
 
@@ -18,7 +18,7 @@ SERA.toolkit is a universal media toolkit for resolving, downloading, trimming, 
 - **Build**: `npm run build` (all workspaces) | `npm run build:node` (extractor subset)
 - **Test**: `npm test` (`vitest run`) | `npm run test:watch` | `npm run test:coverage`
 - **Format, Lint, Typecheck, Verify**: `npm run format` / `npm run format:fix`, `npm run lint` / `npm run lint:fix`, `npm run typecheck`, `npm run verify` (all 5 checks)
-- **Live / Integration Checks**: `node scripts/smoke-live.mjs`, `npm run check:providers`, `npm run check:split`, `npm run check:node`, `npm run update-providers`
+- **Live / Integration Checks**: `npm run smoke`, `node scripts/smoke-live.mjs`, `npm run check:providers`, `npm run check:split`, `npm run check:node`, `npm run update-providers`
 - **Android app checks (verified in `apps/android`)**: `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug` (Windows: `.\gradlew.bat :app:testDebugUnitTest --rerun :app:lintDebug :app:assembleDebug --stacktrace`)
 - **Deploy**: `docker compose up -d` (`docker-compose.yml` or `docker-compose.standalone.yml`), or on a fresh Linux VPS `sudo bash deploy/provision.sh` (`deploy/docker-compose.oracle.yml` + `deploy/Caddyfile` + systemd timers)
 
@@ -43,7 +43,7 @@ SERA.toolkit is a universal media toolkit for resolving, downloading, trimming, 
 - `apps/web` never talks to Redis or `yt-dlp`; its Next.js Route Handlers (`apps/web/src/app/api/[...path]/route.ts`, `health/route.ts`, `ready/route.ts`) proxy requests at runtime to `SERA_API_URL` (`@sera/api`).
 - `apps/api` and `apps/worker` share one Docker image (`docker/api.Dockerfile`), Redis (`SERA_REDIS_URL`), and the `media:/data` volume (`SERA_DATA_DIR`).
 - `apps/extractor` connects only to `apps/api` over HTTPS via `/internal/extraction/*`; `apps/worker` dispatches remote tasks to `apps/api` via `RemoteOverHttp`.
-- `apps/android` connects directly to `apps/api` endpoints (`/health`, `/api/info`, `/api/media/*`, `/api/jobs/*`, `/api/legal/report`) and opens `/legal/*` pages on the configured server.
+- `apps/android` connects directly to `apps/api` endpoints (`/health`, `/api/info`, `/api/media/*`, `/api/jobs/*`) and opens `/legal/*` pages on the configured server.
 
 ## Entry Points & Where to Start
 
