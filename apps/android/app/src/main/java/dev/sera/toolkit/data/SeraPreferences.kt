@@ -13,6 +13,7 @@ import dev.sera.toolkit.domain.HistoryModel
 import dev.sera.toolkit.model.MediaKind
 import dev.sera.toolkit.model.SeraJson
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
@@ -80,20 +81,24 @@ class SeraPreferences(private val context: Context) {
             wifiOnly = wifiOnly,
             notificationsPrompted = notificationsPrompted,
         )
-    }
+    }.distinctUntilChanged()
 
-    val history: Flow<List<HistoryEntry>> = context.seraDataStore.data.map { prefs ->
-        val raw = prefs[Keys.HISTORY] ?: return@map emptyList()
-        try {
-            json.decodeFromString<List<HistoryEntry>>(raw).take(HistoryModel.HISTORY_LIMIT)
-        } catch (_: Exception) {
-            emptyList()
+    val history: Flow<List<HistoryEntry>> = context.seraDataStore.data
+        .map { prefs -> prefs[Keys.HISTORY] }
+        .distinctUntilChanged()
+        .map { raw ->
+            if (raw == null) return@map emptyList()
+            try {
+                json.decodeFromString<List<HistoryEntry>>(raw).take(HistoryModel.HISTORY_LIMIT)
+            } catch (_: Exception) {
+                emptyList()
+            }
         }
-    }
 
-    val downloadTasks: Flow<List<DownloadTaskRecord>> = context.seraDataStore.data.map { prefs ->
-        decodeTasks(prefs[Keys.DOWNLOAD_TASKS])
-    }
+    val downloadTasks: Flow<List<DownloadTaskRecord>> = context.seraDataStore.data
+        .map { prefs -> prefs[Keys.DOWNLOAD_TASKS] }
+        .distinctUntilChanged()
+        .map { raw -> decodeTasks(raw) }
 
     suspend fun currentSettings(): UserSettings = settings.first()
 
