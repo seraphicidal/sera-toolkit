@@ -24,7 +24,7 @@ function sourceLabel(url: string): string {
 
 export function ImportClient() {
   const router = useRouter();
-  const [phase, setPhase] = useState<Phase>('waiting');
+  const [phase, setPhase] = useState<Phase>('idle');
   const [info, setInfo] = useState<MediaInfo>();
   const [error, setError] = useState<JobError>();
   const [savedRequest, setSavedRequest] = useState<ImportRequest>();
@@ -116,7 +116,6 @@ export function ImportClient() {
       return () => abortRef.current?.abort();
     }
 
-    setPhase('idle');
     return () => abortRef.current?.abort();
   }, [runImport]);
 
@@ -172,7 +171,7 @@ export function ImportClient() {
 
 function HowItWorks() {
   return (
-    <section className="animate-fade-up mx-auto flex w-full max-w-[34rem] flex-1 flex-col justify-center gap-5 py-10 sm:py-12">
+    <section className="mx-auto flex w-full max-w-[34rem] flex-1 flex-col justify-center gap-5 py-10 sm:py-12">
       <h1 className="text-lg font-medium text-[var(--color-ink)]">Import from Instagram</h1>
       <p className="text-[0.9375rem] leading-relaxed text-[var(--color-ink-muted)]">
         Instagram serves photos only to a signed-in browser, so SERA cannot fetch them for you from
