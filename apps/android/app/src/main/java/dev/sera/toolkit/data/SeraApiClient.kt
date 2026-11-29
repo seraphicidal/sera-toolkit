@@ -55,10 +55,12 @@ class SeraApiClient(
     private val pollIntervalMs: Long = POLL_INTERVAL_MS,
     private val maxRateLimitRetries: Int = DEFAULT_RATE_LIMIT_RETRIES,
 ) {
-    private val sseClient: OkHttpClient = httpClient.newBuilder()
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .retryOnConnectionFailure(false)
-        .build()
+    private val sseClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
 
     private val json = SeraJson
 

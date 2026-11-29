@@ -408,10 +408,12 @@ class DeviceDownloadManager(
                 ) == PackageManager.PERMISSION_GRANTED
         }
 
+        private val INVALID_FILENAME_CHARS = Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]")
+
         fun sanitizeFilename(raw: String): String {
             val cleaned = raw
                 .trim()
-                .replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_")
+                .replace(INVALID_FILENAME_CHARS, "_")
                 .trimStart('.')
                 .trimEnd('.', ' ')
             if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {

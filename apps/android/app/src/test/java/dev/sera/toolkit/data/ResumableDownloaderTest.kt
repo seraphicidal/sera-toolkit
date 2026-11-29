@@ -1,5 +1,7 @@
 package dev.sera.toolkit.data
 
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
@@ -8,10 +10,13 @@ import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.File
 import java.io.RandomAccessFile
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
 
 class ResumableDownloaderTest {
     private lateinit var server: MockWebServer
@@ -127,5 +132,41 @@ class ResumableDownloaderTest {
             caught = t
         }
         assertEquals(DownloadExpiredException::class.java, caught?.javaClass)
+    }
+
+    @Test(timeout = 15_000)
+    fun streamsMultiChunkPayloadWithoutPerChunkDispatcherSwitches() = runBlocking {
+        val dispatches = AtomicInteger(0)
+        val countingDispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                dispatches.incrementAndGet()
+                block.run()
+            }
+        }
+        val countedDownloader = ResumableDownloader(
+            httpClient = OkHttpClient.Builder().followRedirects(false).build(),
+            ioDispatcher = countingDispatcher,
+            sleeper = {},
+            maxResumeAttempts = 1,
+        )
+        val payload = ByteArray(512 * 1024) { idx -> (idx % 251).toByte() }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(Buffer().write(payload))
+                .setHeader("Content-Length", payload.size),
+        )
+
+        val written = RandomAccessFile(tempFile, "rw").use { raf ->
+            countedDownloader.downloadToSink(
+                url = server.url("/api/jobs/0123456789abcdef/download").toString(),
+                sink = FileChannelSink(raf.channel),
+                expectedSizeBytes = payload.size.toLong(),
+            )
+        }
+
+        assertEquals(payload.size.toLong(), written)
+        assertArrayEquals(payload, tempFile.readBytes())
+        assertTrue("Expected <= 2 IO dispatches, got ${dispatches.get()}", dispatches.get() <= 2)
     }
 }

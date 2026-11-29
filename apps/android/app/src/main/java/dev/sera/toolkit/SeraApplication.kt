@@ -10,25 +10,11 @@ import dev.sera.toolkit.data.SeraPreferences
 import dev.sera.toolkit.worker.DownloadCoordinator
 
 class SeraApplication : Application(), ImageLoaderFactory {
-    lateinit var preferences: SeraPreferences
-        private set
-    lateinit var apiClient: SeraApiClient
-        private set
-    lateinit var downloadManager: DeviceDownloadManager
-        private set
-    lateinit var downloadCoordinator: DownloadCoordinator
-        private set
-    lateinit var updateChecker: GitHubUpdateChecker
-        private set
-
-    override fun onCreate() {
-        super.onCreate()
-        preferences = SeraPreferences(this)
-        apiClient = SeraApiClient()
-        downloadManager = DeviceDownloadManager(this, apiClient.httpClient)
-        downloadCoordinator = DownloadCoordinator(this, preferences, apiClient)
-        updateChecker = GitHubUpdateChecker(apiClient.httpClient)
-    }
+    val preferences: SeraPreferences by lazy { SeraPreferences(this) }
+    val apiClient: SeraApiClient by lazy { SeraApiClient() }
+    val downloadManager: DeviceDownloadManager by lazy { DeviceDownloadManager(this, apiClient.httpClient) }
+    val downloadCoordinator: DownloadCoordinator by lazy { DownloadCoordinator(this, preferences, apiClient) }
+    val updateChecker: GitHubUpdateChecker by lazy { GitHubUpdateChecker(apiClient.httpClient) }
 
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)
