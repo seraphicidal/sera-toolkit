@@ -83,7 +83,6 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import dev.sera.toolkit.data.DeviceDownloadManager
-import dev.sera.toolkit.data.DownloadTaskStatus
 import dev.sera.toolkit.domain.Formatters
 import dev.sera.toolkit.domain.HealthLight
 import dev.sera.toolkit.domain.HealthModel
@@ -217,18 +216,7 @@ private fun MainAppShell(
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: AppDestination.HOME.route
 
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val tasks by viewModel.tasks.collectAsStateWithLifecycle()
-    val history by viewModel.history.collectAsStateWithLifecycle()
-    val healthState by viewModel.healthState.collectAsStateWithLifecycle()
-    val serviceInfo by viewModel.serviceInfo.collectAsStateWithLifecycle()
-    val homeState by viewModel.homeState.collectAsStateWithLifecycle()
-    val connectionTestState by viewModel.connectionTestState.collectAsStateWithLifecycle()
-    val updateCheckState by viewModel.updateCheckState.collectAsStateWithLifecycle()
-
-    val activeDownloadCount = remember(tasks) {
-        tasks.count { it.status == DownloadTaskStatus.RUNNING || it.status == DownloadTaskStatus.QUEUED }
-    }
+    val activeDownloadCount by viewModel.activeDownloadCount.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var showHealthDialog by remember { mutableStateOf(false) }
@@ -245,7 +233,7 @@ private fun MainAppShell(
     fun runWithDownloadPermissions(action: () -> Unit) {
         val needed = buildList {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                !settings.notificationsPrompted &&
+                !viewModel.settings.value.notificationsPrompted &&
                 !DeviceDownloadManager.canPostNotifications(context)
             ) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
@@ -300,9 +288,11 @@ private fun MainAppShell(
     }
 
     if (showHealthDialog) {
+        val dialogHealthState by viewModel.healthState.collectAsStateWithLifecycle()
+        val dialogServiceInfo by viewModel.serviceInfo.collectAsStateWithLifecycle()
         ServerStatusDialog(
-            healthState = healthState,
-            serviceInfo = serviceInfo,
+            healthState = dialogHealthState,
+            serviceInfo = dialogServiceInfo,
             onRefresh = { viewModel.refreshServerStatus() },
             onDismiss = { showHealthDialog = false },
         )
@@ -324,8 +314,9 @@ private fun MainAppShell(
                     )
                 },
                 actions = {
+                    val topBarHealthState by viewModel.healthState.collectAsStateWithLifecycle()
                     ServerStatusPill(
-                        healthState = healthState,
+                        healthState = topBarHealthState,
                         onClick = { showHealthDialog = true },
                     )
                 },
@@ -345,6 +336,9 @@ private fun MainAppShell(
             modifier = contentModifier.fillMaxSize(),
         ) {
             composable(AppDestination.HOME.route) {
+                val homeState by viewModel.homeState.collectAsStateWithLifecycle()
+                val settings by viewModel.settings.collectAsStateWithLifecycle()
+                val serviceInfo by viewModel.serviceInfo.collectAsStateWithLifecycle()
                 HomeScreen(
                     state = homeState,
                     serverUrl = settings.serverUrl,
@@ -376,6 +370,8 @@ private fun MainAppShell(
                 )
             }
             composable(AppDestination.DOWNLOADS.route) {
+                val tasks by viewModel.tasks.collectAsStateWithLifecycle()
+                val history by viewModel.history.collectAsStateWithLifecycle()
                 DownloadsScreen(
                     tasks = tasks,
                     history = history,
@@ -391,6 +387,8 @@ private fun MainAppShell(
                 )
             }
             composable(AppDestination.SETTINGS.route) {
+                val settings by viewModel.settings.collectAsStateWithLifecycle()
+                val connectionTestState by viewModel.connectionTestState.collectAsStateWithLifecycle()
                 SettingsScreen(
                     settings = settings,
                     connectionTestState = connectionTestState,
@@ -404,6 +402,8 @@ private fun MainAppShell(
                 )
             }
             composable(AppDestination.ABOUT.route) {
+                val settings by viewModel.settings.collectAsStateWithLifecycle()
+                val updateCheckState by viewModel.updateCheckState.collectAsStateWithLifecycle()
                 AboutScreen(
                     serverUrl = settings.serverUrl,
                     updateCheckState = updateCheckState,
