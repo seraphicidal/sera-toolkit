@@ -1,15 +1,22 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
 import type { ImportRequest, JobError, MediaInfo } from '@sera/contracts/types';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { ApiError, importMedia } from '@/lib/api';
 import { readImportFragment } from '@/lib/import-handshake';
 import { BookmarkletLink } from './bookmarklet-link';
-import { Downloader } from './downloader';
-import { ErrorPanel, type ErrorAction } from './error-panel';
+import type { ErrorAction } from './error-panel';
 import { SpinnerIcon } from './icons';
+
+const Downloader = dynamic(() => import('./downloader').then((mod) => mod.Downloader), {
+  ssr: false,
+});
+const ErrorPanel = dynamic(() => import('./error-panel').then((mod) => mod.ErrorPanel), {
+  ssr: false,
+});
 
 type Phase = 'waiting' | 'ready' | 'error' | 'idle';
 
