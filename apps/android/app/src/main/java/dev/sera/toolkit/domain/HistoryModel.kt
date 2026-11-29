@@ -48,25 +48,6 @@ object HistoryModel {
         }
     }
 
-    fun isExpired(entry: HistoryEntry, nowMillis: Long = System.currentTimeMillis()): Boolean {
-        return try {
-            val expires = Instant.parse(entry.expiresAt).toEpochMilli()
-            expires <= nowMillis
-        } catch (_: Exception) {
-            true
-        }
-    }
-
-    fun minutesUntilExpiry(expiresAt: String, nowMillis: Long = System.currentTimeMillis()): Int {
-        return try {
-            val expires = Instant.parse(expiresAt).toEpochMilli()
-            val diff = expires - nowMillis
-            if (diff <= 0L) 0 else kotlin.math.round(diff / 60_000.0).toInt()
-        } catch (_: Exception) {
-            0
-        }
-    }
-
     fun timeAgo(iso: String, nowMillis: Long = System.currentTimeMillis()): String {
         val then = try {
             Instant.parse(iso).toEpochMilli()

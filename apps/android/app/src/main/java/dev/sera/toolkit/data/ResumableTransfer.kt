@@ -240,7 +240,7 @@ class ResumableDownloader(
         totalBytes: Long,
         onBytesWritten: (Long) -> Unit,
         onProgress: suspend (TransferProgress) -> Unit,
-    ): Long {
+    ): Long = withContext(ioDispatcher) {
         var bytesWritten = startOffset
         var lastNotifyAt = 0L
         val sessionStartAt = nowMillis()
@@ -251,9 +251,9 @@ class ResumableDownloader(
             val buffer = ByteArray(BUFFER_SIZE)
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val read = withContext(ioDispatcher) { input.read(buffer) }
+                val read = input.read(buffer)
                 if (read == -1) break
-                withContext(ioDispatcher) { sink.write(buffer, read) }
+                sink.write(buffer, read)
                 bytesWritten += read
                 onBytesWritten(bytesWritten)
                 sessionBytes += read
@@ -293,7 +293,7 @@ class ResumableDownloader(
         } finally {
             runCatching { input.close() }
         }
-        return bytesWritten
+        bytesWritten
     }
 
     private data class ContentRangeInfo(

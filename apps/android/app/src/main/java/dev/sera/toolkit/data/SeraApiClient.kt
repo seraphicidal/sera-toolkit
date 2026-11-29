@@ -5,13 +5,10 @@ import dev.sera.toolkit.model.ApiErrorBody
 import dev.sera.toolkit.model.CreateJobRequest
 import dev.sera.toolkit.model.ErrorCodes
 import dev.sera.toolkit.model.HealthReport
-import dev.sera.toolkit.model.ImportRequest
 import dev.sera.toolkit.model.Job
 import dev.sera.toolkit.model.JobError
 import dev.sera.toolkit.model.JobProgress
 import dev.sera.toolkit.model.JobState
-import dev.sera.toolkit.model.LegalReportRequest
-import dev.sera.toolkit.model.LegalReportResponse
 import dev.sera.toolkit.model.MediaInfo
 import dev.sera.toolkit.model.ResolveRequest
 import dev.sera.toolkit.model.SeraJson
@@ -58,10 +55,12 @@ class SeraApiClient(
     private val pollIntervalMs: Long = POLL_INTERVAL_MS,
     private val maxRateLimitRetries: Int = DEFAULT_RATE_LIMIT_RETRIES,
 ) {
-    private val sseClient: OkHttpClient = httpClient.newBuilder()
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .retryOnConnectionFailure(false)
-        .build()
+    private val sseClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
 
     private val json = SeraJson
 
@@ -88,15 +87,6 @@ class SeraApiClient(
         val body = json.encodeToString(ResolveRequest(url = url)).toRequestBody(jsonMediaType)
         val request = Request.Builder()
             .url("${normalizeBaseUrl(baseUrl)}/api/media/info")
-            .post(body)
-            .build()
-        return executeJson(request)
-    }
-
-    suspend fun importMedia(baseUrl: String, importRequest: ImportRequest): MediaInfo {
-        val body = json.encodeToString(importRequest).toRequestBody(jsonMediaType)
-        val request = Request.Builder()
-            .url("${normalizeBaseUrl(baseUrl)}/api/media/import")
             .post(body)
             .build()
         return executeJson(request)
@@ -136,18 +126,6 @@ class SeraApiClient(
                 false
             }
         }
-    }
-
-    suspend fun submitLegalReport(
-        baseUrl: String,
-        reportRequest: LegalReportRequest,
-    ): LegalReportResponse {
-        val body = json.encodeToString(reportRequest).toRequestBody(jsonMediaType)
-        val request = Request.Builder()
-            .url("${normalizeBaseUrl(baseUrl)}/api/legal/report")
-            .post(body)
-            .build()
-        return executeJson(request)
     }
 
     fun observeJob(

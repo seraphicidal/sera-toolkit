@@ -76,24 +76,28 @@ export default async function RootLayout({ children }: { readonly children: Reac
             >
               <Link
                 href="/legal/terms"
+                prefetch={false}
                 className="rounded-md transition-colors hover:text-[var(--color-ink-muted)]"
               >
                 Terms
               </Link>
               <Link
                 href="/legal/privacy"
+                prefetch={false}
                 className="rounded-md transition-colors hover:text-[var(--color-ink-muted)]"
               >
                 Privacy
               </Link>
               <Link
                 href="/legal/notice"
+                prefetch={false}
                 className="rounded-md transition-colors hover:text-[var(--color-ink-muted)]"
               >
                 Legal Notice
               </Link>
               <Link
                 href="/legal/report"
+                prefetch={false}
                 className="rounded-md transition-colors hover:text-[var(--color-ink-muted)]"
               >
                 Report Abuse
@@ -103,6 +107,7 @@ export default async function RootLayout({ children }: { readonly children: Reac
               </span>
               <Link
                 href="/about"
+                prefetch={false}
                 className="rounded-md transition-colors hover:text-[var(--color-ink-muted)]"
               >
                 About

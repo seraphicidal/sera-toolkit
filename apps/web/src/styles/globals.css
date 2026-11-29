@@ -155,6 +155,12 @@
   }
 }
 
+@media (display-mode: standalone) {
+  .standalone-hidden {
+    display: none;
+  }
+}
+
 @keyframes sera-fade-up {
   from {
     opacity: 0;

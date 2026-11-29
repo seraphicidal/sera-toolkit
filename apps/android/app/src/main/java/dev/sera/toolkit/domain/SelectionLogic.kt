@@ -8,8 +8,6 @@ import dev.sera.toolkit.model.SUBTITLE_EMBED_CONTAINERS
 import dev.sera.toolkit.model.SubtitleFormat
 import dev.sera.toolkit.model.SubtitleRequest
 import dev.sera.toolkit.model.SubtitleTrack
-import kotlin.math.max
-import kotlin.math.min
 
 data class ResolvedSelection(
     val optionIds: List<String>,
@@ -170,18 +168,6 @@ object SelectionLogic {
             next.add(item.id)
         }
         return next
-    }
-
-    fun selectItemRange(
-        items: List<MediaItem>,
-        fromIndex: Int,
-        toIndex: Int,
-        maxItems: Int? = null,
-    ): Set<String> {
-        val start = min(fromIndex, toIndex)
-        val end = max(fromIndex, toIndex)
-        val inRange = items.filter { it.index in start..end }
-        return selectItemsUpToMax(inRange, maxItems)
     }
 
     fun subtitleChoices(item: MediaItem?, option: DownloadOption?): SubtitleChoices? {

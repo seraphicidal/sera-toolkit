@@ -109,16 +109,16 @@ export function BookmarkletLink() {
         </label>
       )}
 
-      {source && (
-        <details className="text-[0.75rem] text-[var(--color-ink-faint)]">
-          <summary className="cursor-pointer transition-colors select-none hover:text-[var(--color-ink-muted)]">
-            What this runs: it fetches only Instagram, and evaluates nothing
-          </summary>
+      <details className="text-[0.75rem] text-[var(--color-ink-faint)]">
+        <summary className="cursor-pointer transition-colors select-none hover:text-[var(--color-ink-muted)]">
+          What this runs: it fetches only Instagram, and evaluates nothing
+        </summary>
+        {source && (
           <pre className="mt-2 max-h-72 overflow-auto rounded-lg border border-[var(--color-line)] bg-[var(--color-canvas)] p-3 text-[0.6875rem] leading-relaxed text-[var(--color-ink-muted)]">
             <code>{source}</code>
           </pre>
-        </details>
-      )}
+        )}
+      </details>
     </div>
   );
 }

@@ -1,15 +1,22 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
 import type { ImportRequest, JobError, MediaInfo } from '@sera/contracts/types';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { ApiError, importMedia } from '@/lib/api';
 import { readImportFragment } from '@/lib/import-handshake';
 import { BookmarkletLink } from './bookmarklet-link';
-import { Downloader } from './downloader';
-import { ErrorPanel, type ErrorAction } from './error-panel';
+import type { ErrorAction } from './error-panel';
 import { SpinnerIcon } from './icons';
+
+const Downloader = dynamic(() => import('./downloader').then((mod) => mod.Downloader), {
+  ssr: false,
+});
+const ErrorPanel = dynamic(() => import('./error-panel').then((mod) => mod.ErrorPanel), {
+  ssr: false,
+});
 
 type Phase = 'waiting' | 'ready' | 'error' | 'idle';
 
@@ -24,7 +31,7 @@ function sourceLabel(url: string): string {
 
 export function ImportClient() {
   const router = useRouter();
-  const [phase, setPhase] = useState<Phase>('waiting');
+  const [phase, setPhase] = useState<Phase>('idle');
   const [info, setInfo] = useState<MediaInfo>();
   const [error, setError] = useState<JobError>();
   const [savedRequest, setSavedRequest] = useState<ImportRequest>();
@@ -116,7 +123,6 @@ export function ImportClient() {
       return () => abortRef.current?.abort();
     }
 
-    setPhase('idle');
     return () => abortRef.current?.abort();
   }, [runImport]);
 
@@ -172,7 +178,7 @@ export function ImportClient() {
 
 function HowItWorks() {
   return (
-    <section className="animate-fade-up mx-auto flex w-full max-w-[34rem] flex-1 flex-col justify-center gap-5 py-10 sm:py-12">
+    <section className="mx-auto flex w-full max-w-[34rem] flex-1 flex-col justify-center gap-5 py-10 sm:py-12">
       <h1 className="text-lg font-medium text-[var(--color-ink)]">Import from Instagram</h1>
       <p className="text-[0.9375rem] leading-relaxed text-[var(--color-ink-muted)]">
         Instagram serves photos only to a signed-in browser, so SERA cannot fetch them for you from

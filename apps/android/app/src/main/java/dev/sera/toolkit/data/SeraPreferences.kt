@@ -13,6 +13,7 @@ import dev.sera.toolkit.domain.HistoryModel
 import dev.sera.toolkit.model.MediaKind
 import dev.sera.toolkit.model.SeraJson
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
@@ -33,7 +34,6 @@ data class UserSettings(
     val serverUrl: String = DEFAULT_SERVER_URL,
     val themePreference: ThemePreference = ThemePreference.SYSTEM,
     val preferredKind: MediaKind? = null,
-    val autoSaveToDevice: Boolean = true,
     val quickDownload: Boolean = false,
     val wifiOnly: Boolean = false,
     val notificationsPrompted: Boolean = false,
@@ -51,7 +51,6 @@ class SeraPreferences(private val context: Context) {
         val SERVER_URL = stringPreferencesKey("sera_server_url")
         val THEME = stringPreferencesKey("sera_theme")
         val PREFERRED_KIND = stringPreferencesKey("sera_preferred_kind")
-        val AUTO_SAVE = booleanPreferencesKey("sera_auto_save")
         val QUICK_DOWNLOAD = booleanPreferencesKey("sera_quick_download")
         val WIFI_ONLY = booleanPreferencesKey("sera_wifi_only")
         val NOTIFICATIONS_PROMPTED = booleanPreferencesKey("sera_notifications_prompted")
@@ -71,7 +70,6 @@ class SeraPreferences(private val context: Context) {
             "file" -> MediaKind.FILE
             else -> null
         }
-        val autoSave = prefs[Keys.AUTO_SAVE] ?: true
         val quickDownload = prefs[Keys.QUICK_DOWNLOAD] ?: false
         val wifiOnly = prefs[Keys.WIFI_ONLY] ?: false
         val notificationsPrompted = prefs[Keys.NOTIFICATIONS_PROMPTED] ?: false
@@ -79,25 +77,28 @@ class SeraPreferences(private val context: Context) {
             serverUrl = serverUrl,
             themePreference = theme,
             preferredKind = kind,
-            autoSaveToDevice = autoSave,
             quickDownload = quickDownload,
             wifiOnly = wifiOnly,
             notificationsPrompted = notificationsPrompted,
         )
-    }
+    }.distinctUntilChanged()
 
-    val history: Flow<List<HistoryEntry>> = context.seraDataStore.data.map { prefs ->
-        val raw = prefs[Keys.HISTORY] ?: return@map emptyList()
-        try {
-            json.decodeFromString<List<HistoryEntry>>(raw).take(HistoryModel.HISTORY_LIMIT)
-        } catch (_: Exception) {
-            emptyList()
+    val history: Flow<List<HistoryEntry>> = context.seraDataStore.data
+        .map { prefs -> prefs[Keys.HISTORY] }
+        .distinctUntilChanged()
+        .map { raw ->
+            if (raw == null) return@map emptyList()
+            try {
+                json.decodeFromString<List<HistoryEntry>>(raw).take(HistoryModel.HISTORY_LIMIT)
+            } catch (_: Exception) {
+                emptyList()
+            }
         }
-    }
 
-    val downloadTasks: Flow<List<DownloadTaskRecord>> = context.seraDataStore.data.map { prefs ->
-        decodeTasks(prefs[Keys.DOWNLOAD_TASKS])
-    }
+    val downloadTasks: Flow<List<DownloadTaskRecord>> = context.seraDataStore.data
+        .map { prefs -> prefs[Keys.DOWNLOAD_TASKS] }
+        .distinctUntilChanged()
+        .map { raw -> decodeTasks(raw) }
 
     suspend fun currentSettings(): UserSettings = settings.first()
 
@@ -135,12 +136,6 @@ class SeraPreferences(private val context: Context) {
             } else {
                 prefs[Keys.PREFERRED_KIND] = value
             }
-        }
-    }
-
-    suspend fun setAutoSaveToDevice(enabled: Boolean) {
-        context.seraDataStore.edit { prefs ->
-            prefs[Keys.AUTO_SAVE] = enabled
         }
     }
 

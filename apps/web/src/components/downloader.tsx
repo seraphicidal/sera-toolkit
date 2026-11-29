@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import type {
   Job,
@@ -29,14 +30,27 @@ import {
   type SubtitleChoices,
 } from '@/lib/subtitles';
 import { endPlaceholder, summarizeTrim, type TrimSummary } from '@/lib/trim';
-import { ActiveJobPanel } from './active-job-panel';
 import { DownloadIcon } from './icons';
-import { ErrorPanel, type ErrorAction } from './error-panel';
-import { FormatPicker } from './format-picker';
-import { ItemPicker } from './item-picker';
-import { MediaPreview } from './media-preview';
+import type { ErrorAction } from './error-panel';
 import { RecentDownloads } from './recent-downloads';
 import { MAX_BATCH_URLS, UrlForm } from './url-form';
+
+const ActiveJobPanel = dynamic(
+  () => import('./active-job-panel').then((mod) => mod.ActiveJobPanel),
+  { ssr: false },
+);
+const ErrorPanel = dynamic(() => import('./error-panel').then((mod) => mod.ErrorPanel), {
+  ssr: false,
+});
+const FormatPicker = dynamic(() => import('./format-picker').then((mod) => mod.FormatPicker), {
+  ssr: false,
+});
+const ItemPicker = dynamic(() => import('./item-picker').then((mod) => mod.ItemPicker), {
+  ssr: false,
+});
+const MediaPreview = dynamic(() => import('./media-preview').then((mod) => mod.MediaPreview), {
+  ssr: false,
+});
 
 type Phase = 'idle' | 'analyzing' | 'ready' | 'submitting' | 'running' | 'done';
 type BatchItemStatus = 'pending' | 'ready' | 'done' | 'failed';

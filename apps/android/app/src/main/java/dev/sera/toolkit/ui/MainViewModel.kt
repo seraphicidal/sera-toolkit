@@ -7,6 +7,7 @@ import dev.sera.toolkit.BuildConfig
 import dev.sera.toolkit.R
 import dev.sera.toolkit.SeraApplication
 import dev.sera.toolkit.data.DownloadTaskRecord
+import dev.sera.toolkit.data.DownloadTaskStatus
 import dev.sera.toolkit.data.SeraApiClient
 import dev.sera.toolkit.data.SeraApiException
 import dev.sera.toolkit.data.ThemePreference
@@ -160,7 +161,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val preferences = app.preferences
     private val apiClient = app.apiClient
     private val downloadCoordinator = app.downloadCoordinator
-    private val updateChecker = app.updateChecker
+    private val updateChecker get() = app.updateChecker
 
     val settings: StateFlow<UserSettings> = preferences.settings.stateIn(
         scope = viewModelScope,
@@ -173,6 +174,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = emptyList(),
     )
+
+    val activeDownloadCount: StateFlow<Int> = tasks
+        .map { list ->
+            list.count {
+                it.status == DownloadTaskStatus.RUNNING || it.status == DownloadTaskStatus.QUEUED
+            }
+        }
+        .distinctUntilChanged()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = 0,
+        )
 
     val history: StateFlow<List<HistoryEntry>> = preferences.history.stateIn(
         scope = viewModelScope,
