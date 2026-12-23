@@ -497,6 +497,10 @@ export const claimSchema = z.object({
 
 export const claimBodySchema = claimSchema;
 
+export const disconnectSchema = z.object({
+  nodeId: z.string().min(1).max(64),
+});
+
 export const dispatchSchema = z.object({
   kind: remoteTaskKindSchema,
   url: httpUrlSchema,

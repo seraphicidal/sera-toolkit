@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   claimSchema,
+  disconnectSchema,
   dispatchSchema,
   failedSchema,
   progressSchema,
@@ -386,7 +387,8 @@ export function registerExtractionNodeRoutes(
         return reply;
       }
 
-      const task = await extractionNodes.claim(
+      const wasHealthy = extractionNodes.isNodeHealthy(nodeId);
+      const claimPromise = extractionNodes.claim(
         nodeId,
         providers,
         capacity,
@@ -403,6 +405,8 @@ export function registerExtractionNodeRoutes(
         },
         request.signal,
       );
+      if (!wasHealthy) engine.resetHealthCache();
+      const task = await claimPromise;
       const manifestHash = await updates.currentManifestHash().catch((err: unknown) => {
         logger.warn({ err }, 'failed to resolve extraction manifest hash');
         return undefined;
@@ -410,6 +414,29 @@ export function registerExtractionNodeRoutes(
       if (manifestHash) void reply.header('x-sera-manifest-hash', manifestHash);
       if (!task) return reply.status(204).send();
       return reply.send(task);
+    });
+
+    app.post('/internal/extraction/disconnect', nodeRateLimit, async (request, reply) => {
+      const auth = authenticateNode(request, reply);
+      if (!auth) return reply;
+
+      const parsed = disconnectSchema.safeParse(request.body);
+      if (!parsed.success) {
+        throw seraError('VALIDATION_ERROR', {
+          message: 'Malformed disconnect.',
+          detail: 'node: bad disconnect body',
+        });
+      }
+
+      const { nodeId } = parsed.data;
+      if (!auth.isLegacy && auth.nodeId !== nodeId) {
+        void reply.status(403).send(apiError('FORBIDDEN', 'Forbidden.'));
+        return reply;
+      }
+
+      const disconnected = extractionNodes.unregister(nodeId);
+      if (disconnected) engine.resetHealthCache();
+      return reply.send({ disconnected });
     });
 
     app.post<{ Params: { taskId: string } }>(

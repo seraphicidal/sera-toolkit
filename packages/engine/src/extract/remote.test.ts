@@ -755,4 +755,50 @@ describe('primary over backup scheduling and failover', () => {
     nodes.completeResolve(liveTask!.id, media);
     await expect(dispatched).resolves.toMatchObject({ title: 'A video' });
   });
+
+  it('hands off immediately to backup without waiting for primary grace when primary unregisters', async () => {
+    const nodes = new ExtractionNodeRegistry(silentLogger(), 5000, 5000, 1000, 5000, 5000);
+    nodes.register('pc', ['*'], 1, 'residential', [], { role: 'primary' });
+
+    const phoneWaiting = nodes.claim('phone', ['*'], 1, 2000, 'residential', [], {
+      role: 'backup',
+    });
+    const started = Date.now();
+    const dispatched = nodes.dispatch({ kind: 'resolve', url: media.url, providerId: 'youtube' });
+
+    await wait(30);
+    expect(nodes.unregister('pc')).toBe(true);
+    expect(nodes.isNodeHealthy('pc')).toBe(false);
+
+    const task = await phoneWaiting;
+    expect(task).toBeDefined();
+    expect(Date.now() - started).toBeLessThan(1000);
+
+    nodes.completeResolve(task!.id, media);
+    await expect(dispatched).resolves.toMatchObject({ title: 'A video' });
+  });
+
+  it('requeues an in-flight task immediately to the surviving node when the claiming node unregisters', async () => {
+    const nodes = new ExtractionNodeRegistry(silentLogger(), 5000, 5000, 5000, 5000, 5000);
+    const dispatched = nodes.dispatch({ kind: 'resolve', url: media.url, providerId: 'youtube' });
+
+    const phoneTask = await nodes.claim('phone', ['*'], 1, 500, 'residential', [], {
+      role: 'backup',
+    });
+    expect(phoneTask).toBeDefined();
+
+    const pcWaiting = nodes.claim('laptop', ['*'], 1, 2000, 'residential', [], {
+      role: 'primary',
+    });
+    const started = Date.now();
+    expect(nodes.unregister('phone')).toBe(true);
+
+    const laptopTask = await pcWaiting;
+    expect(laptopTask).toBeDefined();
+    expect(laptopTask!.id).not.toBe(phoneTask!.id);
+    expect(Date.now() - started).toBeLessThan(1000);
+
+    nodes.completeResolve(laptopTask!.id, media);
+    await expect(dispatched).resolves.toMatchObject({ title: 'A video' });
+  });
 });

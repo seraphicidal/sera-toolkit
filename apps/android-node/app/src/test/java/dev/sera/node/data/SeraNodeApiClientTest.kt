@@ -423,4 +423,21 @@ class SeraNodeApiClientTest {
         assertEquals("bytes 10-19/20", resumeReq.getHeader("Content-Range"))
         assertEquals("abcdefghij", resumeReq.body.readUtf8())
     }
+
+    @Test
+    fun disconnectPostsNodeIdAndIgnoresUnsupportedServer() = runTest {
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"disconnected":true}"""))
+        server.enqueue(MockResponse().setResponseCode(404))
+
+        client.disconnect(baseUrl, "tok_123", "phone-backup")
+        val okReq = server.takeRequest()
+        assertEquals("POST", okReq.method)
+        assertEquals("/internal/extraction/disconnect", okReq.path)
+        assertEquals("Bearer tok_123", okReq.getHeader("Authorization"))
+        assertEquals("""{"nodeId":"phone-backup"}""", okReq.body.readUtf8())
+
+        client.disconnect(baseUrl, "tok_123", "phone-backup")
+        val fallbackReq = server.takeRequest()
+        assertEquals("/internal/extraction/disconnect", fallbackReq.path)
+    }
 }

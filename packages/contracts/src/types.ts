@@ -483,6 +483,10 @@ export interface ExtractionNodeClaim {
   readonly ffmpegVersion?: string;
 }
 
+export interface ExtractionNodeDisconnect {
+  readonly nodeId: string;
+}
+
 export interface ExtractionNodeDispatch {
   readonly kind: RemoteTaskKind;
   readonly url: string;

@@ -170,6 +170,7 @@ class NonRetryableUploadError extends Error {
 const CLAIM_TIMEOUT_MS = 60_000;
 
 const REQUEST_TIMEOUT_MS = 30_000;
+const DISCONNECT_TIMEOUT_MS = 3_000;
 const UPLOAD_TIMEOUT_MS = 10 * 60_000;
 const MAX_UPLOAD_ATTEMPTS = 3;
 const UPLOAD_RETRY_BASE_MS = 1_000;
@@ -255,34 +256,51 @@ export class ExtractionNode {
       'extraction node started',
     );
 
-    while (!this.stopping) {
-      try {
-        const task = await this.claim();
-        backoff = ERROR_BACKOFF_MS;
-        authFailures = 0;
-        if (!task || this.stopping) continue;
-        await this.handle(task);
-      } catch (error) {
-        if (this.stopping) break;
-        if (error instanceof FatalAuthError) {
-          authFailures += 1;
-          this.logger.error(
-            { err: error.message, authFailures, maxAuthFailures: MAX_AUTH_FAILURES },
-            'extraction node token rejected by API',
+    try {
+      while (!this.stopping) {
+        try {
+          const task = await this.claim();
+          backoff = ERROR_BACKOFF_MS;
+          authFailures = 0;
+          if (!task || this.stopping) continue;
+          await this.handle(task);
+        } catch (error) {
+          if (this.stopping) break;
+          if (error instanceof FatalAuthError) {
+            authFailures += 1;
+            this.logger.error(
+              { err: error.message, authFailures, maxAuthFailures: MAX_AUTH_FAILURES },
+              'extraction node token rejected by API',
+            );
+            if (authFailures >= MAX_AUTH_FAILURES) throw error;
+            await sleep(AUTH_BACKOFF_MS);
+            continue;
+          }
+          authFailures = 0;
+          this.logger.warn(
+            { err: error instanceof Error ? error.message : String(error), backoffMs: backoff },
+            'could not reach the SERA API',
           );
-          if (authFailures >= MAX_AUTH_FAILURES) throw error;
-          await sleep(AUTH_BACKOFF_MS);
-          continue;
+          await sleep(backoff);
+          backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);
         }
-        authFailures = 0;
-        this.logger.warn(
-          { err: error instanceof Error ? error.message : String(error), backoffMs: backoff },
-          'could not reach the SERA API',
-        );
-        await sleep(backoff);
-        backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);
+      }
+    } finally {
+      if (this.stopping) {
+        await this.disconnect();
       }
     }
+  }
+
+  private async disconnect(): Promise<void> {
+    try {
+      const response = await this.post(
+        '/internal/extraction/disconnect',
+        { nodeId: this.nodeId },
+        DISCONNECT_TIMEOUT_MS,
+      );
+      await response.body?.cancel().catch(() => undefined);
+    } catch {}
   }
 
   private async claim(): Promise<RemoteTask | undefined> {
@@ -357,6 +375,7 @@ export class ExtractionNode {
     let currentProgress: RemoteProgress = { percent: 0, step: 'Working' };
     let lastSentAt = 0;
     let finished = false;
+    let serverCancelled = false;
     let progressInFlight = false;
     let pendingProgress: RemoteProgress | undefined;
 
@@ -369,7 +388,8 @@ export class ExtractionNode {
             const next = pendingProgress;
             pendingProgress = undefined;
             lastSentAt = Date.now();
-            await this.progress(task.id, next, abort);
+            const cancelled = await this.progress(task.id, next, abort);
+            if (cancelled) serverCancelled = true;
           }
         } finally {
           progressInFlight = false;
@@ -436,16 +456,27 @@ export class ExtractionNode {
         'task complete',
       );
     } catch (error) {
-      const failure = SeraError.from(error);
+      const rawFailure = SeraError.from(error);
+      const failure =
+        this.stopping && !serverCancelled
+          ? seraError('PROVIDER_UNAVAILABLE', {
+              message: 'Extraction node is shutting down.',
+              detail: 'node: shutting down',
+            })
+          : rawFailure;
       this.logger.info(
         { task: task.id, kind: task.kind, failureClass: failure.code, detail: failure.detail },
         'task failed',
       );
-      const failRes = await this.post(`/internal/extraction/${task.id}/failed`, {
-        code: failure.code,
-        message: failure.message,
-        ...(failure.detail ? { detail: failure.detail } : {}),
-      }).catch(() => undefined);
+      const failRes = await this.post(
+        `/internal/extraction/${task.id}/failed`,
+        {
+          code: failure.code,
+          message: failure.message,
+          ...(failure.detail ? { detail: failure.detail } : {}),
+        },
+        this.stopping ? DISCONNECT_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
+      ).catch(() => undefined);
       await failRes?.body?.cancel().catch(() => undefined);
     } finally {
       finished = true;
@@ -767,8 +798,8 @@ export class ExtractionNode {
     taskId: string,
     update: RemoteProgress,
     abort: AbortController,
-  ): Promise<void> {
-    if (abort.signal.aborted) return;
+  ): Promise<boolean> {
+    if (abort.signal.aborted) return false;
     try {
       const response = await this.post(
         `/internal/extraction/${taskId}/progress`,
@@ -789,11 +820,17 @@ export class ExtractionNode {
       );
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
-        return;
+        return false;
       }
       const body = (await response.json()) as { cancelled?: boolean };
-      if (body.cancelled && !abort.signal.aborted) abort.abort();
-    } catch {}
+      if (body.cancelled) {
+        if (!abort.signal.aborted) abort.abort();
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
   }
 
   private async report(path: string, body: unknown, signal?: AbortSignal): Promise<void> {

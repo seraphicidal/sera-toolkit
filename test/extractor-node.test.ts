@@ -130,3 +130,77 @@ describe('ExtractionNode.upload', () => {
     expect(calls[1]?.contentRange).toBe('bytes 4-9/10');
   });
 });
+
+describe('ExtractionNode shutdown and failover', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('posts /internal/extraction/disconnect on clean stop and reports PROVIDER_UNAVAILABLE on shutdown mid-task', async () => {
+    const node = createNode();
+    const calls: { url: string; body: unknown }[] = [];
+    let releaseTask!: () => void;
+    const taskStarted = new Promise<void>((resolve) => {
+      releaseTask = resolve;
+    });
+
+    const nodeInternal = node as unknown as {
+      resolver: {
+        resolveCanonical: (url: URL, providerId: string, signal?: AbortSignal) => Promise<never>;
+      };
+    };
+    nodeInternal.resolver.resolveCanonical = (_url, _providerId, signal) =>
+      new Promise<never>((_resolve, reject) => {
+        releaseTask();
+        signal?.addEventListener(
+          'abort',
+          () => {
+            reject(new Error('aborted during shutdown'));
+          },
+          { once: true },
+        );
+      });
+
+    let claimCount = 0;
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as unknown) : undefined;
+      calls.push({ url, body });
+
+      if (url.endsWith('/internal/extraction/claim')) {
+        claimCount += 1;
+        if (claimCount === 1) {
+          return new Response(
+            JSON.stringify({
+              id: '0123456789abcdef',
+              kind: 'resolve',
+              url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+              providerId: 'youtube',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(null, { status: 204 });
+      }
+      return new Response(JSON.stringify({ accepted: true, disconnected: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const running = node.run();
+    await taskStarted;
+    node.stop();
+    await running;
+
+    const failedCall = calls.find((c) =>
+      c.url.endsWith('/internal/extraction/0123456789abcdef/failed'),
+    );
+    expect(failedCall?.body).toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+
+    const disconnectCall = calls.find((c) => c.url.endsWith('/internal/extraction/disconnect'));
+    expect(disconnectCall?.body).toEqual({ nodeId: 'pc-test' });
+  });
+});

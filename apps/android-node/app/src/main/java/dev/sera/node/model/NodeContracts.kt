@@ -103,6 +103,11 @@ data class ClaimRequest(
 )
 
 @Serializable
+data class DisconnectRequest(
+    val nodeId: String,
+)
+
+@Serializable
 data class RemoteTaskItem(
     val index: Int,
     val sourceId: String? = null,

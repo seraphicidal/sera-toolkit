@@ -1,5 +1,4 @@
 @echo off
-
 set "HERE=%~dp0"
 set "UPDATELOG=%HERE%ytdlp-update.log"
 if not defined NODE for /f "delims=" %%N in ('where node.exe 2^>nul') do if not defined NODE set "NODE=%%N"
@@ -15,6 +14,7 @@ if exist "%HERE%ytdlp-updates.paused" (
   "%NODE%" scripts\fetch-tools.mjs --only=ytdlp --pin-from=main >> "%UPDATELOG%" 2>&1
 )
 if /i "%~1"=="daily" goto daily
+if /i "%~1"=="startup" goto daily
 goto :eof
 
 :daily

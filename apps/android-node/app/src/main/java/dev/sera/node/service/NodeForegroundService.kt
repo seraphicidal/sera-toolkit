@@ -67,6 +67,7 @@ class NodeForegroundService : Service() {
     private val isPaused = AtomicBoolean(false)
     private val isCharging = AtomicBoolean(false)
     private val stoppedDueToAuthError = AtomicBoolean(false)
+    private val notifiedConnected = AtomicBoolean(false)
     private val startupStateReady = CompletableDeferred<Unit>()
     private val progressBackoffUntilMs = AtomicLong(0L)
     private val progressBackoffMs = AtomicLong(0L)
@@ -132,8 +133,10 @@ class NodeForegroundService : Service() {
                 startupStateReady.complete(Unit)
                 serviceScope.launch {
                     val prefs = ServiceLocator.preferences(this@NodeForegroundService)
+                    val current = latestSettingsRef.get() ?: runCatching { prefs.current() }.getOrNull()
                     prefs.setServiceEnabled(enabled = false, explicitStop = true)
                     prefs.setServicePaused(false)
+                    notifyServerDisconnectIfConnected(current)
                     stopSelf()
                 }
                 return START_NOT_STICKY
@@ -143,7 +146,10 @@ class NodeForegroundService : Service() {
                 isPaused.set(true)
                 startupStateReady.complete(Unit)
                 serviceScope.launch {
-                    ServiceLocator.preferences(this@NodeForegroundService).setServicePaused(true)
+                    val prefs = ServiceLocator.preferences(this@NodeForegroundService)
+                    val current = latestSettingsRef.get() ?: runCatching { prefs.current() }.getOrNull()
+                    prefs.setServicePaused(true)
+                    notifyServerDisconnectIfConnected(current)
                 }
                 activeClaimCall.get()?.cancel()
                 syncPowerLocks()
@@ -362,6 +368,7 @@ class NodeForegroundService : Service() {
                 )
 
                 if (blocked != null) {
+                    notifyServerDisconnectIfConnected(settings)
                     syncPowerLocks()
                     val activeState = if (activeTasks.isNotEmpty()) NodeServiceState.RUNNING_TASK else blocked
                     tracker.update {
@@ -412,6 +419,7 @@ class NodeForegroundService : Service() {
                 )
 
                 try {
+                    notifiedConnected.set(true)
                     val outcome = apiClient.claim(
                         baseUrl = settings.apiBaseUrl,
                         token = settings.nodeToken,
@@ -793,7 +801,11 @@ class NodeForegroundService : Service() {
                                     baseUrl = settings.apiBaseUrl,
                                     token = settings.nodeToken,
                                     taskId = task.id,
-                                    failure = FailedRequest(code = "CANCELLED", message = "Task cancelled"),
+                                    failure = FailedRequest(
+                                        code = "PROVIDER_UNAVAILABLE",
+                                        message = "Extraction node stopped",
+                                        detail = "android-node: stopped",
+                                    ),
                                 )
                             }
                         }
@@ -801,6 +813,24 @@ class NodeForegroundService : Service() {
                 }
             } catch (cancelled: CancellationException) {
                 logStore.info("NODE", "Task ${task.id.take(8)} aborted")
+                if (!cancelledByServer.get()) {
+                    withContext(NonCancellable) {
+                        withTimeoutOrNull(3_000L) {
+                            runCatching {
+                                apiClient.failTask(
+                                    baseUrl = settings.apiBaseUrl,
+                                    token = settings.nodeToken,
+                                    taskId = task.id,
+                                    failure = FailedRequest(
+                                        code = "PROVIDER_UNAVAILABLE",
+                                        message = "Extraction node stopped",
+                                        detail = "android-node: stopped",
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
                 throw cancelled
             } catch (_: TaskCancelledException) {
                 logStore.info("NODE", "Task ${task.id.take(8)} cancelled during upload")
@@ -962,6 +992,19 @@ class NodeForegroundService : Service() {
 
     private fun signalLoopWake() {
         wakeSignal.trySend(Unit)
+    }
+
+    private suspend fun notifyServerDisconnectIfConnected(settings: NodeSettings?) {
+        if (!notifiedConnected.compareAndSet(true, false)) return
+        val current = settings ?: return
+        if (!current.isConfigured) return
+        val apiClient = ServiceLocator.apiClient(this)
+        val nodeId = current.nodeId.trim().ifBlank { "android-node" }.take(64)
+        withTimeoutOrNull(3_000L) {
+            runCatching {
+                apiClient.disconnect(current.apiBaseUrl, current.nodeToken, nodeId)
+            }
+        }
     }
 
     private fun registerBatteryObserver() {

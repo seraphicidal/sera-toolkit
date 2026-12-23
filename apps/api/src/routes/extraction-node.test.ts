@@ -2000,4 +2000,159 @@ describe('PC primary vs phone backup routing, all-websites node default, and con
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it('supports /internal/extraction/disconnect with ownership checks and swaps to the surviving node immediately', async () => {
+    const pcToken = 'disc-pc-token-0123456789abcdef';
+    const phoneToken = 'disc-phone-token-0123456789abcd';
+    const dir = await mkdtemp(join(tmpdir(), 'sera-disconnect-swap-'));
+    const discEngine = await SeraEngine.create({
+      config: loadConfig({
+        NODE_ENV: 'test',
+        LOG_LEVEL: 'silent',
+        SERA_SECRET: 'disconnect-swap-secret',
+        SERA_DATA_DIR: dir,
+        SERA_EXTRACTION_NODE_TOKENS: `laptop:${pcToken},phone:${phoneToken}`,
+        SERA_EXTRACTION_CLAIM_HOLD_SECONDS: '2',
+        SERA_EXTRACTION_PRIMARY_GRACE_MS: '5000',
+      }),
+    });
+    const discApp = await buildServer(discEngine);
+    await discApp.ready();
+
+    try {
+      const pcHeaders = { authorization: `Bearer ${pcToken}` };
+      const phoneHeaders = { authorization: `Bearer ${phoneToken}` };
+
+      const phoneFirst = await discApp.inject({
+        method: 'POST',
+        url: '/internal/extraction/claim',
+        headers: phoneHeaders,
+        payload: {
+          nodeId: 'phone',
+          providers: ['*'],
+          capacity: 1,
+          networkClass: 'residential',
+          role: 'backup',
+          features: ['trim', 'subtitles', 'items'],
+        },
+      });
+      expect(phoneFirst.statusCode).toBe(204);
+
+      const pcFirst = await discApp.inject({
+        method: 'POST',
+        url: '/internal/extraction/claim',
+        headers: pcHeaders,
+        payload: {
+          nodeId: 'laptop',
+          providers: ['*'],
+          capacity: 1,
+          networkClass: 'residential',
+          role: 'primary',
+          features: ['trim', 'subtitles', 'items'],
+        },
+      });
+      expect(pcFirst.statusCode).toBe(204);
+
+      const spoofed = await discApp.inject({
+        method: 'POST',
+        url: '/internal/extraction/disconnect',
+        headers: phoneHeaders,
+        payload: { nodeId: 'laptop' },
+      });
+      expect(spoofed.statusCode).toBe(403);
+
+      const phoneDisconnect = await discApp.inject({
+        method: 'POST',
+        url: '/internal/extraction/disconnect',
+        headers: phoneHeaders,
+        payload: { nodeId: 'phone' },
+      });
+      expect(phoneDisconnect.statusCode).toBe(200);
+      expect(phoneDisconnect.json()).toEqual({ disconnected: true });
+
+      const infoAfterPhoneOff = (await discApp.inject({ method: 'GET', url: '/api/info' })).json<{
+        nodeAvailability?: { healthyNodes: number; primaryNodes?: number; backupNodes?: number };
+      }>();
+      expect(infoAfterPhoneOff.nodeAvailability).toMatchObject({
+        healthyNodes: 1,
+        primaryNodes: 1,
+        backupNodes: 0,
+      });
+
+      const phoneBack = discApp.inject({
+        method: 'POST',
+        url: '/internal/extraction/claim',
+        headers: phoneHeaders,
+        payload: {
+          nodeId: 'phone',
+          providers: ['*'],
+          capacity: 1,
+          networkClass: 'residential',
+          role: 'backup',
+          features: ['trim', 'subtitles', 'items'],
+        },
+      });
+
+      const started = Date.now();
+      const resolveReq = discApp.inject({
+        method: 'POST',
+        url: '/api/media/info',
+        payload: { url: 'https://example.com/swap-test.mp4' },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      const pcDisconnect = await discApp.inject({
+        method: 'POST',
+        url: '/internal/extraction/disconnect',
+        headers: pcHeaders,
+        payload: { nodeId: 'laptop' },
+      });
+      expect(pcDisconnect.statusCode).toBe(200);
+      expect(pcDisconnect.json()).toEqual({ disconnected: true });
+
+      const claimedByPhone = await phoneBack;
+      expect(claimedByPhone.statusCode).toBe(200);
+      expect(Date.now() - started).toBeLessThan(1500);
+      const task = claimedByPhone.json<{ id: string }>();
+
+      await discApp.inject({
+        method: 'POST',
+        url: `/internal/extraction/${task.id}/resolved`,
+        headers: phoneHeaders,
+        payload: {
+          media: {
+            provider: 'direct',
+            providerLabel: 'Direct file',
+            url: 'https://example.com/swap-test.mp4',
+            type: 'single',
+            title: 'Swapped instantly',
+            items: [
+              {
+                index: 0,
+                kind: 'video',
+                plans: [
+                  {
+                    kind: 'video',
+                    container: 'mp4',
+                    label: 'Original',
+                    requiresConversion: false,
+                    recommended: true,
+                    fetch: { via: 'direct', url: 'https://cdn.example.com/swap-test.mp4' },
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      });
+
+      const resolvedRes = await resolveReq;
+      expect(resolvedRes.statusCode).toBe(200);
+      expect(resolvedRes.json<{ title: string }>().title).toBe('Swapped instantly');
+    } finally {
+      await discApp.close();
+      await discEngine.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

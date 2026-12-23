@@ -278,6 +278,62 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
     return record;
   }
 
+  isNodeHealthy(nodeId: string): boolean {
+    const node = this.nodes.get(nodeId);
+    return node !== undefined && Date.now() - node.seen < this.staleAfterMs;
+  }
+
+  unregister(nodeId: string): boolean {
+    let removedWaiter = false;
+    for (let i = this.waiting.length - 1; i >= 0; i -= 1) {
+      const existing = this.waiting[i]!;
+      if (existing.node.id === nodeId) {
+        clearTimeout(existing.timer);
+        existing.cleanup?.();
+        this.waiting.splice(i, 1);
+        existing.resolve(undefined);
+        removedWaiter = true;
+      }
+    }
+
+    const hadNode = this.nodes.delete(nodeId);
+
+    const toRequeue: Pending[] = [];
+    for (const pending of this.pending.values()) {
+      if (pending.claimedBy === nodeId) {
+        toRequeue.push(pending);
+      } else if (
+        pending.claimedBy === undefined &&
+        pending.primaryGraceUntil !== undefined &&
+        !this.hasEligibleHealthyPrimary(pending.task)
+      ) {
+        if (pending.primaryGraceTimer) {
+          clearTimeout(pending.primaryGraceTimer);
+          pending.primaryGraceTimer = undefined;
+        }
+        pending.primaryGraceUntil = undefined;
+      }
+    }
+
+    for (const pending of toRequeue) {
+      if (pending.leaseTimer) {
+        clearTimeout(pending.leaseTimer);
+        pending.leaseTimer = undefined;
+      }
+      this.requeue(pending);
+    }
+
+    if (hadNode || removedWaiter || toRequeue.length > 0) {
+      this.logger.info(
+        { node: nodeId, requeuedTasks: toRequeue.length },
+        'extraction node disconnected',
+      );
+      this.wakeWaiting();
+      return true;
+    }
+    return false;
+  }
+
   private accepts(node: NodeRecord, task: RemoteTask): boolean {
     if (!nodeSupportsProvider(node.providers, task.providerId)) return false;
     if (task.networkClass && task.networkClass !== node.networkClass) return false;

@@ -3,6 +3,7 @@ package dev.sera.node.data
 import dev.sera.node.model.AcceptedResponse
 import dev.sera.node.model.AndroidAppUpdateInfo
 import dev.sera.node.model.ClaimRequest
+import dev.sera.node.model.DisconnectRequest
 import dev.sera.node.model.FailedRequest
 import dev.sera.node.model.FileUploadStatusResponse
 import dev.sera.node.model.NodeUpdateManifest
@@ -273,6 +274,27 @@ class SeraNodeApiClient(
             }
         } finally {
             onActiveCall(null)
+        }
+    }
+
+    suspend fun disconnect(
+        baseUrl: String,
+        token: String,
+        nodeId: String,
+    ) {
+        val url = buildEndpointUrl(baseUrl, "/internal/extraction/disconnect")
+        val body = SeraJson.encodeToString(DisconnectRequest(nodeId = nodeId)).toRequestBody(jsonMediaType)
+        val request = Request.Builder()
+            .url(url)
+            .header("Authorization", bearerHeader(token))
+            .post(body)
+            .build()
+
+        runCatching {
+            val response = awaitCall(testClient.newCall(request))
+            withContext(Dispatchers.IO) {
+                response.use { }
+            }
         }
     }
 
