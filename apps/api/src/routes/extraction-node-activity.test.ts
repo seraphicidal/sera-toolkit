@@ -85,7 +85,7 @@ describe('/internal/extraction/activity and requester propagation', () => {
       method: 'POST',
       url: '/api/media/info',
       headers: { 'x-forwarded-for': '8.8.8.8' },
-      payload: { url: 'not-a-valid-url' },
+      payload: { url: 'ftp://example.com/video.mp4' },
     });
     expect(badResolve.statusCode).toBe(400);
 
@@ -96,7 +96,7 @@ describe('/internal/extraction/activity and requester propagation', () => {
         'x-forwarded-for': '8.8.8.8',
         'x-sera-canary': CANARY_TOKEN,
       },
-      payload: { url: 'not-a-valid-url' },
+      payload: { url: 'ftp://example.com/video.mp4' },
     });
     expect(canaryResolve.statusCode).toBe(400);
 
