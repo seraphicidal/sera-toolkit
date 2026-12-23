@@ -15,6 +15,13 @@ const ALLOWED_REQUEST_HEADERS = new Set([
   'x-forwarded-host',
   'x-real-ip',
   'cf-connecting-ip',
+  'cf-ipcountry',
+  'cf-ipcity',
+  'cf-region',
+  'cf-region-code',
+  'x-vercel-ip-city',
+  'x-vercel-ip-country',
+  'x-vercel-ip-country-region',
   'forwarded',
 ]);
 

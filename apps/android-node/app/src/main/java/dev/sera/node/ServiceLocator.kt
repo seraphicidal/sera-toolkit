@@ -4,6 +4,7 @@ import android.content.Context
 import dev.sera.node.data.NodeLogStore
 import dev.sera.node.data.NodePreferences
 import dev.sera.node.data.SeraNodeApiClient
+import dev.sera.node.data.TaskActivityStore
 import dev.sera.node.extractor.SeraExtractorFactory
 import dev.sera.node.model.ExtractionToolsManager
 import dev.sera.node.model.NodeTaskRunner
@@ -23,6 +24,9 @@ object ServiceLocator {
 
     @Volatile
     private var sharedLogStore: NodeLogStore? = null
+
+    @Volatile
+    private var sharedActivityStore: TaskActivityStore? = null
 
     @Volatile
     private var sharedPreferences: NodePreferences? = null
@@ -67,6 +71,13 @@ object ServiceLocator {
     fun logStore(context: Context): NodeLogStore {
         return sharedLogStore ?: synchronized(lock) {
             sharedLogStore ?: NodeLogStore().also { sharedLogStore = it }
+        }
+    }
+
+    fun activityStore(context: Context): TaskActivityStore {
+        val app = context.applicationContext
+        return sharedActivityStore ?: synchronized(lock) {
+            sharedActivityStore ?: TaskActivityStore(app).also { sharedActivityStore = it }
         }
     }
 

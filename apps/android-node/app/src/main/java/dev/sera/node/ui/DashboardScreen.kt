@@ -75,6 +75,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.sera.node.BuildConfig
 import dev.sera.node.data.NodeSettings
+import dev.sera.node.data.TaskActivityStore
 import dev.sera.node.extractor.ALL_OTHER_PROVIDER_IDS
 import dev.sera.node.model.NetworkState
 import dev.sera.node.model.NetworkTransport
@@ -105,6 +106,7 @@ fun DashboardScreen(
     networkState: NetworkState,
     updateState: UpdateState,
     permissions: SystemPermissionState,
+    ipLabels: Map<String, String> = emptyMap(),
     onStartNode: () -> Unit,
     onStopNode: () -> Unit,
     onPauseNode: () -> Unit,
@@ -171,6 +173,7 @@ fun DashboardScreen(
         ActiveTasksCard(
             settings = settings,
             snapshot = snapshot,
+            ipLabels = ipLabels,
         )
 
         VersionsAndUpdatesCard(
@@ -798,6 +801,7 @@ private fun CapabilityChip(label: String, active: Boolean) {
 private fun ActiveTasksCard(
     settings: NodeSettings,
     snapshot: NodeRuntimeSnapshot,
+    ipLabels: Map<String, String>,
 ) {
     val palette = LocalSeraPalette.current
     Card(
@@ -917,6 +921,21 @@ private fun ActiveTasksCard(
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            val originLine = TaskActivityStore.formatOriginSummary(
+                                ip = task.requesterIp,
+                                place = task.requesterPlace,
+                                countryCode = task.requesterCountryCode,
+                                ipLabels = ipLabels,
+                            )
+                            if (originLine != null) {
+                                Text(
+                                    text = "From $originLine",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.inkMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                             LinearProgressIndicator(
                                 progress = { (task.percent.toFloat() / 100f).coerceIn(0f, 1f) },
                                 modifier = Modifier

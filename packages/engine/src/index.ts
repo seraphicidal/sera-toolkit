@@ -47,6 +47,28 @@ export { createZip, type ZipEntry } from './jobs/zip.js';
 
 export { MemoryJobBackend } from './queue/memory.js';
 export {
+  GeoIpResolver,
+  cleanClientIp,
+  defaultGeoLookup,
+  formatGeoPlace,
+  normalizeCountryCode,
+  type GeoHint,
+  type GeoIpResolverOptions,
+  type GeoLookupFn,
+  type GeoPlace,
+} from './activity/geoip.js';
+export {
+  DEFAULT_ACTIVITY_MAX_ENTRIES,
+  MemoryTaskActivityStore,
+  RedisTaskActivityStore,
+  mergeActivityPatch,
+  sanitizeActivityEntry,
+  type ActivityRedis,
+  type MemoryTaskActivityOptions,
+  type TaskActivityPatch,
+  type TaskActivityStore,
+} from './activity/tracker.js';
+export {
   MemoryUsageCounter,
   RedisUsageCounter,
   totalUsage,
@@ -154,6 +176,7 @@ export {
   ExtractionRouter,
   type ExtractionBackend,
   type ExtractionOutcome,
+  type ResolveContext,
 } from './extract/router.js';
 export { classifyFailure, isEgressProblem, type FailureClass } from './extract/failure.js';
 export {

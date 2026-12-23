@@ -1,10 +1,16 @@
-import type { NodeNetworkClass, ProviderCapabilities } from '@sera/contracts/types';
+import type { NodeNetworkClass, ProviderCapabilities, TaskRequester } from '@sera/contracts/types';
 import { SeraError, seraError } from '../errors.js';
 import type { Logger } from '../logging.js';
 import type { ResolvedMedia } from '../providers/types.js';
 import { classifyFailure, isDefinitive, isEgressProblem, type FailureClass } from './failure.js';
 
 export type NetworkClass = NodeNetworkClass;
+
+export interface ResolveContext {
+  readonly activityId?: string;
+  readonly requester?: TaskRequester;
+  readonly onHandledBy?: (nodeId: string) => void;
+}
 
 const NETWORK_RANK: Record<NetworkClass, number> = {
   residential: 0,
@@ -24,6 +30,7 @@ export interface ExtractionBackend {
     url: URL,
     providerId: string,
     signal?: AbortSignal,
+    context?: ResolveContext,
   ): Promise<
     | ResolvedMedia
     | {
@@ -37,6 +44,7 @@ export interface ExtractionBackend {
 export interface ExtractionOutcome {
   readonly media: ResolvedMedia;
   readonly backend: string;
+  readonly handledBy?: string;
   readonly networkClass: NetworkClass;
   readonly remote: boolean;
   readonly fallbackUsed: boolean;
@@ -163,10 +171,12 @@ export class ExtractionRouter {
     providerId: string,
     failure: FailureClass,
     signal?: AbortSignal,
+    context?: ResolveContext,
   ): Promise<
     | {
         media: ResolvedMedia;
         backend: string;
+        handledBy?: string;
         networkClass: NetworkClass;
         rawInfoJson?: string;
       }
@@ -175,8 +185,17 @@ export class ExtractionRouter {
     if (isDefinitive(failure)) return undefined;
     const backend = this.deps.authenticated?.(providerId);
     if (!backend?.isHealthy()) return undefined;
+    let handledBy: string | undefined;
+    const accountContext: ResolveContext = {
+      ...(context?.activityId ? { activityId: context.activityId } : {}),
+      ...(context?.requester ? { requester: context.requester } : {}),
+      onHandledBy: (nodeId) => {
+        handledBy = nodeId;
+        context?.onHandledBy?.(nodeId);
+      },
+    };
     try {
-      const outcome = await backend.resolve(url, providerId, signal);
+      const outcome = await backend.resolve(url, providerId, signal, accountContext);
       const media = 'media' in outcome ? outcome.media : outcome;
       const rawInfoJson = 'rawInfoJson' in outcome ? outcome.rawInfoJson : undefined;
       const networkClass =
@@ -190,6 +209,7 @@ export class ExtractionRouter {
       return {
         media,
         backend: backend.id,
+        ...(handledBy ? { handledBy } : {}),
         networkClass,
         ...(rawInfoJson ? { rawInfoJson } : {}),
       };
@@ -205,7 +225,12 @@ export class ExtractionRouter {
     }
   }
 
-  async resolve(url: URL, providerId: string, signal?: AbortSignal): Promise<ExtractionOutcome> {
+  async resolve(
+    url: URL,
+    providerId: string,
+    signal?: AbortSignal,
+    context?: ResolveContext,
+  ): Promise<ExtractionOutcome> {
     const { logger } = this.deps;
     const chain = this.plan(providerId);
 
@@ -214,8 +239,20 @@ export class ExtractionRouter {
 
     for (const [index, backend] of chain.entries()) {
       if (signal?.aborted) throw seraError('CANCELLED');
+      let handledBy: string | undefined = backend.kind === 'local' ? 'server' : undefined;
+      const backendContext: ResolveContext = {
+        ...(context?.activityId ? { activityId: context.activityId } : {}),
+        ...(context?.requester ? { requester: context.requester } : {}),
+        onHandledBy: (nodeId) => {
+          handledBy = nodeId;
+          context?.onHandledBy?.(nodeId);
+        },
+      };
+      if (backend.kind === 'local') {
+        context?.onHandledBy?.('server');
+      }
       try {
-        const outcome = await backend.resolve(url, providerId, signal);
+        const outcome = await backend.resolve(url, providerId, signal, backendContext);
         const media = 'media' in outcome ? outcome.media : outcome;
         const rawInfoJson = 'rawInfoJson' in outcome ? outcome.rawInfoJson : undefined;
         if (index > 0) {
@@ -233,6 +270,7 @@ export class ExtractionRouter {
           return {
             media,
             backend: backend.id,
+            ...(handledBy ? { handledBy } : {}),
             networkClass: backend.networkClass,
             remote: backend.kind === 'remote',
             fallbackUsed: true,
@@ -245,6 +283,7 @@ export class ExtractionRouter {
         return {
           media,
           backend: backend.id,
+          ...(handledBy ? { handledBy } : {}),
           networkClass: backend.networkClass,
           remote: backend.kind === 'remote',
           fallbackUsed: false,
@@ -263,11 +302,12 @@ export class ExtractionRouter {
 
         const next = chain[index + 1];
         if (!next || !this.shouldEscalate(failure, backend, next, errorCode)) {
-          const signedIn = await this.withAccount(url, providerId, failure, signal);
+          const signedIn = await this.withAccount(url, providerId, failure, signal, context);
           if (signedIn) {
             return {
               media: signedIn.media,
               backend: signedIn.backend,
+              ...(signedIn.handledBy ? { handledBy: signedIn.handledBy } : {}),
               networkClass: signedIn.networkClass,
               remote: true,
               fallbackUsed: true,
@@ -279,6 +319,7 @@ export class ExtractionRouter {
           }
           const salvaged = await this.lastResort(url, providerId, failure, signal);
           if (salvaged) {
+            context?.onHandledBy?.('server');
             logger.info(
               {
                 provider: providerId,
@@ -292,6 +333,7 @@ export class ExtractionRouter {
             return {
               media: salvaged.media,
               backend: 'degraded',
+              handledBy: 'server',
               networkClass: backend.networkClass,
               remote: false,
               fallbackUsed: true,

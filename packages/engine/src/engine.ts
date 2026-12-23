@@ -27,6 +27,8 @@ import type { JobBackend, WorkerHandle } from './queue/types.js';
 import { MediaResolver, type ResolverDependencies } from './resolver.js';
 import { AbuseGuard } from './security/abuse.js';
 import { Denylist } from './security/denylist.js';
+import { GeoIpResolver } from './activity/geoip.js';
+import { MemoryTaskActivityStore, type TaskActivityStore } from './activity/tracker.js';
 import { MemoryUsageCounter, type UsageCounter } from './usage/counts.js';
 import { WorkspaceManager } from './storage/workspace.js';
 
@@ -39,6 +41,8 @@ export interface EngineOptions {
   readonly probe?: ResolverDependencies['probe'];
   readonly importHosts?: MediaHostPolicy;
   readonly usage?: UsageCounter;
+  readonly activity?: TaskActivityStore;
+  readonly geoIp?: GeoIpResolver;
   readonly denylist?: Denylist;
 }
 
@@ -52,6 +56,8 @@ export class SeraEngine {
   readonly backend: JobBackend;
   readonly jobs: JobService;
   readonly usage: UsageCounter;
+  readonly activity: TaskActivityStore;
+  readonly geoIp: GeoIpResolver;
   readonly denylist: Denylist;
   readonly abuse = new AbuseGuard();
 
@@ -70,6 +76,8 @@ export class SeraEngine {
     backend: JobBackend;
     jobs: JobService;
     usage: UsageCounter;
+    activity: TaskActivityStore;
+    geoIp: GeoIpResolver;
     denylist: Denylist;
     remote?: RemoteExtraction;
   }) {
@@ -82,6 +90,8 @@ export class SeraEngine {
     this.backend = parts.backend;
     this.jobs = parts.jobs;
     this.usage = parts.usage;
+    this.activity = parts.activity;
+    this.geoIp = parts.geoIp;
     this.denylist = parts.denylist;
     this.remote = parts.remote;
   }
@@ -161,6 +171,8 @@ export class SeraEngine {
     const workspaces = new WorkspaceManager(config.dataDir, config.retentionSeconds, logger);
     const backend = options.backend ?? (await createBackend(config, logger));
     const usage = options.usage ?? (await createUsageCounter(config, logger));
+    const activity = options.activity ?? (await createTaskActivityStore(config, logger));
+    const geoIp = options.geoIp ?? new GeoIpResolver({ enabled: config.nodeEnv !== 'test' });
     const jobs = new JobService({
       config,
       logger,
@@ -169,6 +181,7 @@ export class SeraEngine {
       backend,
       remote,
       usage,
+      activity,
     });
 
     const engine = new SeraEngine({
@@ -181,6 +194,8 @@ export class SeraEngine {
       backend,
       jobs,
       usage,
+      activity,
+      geoIp,
       denylist,
       remote,
     });
@@ -346,6 +361,7 @@ export class SeraEngine {
     await this.worker?.close().catch(() => undefined);
     await this.backend.close().catch(() => undefined);
     await this.usage.close().catch(() => undefined);
+    await this.activity.close().catch(() => undefined);
     await this.resolver.close().catch(() => undefined);
     await this.registry.close().catch(() => undefined);
     await this.denylist.flush().catch(() => undefined);
@@ -387,4 +403,47 @@ async function createUsageCounter(config: EngineConfig, logger: Logger): Promise
     return new RedisUsageCounter(redis, logger);
   }
   return new MemoryUsageCounter();
+}
+
+async function createTaskActivityStore(
+  config: EngineConfig,
+  logger: Logger,
+): Promise<TaskActivityStore> {
+  if (config.queueDriver === 'redis') {
+    const [{ Redis }, { RedisTaskActivityStore }] = await Promise.all([
+      import('ioredis'),
+      import('./activity/tracker.js'),
+    ]);
+    const redis = new Redis(config.redisUrl, { maxRetriesPerRequest: 1 });
+    redis.on('error', (error: unknown) => {
+      logger.warn({ err: error }, 'redis activity connection error');
+    });
+    return new RedisTaskActivityStore(
+      {
+        hset: (key, field, value) => redis.hset(key, field, value),
+        hget: (key, field) => redis.hget(key, field),
+        hmget: (key, ...fields) => redis.hmget(key, ...fields),
+        hdel: (key, ...fields) => redis.hdel(key, ...fields),
+        zadd: (key, score, member) => redis.zadd(key, score, member),
+        zcard: (key) => redis.zcard(key),
+        zrange: (key, start, stop) => redis.zrange(key, String(start), String(stop)),
+        zrevrange: (key, start, stop) => redis.zrevrange(key, start, stop),
+        zrem: (key, ...members) => redis.zrem(key, ...members),
+        expire: (key, seconds) => redis.expire(key, seconds),
+        del: (...keys) => redis.del(...keys),
+        quit: () => redis.quit(),
+      },
+      logger,
+    );
+  }
+  const filePath =
+    config.dataDir && config.nodeEnv !== 'test'
+      ? join(config.dataDir, 'task-activity.json')
+      : undefined;
+  const store = new MemoryTaskActivityStore({
+    ...(filePath ? { filePath } : {}),
+    logger,
+  });
+  await store.load();
+  return store;
 }

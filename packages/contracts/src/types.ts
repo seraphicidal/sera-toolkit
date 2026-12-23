@@ -453,6 +453,36 @@ export interface RemoteTaskSubtitles {
   readonly only: boolean;
 }
 
+export interface TaskRequester {
+  readonly ip: string;
+  readonly place?: string;
+  readonly countryCode?: string;
+}
+
+export type TaskActivityStatus = 'running' | 'succeeded' | 'failed' | 'cancelled';
+
+export interface TaskActivityEntry {
+  readonly id: string;
+  readonly kind: RemoteTaskKind;
+  readonly status: TaskActivityStatus;
+  readonly provider: string;
+  readonly targetHost?: string;
+  readonly url?: string;
+  readonly ip: string;
+  readonly place?: string;
+  readonly countryCode?: string;
+  readonly handledBy?: string;
+  readonly errorCode?: string;
+  readonly errorMessage?: string;
+  readonly durationMs?: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface TaskActivityResponse {
+  readonly entries: readonly TaskActivityEntry[];
+}
+
 export interface RemoteTask {
   readonly id: string;
   readonly kind: RemoteTaskKind;
@@ -466,6 +496,8 @@ export interface RemoteTask {
   readonly requires?: readonly NodeFeature[];
   readonly avoid?: readonly string[];
   readonly subtitles?: RemoteTaskSubtitles;
+  readonly activityId?: string;
+  readonly requester?: TaskRequester;
   readonly createdAt: number;
 }
 
@@ -499,6 +531,8 @@ export interface ExtractionNodeDispatch {
   readonly requires?: readonly NodeFeature[];
   readonly avoid?: readonly string[];
   readonly subtitles?: RemoteTaskSubtitles;
+  readonly activityId?: string;
+  readonly requester?: TaskRequester;
 }
 
 export interface RemoteProgress {

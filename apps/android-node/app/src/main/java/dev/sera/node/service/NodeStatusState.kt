@@ -30,6 +30,9 @@ data class ActiveTaskInfo(
     val bytesTotal: Long? = null,
     val speedBytesPerSecond: Double? = null,
     val etaSeconds: Double? = null,
+    val requesterIp: String? = null,
+    val requesterPlace: String? = null,
+    val requesterCountryCode: String? = null,
 )
 
 data class NodeRuntimeSnapshot(

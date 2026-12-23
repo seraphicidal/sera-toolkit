@@ -12,6 +12,7 @@ import {
   ExtractionRouter,
   type ExtractionBackend,
   type ExtractionOutcome,
+  type ResolveContext,
 } from './extract/router.js';
 import type { YtdlpInfo } from './extract/ytdlp-types.js';
 import { createLogger, logSafeUrl, type Logger } from './logging.js';
@@ -256,7 +257,12 @@ export class MediaResolver {
     }
   }
 
-  async resolve(input: string, signal?: AbortSignal, requestId?: string): Promise<MediaInfo> {
+  async resolve(
+    input: string,
+    signal?: AbortSignal,
+    requestId?: string,
+    context?: ResolveContext,
+  ): Promise<MediaInfo> {
     const { url } = parseUserUrl(input, {
       allowPrivateAddresses: this.config.allowPrivateAddresses,
     });
@@ -298,7 +304,7 @@ export class MediaResolver {
     let used = provider;
     try {
       try {
-        outcome = await this.route(canonical, provider.id, signal);
+        outcome = await this.route(canonical, provider.id, signal, context);
       } catch (error) {
         const generic = this.registry.get('generic');
         if (
@@ -309,7 +315,7 @@ export class MediaResolver {
           throw error;
         }
         try {
-          outcome = await this.route(canonical, generic.id, signal);
+          outcome = await this.route(canonical, generic.id, signal, context);
         } catch (fallbackError) {
           const refusal = SeraError.from(fallbackError);
           throw refusal.detail?.startsWith('robots.txt disallows') ? refusal : error;
@@ -527,6 +533,7 @@ export class MediaResolver {
     canonical: URL,
     providerId: string,
     signal?: AbortSignal,
+    context?: ResolveContext,
   ): Promise<ResolvedMedia> {
     if (
       this.denylist.isBlocked(canonical).blocked ||
@@ -537,13 +544,14 @@ export class MediaResolver {
     if (!this.config.allowPrivateAddresses) {
       await this.egress.assertPublicDestination(canonical);
     }
-    return (await this.route(canonical, providerId, signal)).media;
+    return (await this.route(canonical, providerId, signal, context)).media;
   }
 
   private async route(
     canonical: URL,
     providerId: string,
     signal?: AbortSignal,
+    context?: ResolveContext,
   ): Promise<ExtractionOutcome> {
     const provider = this.registry.get(providerId);
     if (!provider) {
@@ -552,12 +560,15 @@ export class MediaResolver {
 
     const cacheKey = `${providerId}|${canonical.toString()}`;
     const cached = this.cache.get(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+      context?.onHandledBy?.(cached.handledBy ? `${cached.handledBy} (cached)` : 'cache');
+      return cached;
+    }
 
-    return await this.inFlightResolves.run(
+    const resolvedOutcome = await this.inFlightResolves.run(
       cacheKey,
       async (coalescedSignal) => {
-        const outcome = await this.router.resolve(canonical, providerId, coalescedSignal);
+        const outcome = await this.router.resolve(canonical, providerId, coalescedSignal, context);
         const sanitizedMedia = outcome.remote
           ? this.validateRemoteMedia(outcome.media, providerId, canonical)
           : outcome.media;
@@ -599,6 +610,10 @@ export class MediaResolver {
       },
       signal,
     );
+    if (resolvedOutcome.handledBy) {
+      context?.onHandledBy?.(resolvedOutcome.handledBy);
+    }
+    return resolvedOutcome;
   }
 
   getCached(providerId: string, url: string): ExtractionOutcome | undefined {

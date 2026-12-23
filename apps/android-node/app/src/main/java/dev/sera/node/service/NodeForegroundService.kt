@@ -20,6 +20,7 @@ import dev.sera.node.data.ClaimOutcome
 import dev.sera.node.data.FatalAuthException
 import dev.sera.node.data.NodeSettings
 import dev.sera.node.data.SeraNodeApiClient
+import dev.sera.node.data.TaskActivityStore
 import dev.sera.node.data.TaskCancelledException
 import dev.sera.node.data.UploadOffsetMismatchException
 import dev.sera.node.model.ClaimRequest
@@ -522,9 +523,18 @@ class NodeForegroundService : Service() {
         val taskRunner = ServiceLocator.taskRunner(this)
         val preferences = ServiceLocator.preferences(this)
         val connectivity = ServiceLocator.connectivityMonitor(this)
+        val activityStore = ServiceLocator.activityStore(this)
 
         val job = serviceScope.launch(start = CoroutineStart.LAZY) {
             val runtimeConfig = settings.toRuntimeConfig(workRoot.absolutePath)
+            val taskStartedAtMs = System.currentTimeMillis()
+            val requester = task.requester
+            val originSuffix = TaskActivityStore.formatOriginSummary(
+                ip = requester?.ip,
+                place = requester?.place,
+                countryCode = requester?.countryCode,
+                ipLabels = activityStore.ipLabels.value,
+            )?.let { " from $it" }.orEmpty()
             val currentPercent = AtomicReference(0.0)
             val currentStep = AtomicReference("Working")
             val currentBytesDown = AtomicReference<Long?>(null)
@@ -542,11 +552,15 @@ class NodeForegroundService : Service() {
                     providerId = task.providerId,
                     step = "Working",
                     percent = 0.0,
+                    requesterIp = requester?.ip,
+                    requesterPlace = requester?.place,
+                    requesterCountryCode = requester?.countryCode,
                 ),
             )
+            activityStore.recordLocalStarted(task, runtimeConfig.nodeId, taskStartedAtMs)
             tracker.update { it.copy(serviceState = NodeServiceState.RUNNING_TASK) }
             refreshNotification(immediate = true)
-            logStore.info("NODE", "Claimed ${task.kind} task ${task.id.take(8)} (${task.providerId})")
+            logStore.info("NODE", "Claimed ${task.kind} task ${task.id.take(8)} (${task.providerId})$originSuffix")
 
             val selfJob = coroutineContext[Job]!!
 
@@ -657,6 +671,9 @@ class NodeForegroundService : Service() {
                             bytesTotal = update.bytesTotal,
                             speedBytesPerSecond = update.speedBytesPerSecond,
                             etaSeconds = update.etaSeconds,
+                            requesterIp = requester?.ip,
+                            requesterPlace = requester?.place,
+                            requesterCountryCode = requester?.countryCode,
                         ),
                     )
                     refreshNotification()
@@ -690,7 +707,13 @@ class NodeForegroundService : Service() {
                         )
                         preferences.recordTaskCompleted()
                         tracker.update { it.copy(completedTasksSession = it.completedTasksSession + 1L) }
-                        logStore.info("NODE", "Completed resolve task ${task.id.take(8)} (${outcome.media.items.size} items)")
+                        activityStore.recordLocalFinished(
+                            task = task,
+                            nodeId = runtimeConfig.nodeId,
+                            status = TaskActivityStore.STATUS_SUCCEEDED,
+                            durationMs = System.currentTimeMillis() - taskStartedAtMs,
+                        )
+                        logStore.info("NODE", "Completed resolve task ${task.id.take(8)} (${outcome.media.items.size} items)$originSuffix")
                     }
 
                     is TaskExecutionOutcome.JobFiles -> {
@@ -753,6 +776,9 @@ class NodeForegroundService : Service() {
                                                         bytesTotal = totalBytes,
                                                         speedBytesPerSecond = speed,
                                                         etaSeconds = eta,
+                                                        requesterIp = requester?.ip,
+                                                        requesterPlace = requester?.place,
+                                                        requesterCountryCode = requester?.countryCode,
                                                     ),
                                                 )
                                                 refreshNotification()
@@ -766,7 +792,13 @@ class NodeForegroundService : Service() {
                             apiClient.completeTask(settings.apiBaseUrl, settings.nodeToken, task.id)
                             preferences.recordTaskCompleted()
                             tracker.update { it.copy(completedTasksSession = it.completedTasksSession + 1L) }
-                            logStore.info("NODE", "Completed job task ${task.id.take(8)} (${outcome.files.size} files)")
+                            activityStore.recordLocalFinished(
+                                task = task,
+                                nodeId = runtimeConfig.nodeId,
+                                status = TaskActivityStore.STATUS_SUCCEEDED,
+                                durationMs = System.currentTimeMillis() - taskStartedAtMs,
+                            )
+                            logStore.info("NODE", "Completed job task ${task.id.take(8)} (${outcome.files.size} files)$originSuffix")
                         } finally {
                             outcome.cleanupDirPath?.let { path ->
                                 withContext(NonCancellable + Dispatchers.IO) {
@@ -777,7 +809,15 @@ class NodeForegroundService : Service() {
                     }
 
                     is TaskExecutionOutcome.Failed -> {
-                        logStore.warn("NODE", "Task ${task.id.take(8)} failed (${outcome.code}): ${outcome.message}")
+                        logStore.warn("NODE", "Task ${task.id.take(8)} failed (${outcome.code}): ${outcome.message}$originSuffix")
+                        activityStore.recordLocalFinished(
+                            task = task,
+                            nodeId = runtimeConfig.nodeId,
+                            status = TaskActivityStore.STATUS_FAILED,
+                            durationMs = System.currentTimeMillis() - taskStartedAtMs,
+                            errorCode = outcome.code,
+                            errorMessage = outcome.message,
+                        )
                         runCatching {
                             apiClient.failTask(
                                 baseUrl = settings.apiBaseUrl,
@@ -794,7 +834,13 @@ class NodeForegroundService : Service() {
                     }
 
                     is TaskExecutionOutcome.Cancelled -> {
-                        logStore.info("NODE", "Task ${task.id.take(8)} cancelled")
+                        logStore.info("NODE", "Task ${task.id.take(8)} cancelled$originSuffix")
+                        activityStore.recordLocalFinished(
+                            task = task,
+                            nodeId = runtimeConfig.nodeId,
+                            status = TaskActivityStore.STATUS_CANCELLED,
+                            durationMs = System.currentTimeMillis() - taskStartedAtMs,
+                        )
                         if (!cancelledByServer.get()) {
                             runCatching {
                                 apiClient.failTask(
@@ -812,7 +858,13 @@ class NodeForegroundService : Service() {
                     }
                 }
             } catch (cancelled: CancellationException) {
-                logStore.info("NODE", "Task ${task.id.take(8)} aborted")
+                logStore.info("NODE", "Task ${task.id.take(8)} aborted$originSuffix")
+                activityStore.recordLocalFinished(
+                    task = task,
+                    nodeId = runtimeConfig.nodeId,
+                    status = TaskActivityStore.STATUS_CANCELLED,
+                    durationMs = System.currentTimeMillis() - taskStartedAtMs,
+                )
                 if (!cancelledByServer.get()) {
                     withContext(NonCancellable) {
                         withTimeoutOrNull(3_000L) {
@@ -833,9 +885,23 @@ class NodeForegroundService : Service() {
                 }
                 throw cancelled
             } catch (_: TaskCancelledException) {
-                logStore.info("NODE", "Task ${task.id.take(8)} cancelled during upload")
+                logStore.info("NODE", "Task ${task.id.take(8)} cancelled during upload$originSuffix")
+                activityStore.recordLocalFinished(
+                    task = task,
+                    nodeId = runtimeConfig.nodeId,
+                    status = TaskActivityStore.STATUS_CANCELLED,
+                    durationMs = System.currentTimeMillis() - taskStartedAtMs,
+                )
             } catch (error: Exception) {
-                logStore.error("NODE", "Task ${task.id.take(8)} threw error: ${error.message}")
+                logStore.error("NODE", "Task ${task.id.take(8)} threw error: ${error.message}$originSuffix")
+                activityStore.recordLocalFinished(
+                    task = task,
+                    nodeId = runtimeConfig.nodeId,
+                    status = TaskActivityStore.STATUS_FAILED,
+                    durationMs = System.currentTimeMillis() - taskStartedAtMs,
+                    errorCode = "PROVIDER_UNAVAILABLE",
+                    errorMessage = error.message ?: "Task failed",
+                )
                 runCatching {
                     apiClient.failTask(
                         baseUrl = settings.apiBaseUrl,

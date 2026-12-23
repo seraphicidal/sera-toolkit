@@ -105,6 +105,10 @@ const dispatchPollQuerySchema = z.object({
   seenClaimedBy: z.string().max(128).optional(),
 });
 
+const activityQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(200).default(100),
+});
+
 const RESOLVED_BODY_LIMIT = 4 * 1024 * 1024;
 const UPLOAD_LEASE_RENEW_INTERVAL_MS = 5_000;
 
@@ -437,6 +441,24 @@ export function registerExtractionNodeRoutes(
       const disconnected = extractionNodes.unregister(nodeId);
       if (disconnected) engine.resetHealthCache();
       return reply.send({ disconnected });
+    });
+
+    app.get('/internal/extraction/activity', nodeRateLimit, async (request, reply) => {
+      const auth = authenticateNode(request, reply);
+      if (!auth) return reply;
+
+      const parsedQuery = activityQuerySchema.safeParse(request.query);
+      const limit = parsedQuery.success ? parsedQuery.data.limit : 100;
+      const entries = await engine.activity.list(limit);
+      return reply.header('cache-control', 'no-store').send({ entries });
+    });
+
+    app.delete('/internal/extraction/activity', nodeRateLimit, async (request, reply) => {
+      const auth = authenticateNode(request, reply);
+      if (!auth) return reply;
+
+      await engine.activity.clear();
+      return reply.header('cache-control', 'no-store').send({ cleared: true });
     });
 
     app.post<{ Params: { taskId: string } }>(

@@ -1,4 +1,4 @@
-import type { CreateJobRequest, Job, JobEvent } from '@sera/contracts/types';
+import type { CreateJobRequest, Job, JobEvent, TaskRequester } from '@sera/contracts/types';
 import {
   checkTrim,
   isTerminalJobState,
@@ -6,6 +6,7 @@ import {
   type ContainerFormat,
   type TrimRange,
 } from '@sera/contracts/types';
+import type { TaskActivityStore } from '../activity/tracker.js';
 import type { EngineConfig } from '../config.js';
 import { seraError, SeraError } from '../errors.js';
 import { logSafeUrl, type Logger } from '../logging.js';
@@ -28,6 +29,7 @@ export interface JobServiceDependencies {
   readonly remote?: RemoteExtraction;
   readonly runner?: JobRunner;
   readonly usage?: UsageCounter;
+  readonly activity?: TaskActivityStore;
 }
 
 const PROGRESS_THROTTLE_MS = 250;
@@ -55,7 +57,10 @@ export class JobService {
   async create(
     request: CreateJobRequest,
     clientKey: string,
-    { uncounted = false }: { readonly uncounted?: boolean } = {},
+    {
+      uncounted = false,
+      requester,
+    }: { readonly uncounted?: boolean; readonly requester?: TaskRequester } = {},
   ): Promise<Job> {
     const { config, resolver, backend } = this.deps;
 
@@ -143,6 +148,7 @@ export class JobService {
         ...(resolvedMedia ? { resolvedMedia } : {}),
         ...(rawInfoJson ? { rawInfoJson } : {}),
         ...(resolvedAt !== undefined ? { resolvedAt } : {}),
+        ...(requester ? { requester } : {}),
         ...(info.m
           ? {
               imported: {
@@ -155,7 +161,8 @@ export class JobService {
           : {}),
       };
 
-      const now = new Date().toISOString();
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
       const record: JobRecord = {
         id: spec.jobId,
         state: 'queued',
@@ -173,6 +180,22 @@ export class JobService {
       };
 
       await backend.submit(record);
+      if (!uncounted && requester && this.deps.activity) {
+        const targetHost = hostOf(info.u);
+        void this.deps.activity.record({
+          id: spec.jobId,
+          kind: 'job',
+          status: 'running',
+          provider: info.p,
+          ...(targetHost ? { targetHost } : {}),
+          url: logSafeUrl(info.u),
+          ip: requester.ip,
+          ...(requester.place ? { place: requester.place } : {}),
+          ...(requester.countryCode ? { countryCode: requester.countryCode } : {}),
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        });
+      }
       this.deps.logger.info(
         {
           jobId: spec.jobId,
@@ -229,6 +252,12 @@ export class JobService {
       step: 'Cancelled',
       error: seraError('CANCELLED').toJobError(),
     });
+    if (this.deps.activity) {
+      void this.deps.activity.patch(id, {
+        status: 'cancelled',
+        updatedAt: Date.now(),
+      });
+    }
     if (!active) return true;
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -361,6 +390,8 @@ export class JobService {
 
   private async execute(record: JobRecord): Promise<void> {
     const { backend, logger, workspaces } = this.deps;
+    const startedAt = Date.now();
+    let handledBy: string | undefined;
 
     const cancelController = new AbortController();
     const timeoutController = new AbortController();
@@ -435,6 +466,14 @@ export class JobService {
           }
         },
         combinedSignal,
+        {
+          onHandledBy: (nodeId) => {
+            handledBy = nodeId;
+            if (!record.uncounted && this.deps.activity) {
+              void this.deps.activity.patch(record.id, { handledBy: nodeId });
+            }
+          },
+        },
       );
 
       if (trailingTimer) clearTimeout(trailingTimer);
@@ -457,6 +496,14 @@ export class JobService {
         await workspaces.destroy(record.id).catch(() => undefined);
       } else {
         this.count(record, { ok: true });
+        if (!record.uncounted && this.deps.activity) {
+          void this.deps.activity.patch(record.id, {
+            status: 'succeeded',
+            ...(handledBy ? { handledBy } : {}),
+            durationMs: Date.now() - startedAt,
+            updatedAt: Date.now(),
+          });
+        }
       }
     } catch (error) {
       if (trailingTimer) clearTimeout(trailingTimer);
@@ -477,6 +524,15 @@ export class JobService {
       const cancelled =
         !isTimeout && (rawErr.code === 'CANCELLED' || cancelController.signal.aborted);
       if (!cancelled) this.count(record, { ok: false, code: seraErr.code });
+      if (!record.uncounted && this.deps.activity) {
+        void this.deps.activity.patch(record.id, {
+          status: cancelled ? 'cancelled' : 'failed',
+          ...(handledBy ? { handledBy } : {}),
+          ...(cancelled ? {} : { errorCode: seraErr.code, errorMessage: seraErr.message }),
+          durationMs: Date.now() - startedAt,
+          updatedAt: Date.now(),
+        });
+      }
 
       await backend.patch(record.id, {
         state: cancelled ? 'cancelled' : 'failed',
@@ -505,6 +561,14 @@ export class JobService {
       this.inFlight.delete(record.id);
       markDone();
     }
+  }
+}
+
+function hostOf(rawUrl: string): string | undefined {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return undefined;
   }
 }
 

@@ -14,14 +14,19 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.sera.node.ServiceLocator
+import dev.sera.node.data.ActivityEndpointUnavailableException
+import dev.sera.node.data.ActivitySyncState
 import dev.sera.node.data.ConnectionTestResult
 import dev.sera.node.data.EnvConfigParser
+import dev.sera.node.data.FatalAuthException
 import dev.sera.node.data.LogEntry
 import dev.sera.node.data.NodeSettings
 import dev.sera.node.data.ParsedEnvConfig
+import dev.sera.node.data.SeraNodeApiClient
 import dev.sera.node.data.ThemePreference
 import dev.sera.node.model.NetworkState
 import dev.sera.node.model.NodeRole
+import dev.sera.node.model.TaskActivityEntry
 import dev.sera.node.service.NodeForegroundService
 import dev.sera.node.service.NodeRuntimeSnapshot
 import dev.sera.node.updater.UpdateState
@@ -67,6 +72,7 @@ class NodeViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     private val preferences = ServiceLocator.preferences(appContext)
     private val logStore = ServiceLocator.logStore(appContext)
+    private val activityStore = ServiceLocator.activityStore(appContext)
     private val apiClient = ServiceLocator.apiClient(appContext)
     private val connectivityMonitor = ServiceLocator.connectivityMonitor(appContext)
     private val updateCoordinator = ServiceLocator.updateCoordinator(appContext)
@@ -95,6 +101,12 @@ class NodeViewModel(application: Application) : AndroidViewModel(application) {
 
     val logs: StateFlow<List<LogEntry>> = logStore.entries
 
+    val activityEntries: StateFlow<List<TaskActivityEntry>> = activityStore.entries
+
+    val ipLabels: StateFlow<Map<String, String>> = activityStore.ipLabels
+
+    val activitySyncState: StateFlow<ActivitySyncState> = activityStore.syncState
+
     private val _permissions = MutableStateFlow(readPermissions())
     val permissions: StateFlow<SystemPermissionState> = _permissions.asStateFlow()
 
@@ -105,6 +117,7 @@ class NodeViewModel(application: Application) : AndroidViewModel(application) {
     val connectionTestState: StateFlow<ConnectionTestUiState> = _connectionTestState.asStateFlow()
 
     private var connectionTestJob: Job? = null
+    private var activityRefreshJob: Job? = null
     private var lastClearedLogs: List<LogEntry> = emptyList()
 
     init {
@@ -299,6 +312,76 @@ class NodeViewModel(application: Application) : AndroidViewModel(application) {
             }
         } else {
             emitMessage("No recognized SERA_* keys found")
+        }
+    }
+
+    fun refreshActivity(showErrorSnackbar: Boolean = false) {
+        if (activityRefreshJob?.isActive == true) return
+        activityRefreshJob = viewModelScope.launch {
+            val current = preferences.current()
+            if (!current.isConfigured) {
+                if (showErrorSnackbar) {
+                    emitMessage("Configure Server URL and Node Token first")
+                }
+                return@launch
+            }
+            activityStore.updateSyncState { it.copy(isRefreshing = true) }
+            try {
+                val remote = apiClient.fetchActivity(current.apiBaseUrl, current.nodeToken, limit = 150)
+                activityStore.mergeRemoteEntries(remote)
+                activityStore.updateSyncState {
+                    it.copy(
+                        isRefreshing = false,
+                        lastSyncedAtMs = System.currentTimeMillis(),
+                        lastError = null,
+                        serverSupported = true,
+                    )
+                }
+            } catch (_: ActivityEndpointUnavailableException) {
+                activityStore.updateSyncState {
+                    it.copy(
+                        isRefreshing = false,
+                        lastError = null,
+                        serverSupported = false,
+                    )
+                }
+            } catch (authError: FatalAuthException) {
+                val message = "Tracker auth rejected (HTTP ${authError.statusCode})"
+                activityStore.updateSyncState {
+                    it.copy(isRefreshing = false, lastError = message)
+                }
+                if (showErrorSnackbar) emitMessage(message)
+            } catch (error: Exception) {
+                val formatted = SeraNodeApiClient.formatConnectionError(
+                    error,
+                    current.apiBaseUrl.toHttpUrlOrNull(),
+                )
+                activityStore.updateSyncState {
+                    it.copy(isRefreshing = false, lastError = formatted)
+                }
+                if (showErrorSnackbar) emitMessage("Sync failed: $formatted")
+            }
+        }
+    }
+
+    fun setIpLabel(ip: String, label: String) {
+        val clean = label.trim()
+        activityStore.setIpLabel(ip, clean)
+        if (clean.isEmpty()) {
+            emitMessage("Cleared nickname for $ip")
+        } else {
+            emitMessage("Labeled $ip as \"$clean\"")
+        }
+    }
+
+    fun clearActivity() {
+        viewModelScope.launch {
+            activityStore.clearAll()
+            val current = preferences.current()
+            if (current.isConfigured) {
+                runCatching { apiClient.clearServerActivity(current.apiBaseUrl, current.nodeToken) }
+            }
+            emitMessage("Request tracker cleared")
         }
     }
 

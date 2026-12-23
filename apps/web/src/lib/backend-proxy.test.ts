@@ -147,6 +147,8 @@ describe('backend-proxy runtime routing', () => {
           connection: 'x-forwarded-for, x-real-ip, cf-connecting-ip, forwarded',
           'x-forwarded-for': '203.0.113.10',
           'x-real-ip': '203.0.113.10',
+          'cf-ipcountry': 'SK',
+          'cf-ipcity': 'Bratislava',
           cookie: 'session=secret',
           authorization: 'Bearer admin-secret',
           'x-sera-canary': 'canary-secret',
@@ -162,6 +164,8 @@ describe('backend-proxy runtime routing', () => {
       expect(seenHeaders.accept).toBe('application/json');
       expect(seenHeaders['x-forwarded-for']).toBe('203.0.113.10');
       expect(seenHeaders['x-real-ip']).toBe('203.0.113.10');
+      expect(seenHeaders['cf-ipcountry']).toBe('SK');
+      expect(seenHeaders['cf-ipcity']).toBe('Bratislava');
       expect(seenHeaders.cookie).toBeUndefined();
       expect(seenHeaders.authorization).toBeUndefined();
       expect(seenHeaders['x-sera-canary']).toBeUndefined();

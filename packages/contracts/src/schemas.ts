@@ -36,6 +36,10 @@ import type {
   RemoteTaskSubtitles,
   ResolveRequest,
   ServiceInfo,
+  TaskActivityEntry,
+  TaskActivityResponse,
+  TaskActivityStatus,
+  TaskRequester,
   YoutubeHotConfig,
   YtdlpUpdateInfo,
 } from './types.js';
@@ -465,6 +469,42 @@ export const remoteTrimRangeSchema = z.object({
   end: z.number().positive().optional(),
 });
 
+export const taskRequesterSchema = z.object({
+  ip: z.string().min(1).max(64),
+  place: z.string().min(1).max(160).optional(),
+  countryCode: z
+    .string()
+    .regex(/^[A-Z]{2}$/)
+    .optional(),
+});
+
+export const taskActivityStatusSchema = z.enum(['running', 'succeeded', 'failed', 'cancelled']);
+
+export const taskActivityEntrySchema = z.object({
+  id: z.string().min(1).max(64),
+  kind: remoteTaskKindSchema,
+  status: taskActivityStatusSchema,
+  provider: z.string().min(1).max(64),
+  targetHost: z.string().max(255).optional(),
+  url: z.string().max(2048).optional(),
+  ip: z.string().min(1).max(64),
+  place: z.string().max(160).optional(),
+  countryCode: z
+    .string()
+    .regex(/^[A-Z]{2}$/)
+    .optional(),
+  handledBy: z.string().max(64).optional(),
+  errorCode: z.string().max(64).optional(),
+  errorMessage: z.string().max(500).optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+  createdAt: z.number().nonnegative(),
+  updatedAt: z.number().nonnegative(),
+});
+
+export const taskActivityResponseSchema = z.object({
+  entries: z.array(taskActivityEntrySchema).max(250),
+});
+
 export const remoteTaskSchema = z.object({
   id: z.string().min(1).max(64),
   kind: remoteTaskKindSchema,
@@ -478,6 +518,8 @@ export const remoteTaskSchema = z.object({
   requires: z.array(nodeFeatureSchema).max(5).optional(),
   avoid: z.array(z.string().min(1).max(64)).max(20).optional(),
   subtitles: remoteTaskSubtitlesSchema.optional(),
+  activityId: z.string().min(1).max(64).optional(),
+  requester: taskRequesterSchema.optional(),
   createdAt: z.number().nonnegative(),
 });
 
@@ -513,6 +555,8 @@ export const dispatchSchema = z.object({
   requires: z.array(nodeFeatureSchema).max(5).optional(),
   avoid: z.array(z.string().min(1).max(64)).max(20).optional(),
   subtitles: remoteTaskSubtitlesSchema.optional(),
+  activityId: z.string().min(1).max(64).optional(),
+  requester: taskRequesterSchema.optional(),
 });
 
 export const progressSchema = z.object({
@@ -849,4 +893,16 @@ type _ProviderHotConfigMatches = Assert<
 >;
 type _NodeUpdateManifestMatches = Assert<
   SameShape<z.infer<typeof nodeUpdateManifestSchema>, DeepMutable<NodeUpdateManifest>>
+>;
+type _TaskRequesterMatches = Assert<
+  SameShape<z.infer<typeof taskRequesterSchema>, DeepMutable<TaskRequester>>
+>;
+type _TaskActivityStatusMatches = Assert<
+  Exact<z.infer<typeof taskActivityStatusSchema>, TaskActivityStatus>
+>;
+type _TaskActivityEntryMatches = Assert<
+  SameShape<z.infer<typeof taskActivityEntrySchema>, DeepMutable<TaskActivityEntry>>
+>;
+type _TaskActivityResponseMatches = Assert<
+  SameShape<z.infer<typeof taskActivityResponseSchema>, DeepMutable<TaskActivityResponse>>
 >;

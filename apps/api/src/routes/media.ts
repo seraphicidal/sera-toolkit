@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { importRequestSchema, resolveRequestSchema } from '@sera/contracts';
 import type { SeraEngine } from '@sera/engine';
@@ -5,11 +6,17 @@ import {
   header,
   hostMatchesAny,
   InFlightCoalescer,
+  logSafeUrl,
   safeFetch,
   seraError,
   SeraError,
 } from '@sera/engine';
-import { abuseGuardFor } from '../plugins/client.js';
+import { ZodError } from 'zod';
+import {
+  abuseGuardFor,
+  requesterSnapshotFor,
+  resolveRequesterWithBudget,
+} from '../plugins/client.js';
 import { clientAbortSignal } from '../plugins/disconnect.js';
 
 const MAX_THUMBNAIL_BYTES = 4 * 1024 * 1024;
@@ -112,6 +119,31 @@ export class ThumbnailCache {
   }
 }
 
+function hostOf(rawUrl: string): string | undefined {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+function rawUrlFromBody(body: unknown): string {
+  if (typeof body !== 'object' || body === null || !('url' in body)) return '';
+  const candidate = (body as { url?: unknown }).url;
+  return typeof candidate === 'string' ? candidate : '';
+}
+
+function describeActivityError(error: unknown): { code: string; message: string } {
+  if (error instanceof ZodError) {
+    return {
+      code: 'VALIDATION_ERROR',
+      message: error.issues[0]?.message ?? 'That request was not valid.',
+    };
+  }
+  const seraErr = SeraError.from(error);
+  return { code: seraErr.code, message: seraErr.message };
+}
+
 export function registerMediaRoutes(app: FastifyInstance, engine: SeraEngine): void {
   const thumbnailCache = new ThumbnailCache();
   engine.denylist.onUpdate(() => thumbnailCache.clear());
@@ -127,29 +159,122 @@ export function registerMediaRoutes(app: FastifyInstance, engine: SeraEngine): v
     },
     async (request, reply) => {
       const abuse = abuseGuardFor(engine, request);
-      abuse.assertAllowed();
-
-      const body = resolveRequestSchema.parse(request.body);
-      const signal = clientAbortSignal(request, reply);
+      const activityId = `req_${randomUUID().replace(/-/g, '')}`;
+      const startedAt = Date.now();
+      const rawUrl = rawUrlFromBody(request.body);
+      let requester = requesterSnapshotFor(engine, request);
+      let handledBy: string | undefined;
+      let recorded = false;
+      let signal: AbortSignal | undefined;
 
       try {
-        const info = await engine.resolver.resolve(body.url, signal, request.id);
+        abuse.assertAllowed();
+
+        const body = resolveRequestSchema.parse(request.body);
+        signal = clientAbortSignal(request, reply);
+
+        if (!request.canary) {
+          const resolvedReq = await resolveRequesterWithBudget(engine, request);
+          requester = resolvedReq.initial;
+          const targetHost = hostOf(body.url);
+          await engine.activity.record({
+            id: activityId,
+            kind: 'resolve',
+            status: 'running',
+            provider: engine.resolver.sourceOf(body.url),
+            ...(targetHost ? { targetHost } : {}),
+            url: logSafeUrl(body.url),
+            ip: requester.ip,
+            ...(requester.place ? { place: requester.place } : {}),
+            ...(requester.countryCode ? { countryCode: requester.countryCode } : {}),
+            createdAt: startedAt,
+            updatedAt: startedAt,
+          });
+          recorded = true;
+          void resolvedReq.geoPromise.then((geo) => {
+            if (!geo) return;
+            void engine.activity.patch(activityId, {
+              place: geo.place,
+              ...(geo.countryCode ? { countryCode: geo.countryCode } : {}),
+            });
+          });
+        }
+
+        const info = await engine.resolver.resolve(body.url, signal, request.id, {
+          activityId,
+          requester,
+          onHandledBy: (nodeId) => {
+            handledBy = nodeId;
+            if (!request.canary && recorded) {
+              void engine.activity.patch(activityId, { handledBy: nodeId });
+            }
+          },
+        });
         abuse.recordSuccess();
-        if (!request.canary)
+        if (!request.canary) {
           void engine.usage.record({ source: info.provider, kind: 'resolve', ok: true });
+          void engine.activity.patch(activityId, {
+            status: 'succeeded',
+            provider: info.provider,
+            ...(handledBy ? { handledBy } : {}),
+            durationMs: Date.now() - startedAt,
+            updatedAt: Date.now(),
+          });
+        }
         return await reply.header('cache-control', 'no-store').send(info);
       } catch (error) {
-        if (signal.aborted) {
+        const cancelled = Boolean(signal?.aborted) || SeraError.from(error).code === 'CANCELLED';
+        const errInfo = describeActivityError(error);
+        if (!request.canary) {
+          if (recorded) {
+            void engine.activity.patch(activityId, {
+              status: cancelled ? 'cancelled' : 'failed',
+              handledBy: handledBy ?? 'server',
+              ...(cancelled ? {} : { errorCode: errInfo.code, errorMessage: errInfo.message }),
+              durationMs: Date.now() - startedAt,
+              updatedAt: Date.now(),
+            });
+          } else {
+            const targetHost = rawUrl ? hostOf(rawUrl) : undefined;
+            const now = Date.now();
+            void engine.activity.record({
+              id: activityId,
+              kind: 'resolve',
+              status: cancelled ? 'cancelled' : 'failed',
+              provider: rawUrl ? engine.resolver.sourceOf(rawUrl) : 'other',
+              ...(targetHost ? { targetHost } : {}),
+              ...(rawUrl ? { url: logSafeUrl(rawUrl) } : {}),
+              ip: requester.ip,
+              ...(requester.place ? { place: requester.place } : {}),
+              ...(requester.countryCode ? { countryCode: requester.countryCode } : {}),
+              handledBy: handledBy ?? 'server',
+              ...(cancelled ? {} : { errorCode: errInfo.code, errorMessage: errInfo.message }),
+              durationMs: now - startedAt,
+              createdAt: startedAt,
+              updatedAt: now,
+            });
+            void engine.geoIp.resolve(request.clientIp, request.clientGeoHint).then((geo) => {
+              if (!geo) return;
+              void engine.activity.patch(activityId, {
+                place: geo.place,
+                ...(geo.countryCode ? { countryCode: geo.countryCode } : {}),
+              });
+            });
+          }
+        }
+        if (signal?.aborted) {
           throw seraError('CANCELLED', { cause: error });
         }
-        abuse.recordFailure(error instanceof SeraError ? error.code : undefined);
-        if (!request.canary) {
-          void engine.usage.record({
-            source: engine.resolver.sourceOf(body.url),
-            kind: 'resolve',
-            ok: false,
-            code: SeraError.from(error).code,
-          });
+        if (recorded) {
+          abuse.recordFailure(error instanceof SeraError ? error.code : undefined);
+          if (!request.canary) {
+            void engine.usage.record({
+              source: rawUrl ? engine.resolver.sourceOf(rawUrl) : 'other',
+              kind: 'resolve',
+              ok: false,
+              code: SeraError.from(error).code,
+            });
+          }
         }
         throw error;
       }
@@ -169,24 +294,86 @@ export function registerMediaRoutes(app: FastifyInstance, engine: SeraEngine): v
     },
     async (request, reply) => {
       const abuse = abuseGuardFor(engine, request);
-      abuse.assertAllowed();
-      const body = importRequestSchema.parse(request.body);
+      const activityId = `req_${randomUUID().replace(/-/g, '')}`;
+      const startedAt = Date.now();
+      const rawUrl = rawUrlFromBody(request.body);
+      const requester = requesterSnapshotFor(engine, request);
+      let validated = false;
 
       try {
+        abuse.assertAllowed();
+        const body = importRequestSchema.parse(request.body);
+        validated = true;
+
         const info = engine.resolver.importSubmitted(body, request.id);
         abuse.recordSuccess();
         if (!request.canary) {
           void engine.usage.record({ source: info.provider, kind: 'resolve', ok: true });
+          const targetHost = hostOf(body.url);
+          const now = Date.now();
+          void engine.activity.record({
+            id: activityId,
+            kind: 'resolve',
+            status: 'succeeded',
+            provider: info.provider,
+            ...(targetHost ? { targetHost } : {}),
+            url: logSafeUrl(body.url),
+            ip: requester.ip,
+            ...(requester.place ? { place: requester.place } : {}),
+            ...(requester.countryCode ? { countryCode: requester.countryCode } : {}),
+            handledBy: 'visitor-browser',
+            durationMs: now - startedAt,
+            createdAt: startedAt,
+            updatedAt: now,
+          });
+          void engine.geoIp.resolve(request.clientIp, request.clientGeoHint).then((geo) => {
+            if (!geo) return;
+            void engine.activity.patch(activityId, {
+              place: geo.place,
+              ...(geo.countryCode ? { countryCode: geo.countryCode } : {}),
+            });
+          });
         }
         return await reply.header('cache-control', 'no-store').send(info);
       } catch (error) {
-        abuse.recordFailure(error instanceof SeraError ? error.code : undefined);
+        if (validated) {
+          abuse.recordFailure(error instanceof SeraError ? error.code : undefined);
+        }
         if (!request.canary) {
-          void engine.usage.record({
-            source: engine.resolver.sourceOf(body.url),
+          if (validated) {
+            void engine.usage.record({
+              source: rawUrl ? engine.resolver.sourceOf(rawUrl) : 'other',
+              kind: 'resolve',
+              ok: false,
+              code: SeraError.from(error).code,
+            });
+          }
+          const errInfo = describeActivityError(error);
+          const targetHost = rawUrl ? hostOf(rawUrl) : undefined;
+          const now = Date.now();
+          void engine.activity.record({
+            id: activityId,
             kind: 'resolve',
-            ok: false,
-            code: SeraError.from(error).code,
+            status: 'failed',
+            provider: rawUrl ? engine.resolver.sourceOf(rawUrl) : 'instagram',
+            ...(targetHost ? { targetHost } : {}),
+            ...(rawUrl ? { url: logSafeUrl(rawUrl) } : {}),
+            ip: requester.ip,
+            ...(requester.place ? { place: requester.place } : {}),
+            ...(requester.countryCode ? { countryCode: requester.countryCode } : {}),
+            handledBy: 'visitor-browser',
+            errorCode: errInfo.code,
+            errorMessage: errInfo.message,
+            durationMs: now - startedAt,
+            createdAt: startedAt,
+            updatedAt: now,
+          });
+          void engine.geoIp.resolve(request.clientIp, request.clientGeoHint).then((geo) => {
+            if (!geo) return;
+            void engine.activity.patch(activityId, {
+              place: geo.place,
+              ...(geo.countryCode ? { countryCode: geo.countryCode } : {}),
+            });
           });
         }
         throw error;

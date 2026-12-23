@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Dashboard
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -62,6 +63,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.sera.node.ui.ActivityScreen
 import dev.sera.node.ui.DashboardScreen
 import dev.sera.node.ui.LogsScreen
 import dev.sera.node.ui.NodeViewModel
@@ -69,9 +71,11 @@ import dev.sera.node.ui.SettingsScreen
 import dev.sera.node.ui.theme.LocalSeraPalette
 import dev.sera.node.ui.theme.SeraNodeTheme
 import dev.sera.node.ui.theme.isSeraDarkTheme
+import kotlinx.coroutines.delay
 
 private enum class NodeTab(val label: String, val icon: ImageVector) {
     STATUS("Status", Icons.Rounded.Dashboard),
+    TRACKER("Tracker", Icons.Rounded.Public),
     LOGS("Logs", Icons.Rounded.Terminal),
     SETTINGS("Settings", Icons.Rounded.Settings),
 }
@@ -102,12 +106,12 @@ class MainActivity : ComponentActivity() {
             SeraNodeTheme(preference = themePreference) {
                 NodeAppShell(
                     viewModel = viewModel,
-                    onCopyText = { text ->
+                    onCopyText = { label, text, confirmation ->
                         runCatching {
                             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            clipboard.setPrimaryClip(ClipData.newPlainText("SERA Node Logs", text))
+                            clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
                         }.onSuccess {
-                            viewModel.notifyMessage("Logs copied to clipboard")
+                            viewModel.notifyMessage(confirmation)
                         }.onFailure {
                             viewModel.notifyMessage("Could not access clipboard")
                         }
@@ -144,7 +148,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun NodeAppShell(
     viewModel: NodeViewModel,
-    onCopyText: (String) -> Unit,
+    onCopyText: (label: String, text: String, confirmation: String) -> Unit,
     onReadClipboard: () -> String?,
     onLaunchIntent: (primary: Intent, fallback: Intent?, failureMessage: String) -> Unit,
 ) {
@@ -229,9 +233,18 @@ private fun NodeAppShell(
                     },
                 )
 
+                NodeTab.TRACKER -> TrackerTab(
+                    viewModel = viewModel,
+                    onCopyActivity = { text ->
+                        onCopyText("SERA Request Tracker", text, "Request tracker copied to clipboard")
+                    },
+                )
+
                 NodeTab.LOGS -> LogsTab(
                     viewModel = viewModel,
-                    onCopyLogs = onCopyText,
+                    onCopyLogs = { text ->
+                        onCopyText("SERA Node Logs", text, "Logs copied to clipboard")
+                    },
                 )
 
                 NodeTab.SETTINGS -> SettingsTab(
@@ -322,6 +335,7 @@ private fun DashboardTab(
     val networkState by viewModel.networkState.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
+    val ipLabels by viewModel.ipLabels.collectAsStateWithLifecycle()
 
     DashboardScreen(
         settings = settings,
@@ -329,6 +343,7 @@ private fun DashboardTab(
         networkState = networkState,
         updateState = updateState,
         permissions = permissions,
+        ipLabels = ipLabels,
         onStartNode = viewModel::startNode,
         onStopNode = viewModel::stopNode,
         onPauseNode = viewModel::pauseNode,
@@ -342,6 +357,37 @@ private fun DashboardTab(
         onInstallPendingUpdate = {
             updateState.pendingConfirmIntent?.let(onLaunchUpdateIntent)
         },
+    )
+}
+
+@Composable
+private fun TrackerTab(
+    viewModel: NodeViewModel,
+    onCopyActivity: (String) -> Unit,
+) {
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val entries by viewModel.activityEntries.collectAsStateWithLifecycle()
+    val ipLabels by viewModel.ipLabels.collectAsStateWithLifecycle()
+    val syncState by viewModel.activitySyncState.collectAsStateWithLifecycle()
+
+    LaunchedEffect(settings.isConfigured, settings.apiBaseUrl, settings.nodeToken) {
+        if (!settings.isConfigured) return@LaunchedEffect
+        while (true) {
+            viewModel.refreshActivity(showErrorSnackbar = false)
+            delay(8_000L)
+        }
+    }
+
+    ActivityScreen(
+        entries = entries,
+        ipLabels = ipLabels,
+        syncState = syncState,
+        currentNodeId = settings.nodeId,
+        isConfigured = settings.isConfigured,
+        onRefresh = { viewModel.refreshActivity(showErrorSnackbar = true) },
+        onSetIpLabel = viewModel::setIpLabel,
+        onCopyActivity = onCopyActivity,
+        onClearActivity = viewModel::clearActivity,
     )
 }
 

@@ -1,12 +1,22 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import fp from 'fastify-plugin';
-import type { SeraEngine } from '@sera/engine';
+import type { TaskRequester } from '@sera/contracts/types';
+import {
+  cleanClientIp,
+  isIpLiteral,
+  normalizeCountryCode,
+  type GeoHint,
+  type GeoPlace,
+  type SeraEngine,
+} from '@sera/engine';
 
 declare module 'fastify' {
   interface FastifyRequest {
     clientKey: string;
     clientKeys: readonly [string, string];
+    clientIp: string;
+    clientGeoHint?: GeoHint;
     canary: boolean;
   }
 }
@@ -130,6 +140,103 @@ export function computeClientKeys(
   ];
 }
 
+function firstHeaderValue(raw: string | string[] | undefined): string | undefined {
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+function decodeHeaderLocation(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    return decodeURIComponent(raw).trim() || undefined;
+  } catch {
+    return raw.trim() || undefined;
+  }
+}
+
+export function extractClientIp(request: FastifyRequest, trustProxy: boolean): string {
+  if (trustProxy) {
+    const cfIp = firstHeaderValue(request.headers['cf-connecting-ip']);
+    if (cfIp) {
+      const cleaned = cleanClientIp(cfIp);
+      if (cleaned && isIpLiteral(cleaned)) return cleaned;
+    }
+  }
+  return cleanClientIp(request.ip) || 'unknown';
+}
+
+export function extractClientGeoHint(
+  request: FastifyRequest,
+  trustProxy: boolean,
+): GeoHint | undefined {
+  if (!trustProxy) return undefined;
+  const city =
+    decodeHeaderLocation(firstHeaderValue(request.headers['cf-ipcity'])) ??
+    decodeHeaderLocation(firstHeaderValue(request.headers['x-vercel-ip-city']));
+  const region =
+    decodeHeaderLocation(firstHeaderValue(request.headers['cf-region'])) ??
+    decodeHeaderLocation(firstHeaderValue(request.headers['cf-region-code'])) ??
+    decodeHeaderLocation(firstHeaderValue(request.headers['x-vercel-ip-country-region']));
+  const countryCode =
+    normalizeCountryCode(firstHeaderValue(request.headers['cf-ipcountry'])) ??
+    normalizeCountryCode(firstHeaderValue(request.headers['x-vercel-ip-country']));
+  if (!city && !region && !countryCode) return undefined;
+  return {
+    ...(city ? { city } : {}),
+    ...(region ? { region } : {}),
+    ...(countryCode ? { countryCode } : {}),
+  };
+}
+
+export function toTaskRequester(ip: string, geo?: GeoPlace): TaskRequester {
+  return {
+    ip: cleanClientIp(ip) || 'unknown',
+    ...(geo ? { place: geo.place } : {}),
+    ...(geo?.countryCode ? { countryCode: geo.countryCode } : {}),
+  };
+}
+
+export function requesterSnapshotFor(engine: SeraEngine, request: FastifyRequest): TaskRequester {
+  const ip = request.clientIp || cleanClientIp(request.ip) || 'unknown';
+  const geo = engine.geoIp.peek(ip, request.clientGeoHint);
+  return toTaskRequester(ip, geo);
+}
+
+export async function resolveRequesterWithBudget(
+  engine: SeraEngine,
+  request: FastifyRequest,
+  budgetMs = 150,
+): Promise<{
+  readonly initial: TaskRequester;
+  readonly geoPromise: Promise<GeoPlace | undefined>;
+}> {
+  const ip = request.clientIp || cleanClientIp(request.ip) || 'unknown';
+  const cached = engine.geoIp.peek(ip, request.clientGeoHint);
+  if (cached && (!request.clientGeoHint?.countryCode || cached.place.includes(','))) {
+    return {
+      initial: toTaskRequester(ip, cached),
+      geoPromise: Promise.resolve(cached),
+    };
+  }
+  const geoPromise = engine.geoIp.resolve(ip, request.clientGeoHint);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const fast = await Promise.race([
+    geoPromise,
+    new Promise<GeoPlace | undefined>((resolve) => {
+      timer = setTimeout(() => resolve(cached), budgetMs);
+      timer.unref();
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+  return {
+    initial: toTaskRequester(ip, fast ?? cached),
+    geoPromise,
+  };
+}
+
 function addressOf(request: FastifyRequest): string {
   return request.ip;
 }
@@ -140,12 +247,17 @@ export const clientKeyPlugin = fp(function clientKeyPlugin(
   done: (error?: Error) => void,
 ) {
   const { config } = options.engine;
+  const trustProxy = Boolean(config.trustProxy);
 
   app.decorateRequest('clientKey', '');
   app.decorateRequest('clientKeys', undefined as unknown as readonly [string, string]);
+  app.decorateRequest('clientIp', '');
+  app.decorateRequest('clientGeoHint', undefined);
   app.decorateRequest('canary', false);
   app.addHook('onRequest', (request, _reply, next) => {
     request.canary = isCanaryToken(request.headers['x-sera-canary'], config.canaryToken);
+    request.clientIp = extractClientIp(request, trustProxy);
+    request.clientGeoHint = extractClientGeoHint(request, trustProxy);
     const address = normalizeClientAddress(addressOf(request));
     const keys = computeClientKeys(address, config.secret);
     request.clientKey = keys[0];

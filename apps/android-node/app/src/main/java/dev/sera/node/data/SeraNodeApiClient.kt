@@ -13,6 +13,8 @@ import dev.sera.node.model.RemoteTask
 import dev.sera.node.model.ResolvedBody
 import dev.sera.node.model.ResolvedMedia
 import dev.sera.node.model.SeraJson
+import dev.sera.node.model.TaskActivityEntry
+import dev.sera.node.model.TaskActivityResponse
 import dev.sera.node.model.YtdlpUpdateInfo
 import dev.sera.node.model.isValidTaskId
 import kotlinx.coroutines.CancellationException
@@ -61,6 +63,9 @@ class NonRetryableUploadException(val statusCode: Int, message: String) : IOExce
 
 class UploadOffsetMismatchException(val receivedBytes: Long) :
     IOException("Upload offset exceeded server received bytes ($receivedBytes)")
+
+class ActivityEndpointUnavailableException :
+    IOException("Server does not expose /internal/extraction/activity yet")
 
 sealed interface ClaimOutcome {
     data class Task(val task: RemoteTask, val manifestHash: String?) : ClaimOutcome
@@ -563,6 +568,76 @@ class SeraNodeApiClient(
                 if (res.code == 401 || res.code == 403) throw FatalAuthException(res.code)
                 if (!res.isSuccessful) {
                     throw ApiStatusException(res.code, res.body?.string().orEmpty().take(300))
+                }
+            }
+        }
+    }
+
+    suspend fun fetchActivity(
+        baseUrl: String,
+        token: String,
+        limit: Int = 150,
+    ): List<TaskActivityEntry> {
+        val clampedLimit = limit.coerceIn(1, 200)
+        val url = buildEndpointUrl(baseUrl, "/internal/extraction/activity")
+            .toHttpUrlOrNull()
+            ?.newBuilder()
+            ?.addQueryParameter("limit", clampedLimit.toString())
+            ?.build()
+            ?: throw IllegalArgumentException("Invalid API URL: $baseUrl")
+        val request = Request.Builder()
+            .url(url)
+            .header("Authorization", bearerHeader(token))
+            .get()
+            .build()
+
+        val response = awaitCall(apiClient.newCall(request))
+        return withContext(Dispatchers.IO) {
+            response.use { res ->
+                when (res.code) {
+                    401, 403 -> throw FatalAuthException(res.code)
+                    404 -> throw ActivityEndpointUnavailableException()
+                    in 200..299 -> {
+                        val raw = res.body?.string().orEmpty()
+                        if (raw.isBlank()) {
+                            emptyList()
+                        } else {
+                            SeraJson.decodeFromString<TaskActivityResponse>(raw).entries
+                        }
+                    }
+                    else -> throw ApiStatusException(
+                        statusCode = res.code,
+                        bodyText = res.body?.string().orEmpty().take(500),
+                        retryAfterSeconds = res.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it > 0L },
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun clearServerActivity(
+        baseUrl: String,
+        token: String,
+    ): Boolean {
+        val url = buildEndpointUrl(baseUrl, "/internal/extraction/activity")
+        val request = Request.Builder()
+            .url(url)
+            .header("Authorization", bearerHeader(token))
+            .delete()
+            .build()
+
+        val response = awaitCall(apiClient.newCall(request))
+        return withContext(Dispatchers.IO) {
+            response.use { res ->
+                when (res.code) {
+                    401, 403 -> throw FatalAuthException(res.code)
+                    404 -> false
+                    in 200..299 -> true
+                    else -> throw ApiStatusException(
+                        statusCode = res.code,
+                        bodyText = res.body?.string().orEmpty().take(500),
+                        retryAfterSeconds = res.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it > 0L },
+                    )
                 }
             }
         }

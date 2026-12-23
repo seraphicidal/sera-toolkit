@@ -998,7 +998,7 @@ export function remoteBackend(
       return registry.availableProviders(networkClass);
     },
     isHealthy: () => registry.hasHealthyNode(networkClass),
-    resolve: async (url, providerId, signal) => {
+    resolve: async (url, providerId, signal, context) => {
       const tried: string[] = [];
       for (;;) {
         let claimedBy: string | undefined;
@@ -1010,8 +1010,16 @@ export function remoteBackend(
               providerId,
               networkClass,
               ...(tried.length ? { avoid: [...tried] } : {}),
+              ...(context?.activityId ? { activityId: context.activityId } : {}),
+              ...(context?.requester ? { requester: context.requester } : {}),
             },
-            { onClaimed: (nodeId) => (claimedBy = nodeId), ...(signal ? { signal } : {}) },
+            {
+              onClaimed: (nodeId) => {
+                claimedBy = nodeId;
+                context?.onHandledBy?.(nodeId);
+              },
+              ...(signal ? { signal } : {}),
+            },
           );
         } catch (error) {
           const failure = classifyFailure(error);
@@ -1051,7 +1059,7 @@ export function sessionBackend(
       return registry.availableProviders();
     },
     isHealthy: () => registry.hasFeature(feature, providerId),
-    resolve: async (url, providerId, signal) => {
+    resolve: async (url, providerId, signal, context) => {
       const tried: string[] = [];
       for (;;) {
         let claimedBy: string | undefined;
@@ -1063,8 +1071,16 @@ export function sessionBackend(
               providerId,
               requires: [feature],
               ...(tried.length ? { avoid: [...tried] } : {}),
+              ...(context?.activityId ? { activityId: context.activityId } : {}),
+              ...(context?.requester ? { requester: context.requester } : {}),
             },
-            { onClaimed: (nodeId) => (claimedBy = nodeId), ...(signal ? { signal } : {}) },
+            {
+              onClaimed: (nodeId) => {
+                claimedBy = nodeId;
+                context?.onHandledBy?.(nodeId);
+              },
+              ...(signal ? { signal } : {}),
+            },
           );
         } catch (error) {
           if (!claimedBy || isDefinitive(classifyFailure(error))) throw error;

@@ -15,6 +15,7 @@ import type {
   JobResult,
   JobState,
   PackagingMode,
+  TaskRequester,
   TrimRange,
 } from '@sera/contracts/types';
 import { trimSuffix } from '@sera/contracts/types';
@@ -79,6 +80,7 @@ export interface JobSpec {
   readonly resolvedMedia?: ResolvedMedia;
   readonly rawInfoJson?: string;
   readonly resolvedAt?: number;
+  readonly requester?: TaskRequester;
 }
 
 export interface JobSubtitles {
@@ -116,7 +118,12 @@ const DOWNLOAD_SHARE = 0.85;
 export class JobRunner {
   constructor(private readonly deps: JobRunnerDependencies) {}
 
-  async run(spec: JobSpec, report: ReportFn, signal?: AbortSignal): Promise<JobResult> {
+  async run(
+    spec: JobSpec,
+    report: ReportFn,
+    signal?: AbortSignal,
+    options?: { readonly onHandledBy?: (nodeId: string) => void },
+  ): Promise<JobResult> {
     const startedAt = Date.now();
     const { config, logger, resolver, workspaces } = this.deps;
 
@@ -150,7 +157,11 @@ export class JobRunner {
         })
       : isResolvedFresh
         ? spec.resolvedMedia!
-        : await resolver.resolveCanonical(new URL(spec.url), spec.provider, signal);
+        : await resolver.resolveCanonical(new URL(spec.url), spec.provider, signal, {
+            activityId: spec.jobId,
+            ...(spec.requester ? { requester: spec.requester } : {}),
+            ...(options?.onHandledBy ? { onHandledBy: options.onHandledBy } : {}),
+          });
     const matched = spec.selections.map((selection) => matchSelection(resolved, selection));
 
     assertWithinLimits(matched, config);
@@ -207,10 +218,13 @@ export class JobRunner {
                 ...(spec.filename ? { filename: spec.filename } : {}),
                 ...(spec.trim ? { trim: spec.trim } : {}),
                 ...(spec.subtitles ? { subtitles: spec.subtitles } : {}),
+                activityId: spec.jobId,
+                ...(spec.requester ? { requester: spec.requester } : {}),
               },
               {
                 onClaimed: (nodeId) => {
                   claimedBy = nodeId;
+                  options?.onHandledBy?.(nodeId);
                 },
                 onTaskId: (taskId) => {
                   remoteTaskIds.add(taskId);
@@ -303,6 +317,7 @@ export class JobRunner {
         'job completed on a remote extraction backend',
       );
     } else {
+      options?.onHandledBy?.('server');
       type ItemResult =
         | {
             readonly kind: 'subtitles';

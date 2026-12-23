@@ -1,10 +1,16 @@
+import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createJobRequestSchema } from '@sera/contracts';
 import type { SeraEngine } from '@sera/engine';
 import { contentDispositionValue, mimeTypeFor, seraError, SeraError } from '@sera/engine';
-import { abuseGuardFor } from '../plugins/client.js';
+import { ZodError } from 'zod';
+import {
+  abuseGuardFor,
+  requesterSnapshotFor,
+  resolveRequesterWithBudget,
+} from '../plugins/client.js';
 import { clientAbortSignal } from '../plugins/disconnect.js';
 
 const JOB_ID = /^[a-f0-9]{16,64}$/;
@@ -38,17 +44,75 @@ export function registerJobRoutes(app: FastifyInstance, engine: SeraEngine): voi
     },
     async (request, reply) => {
       const abuse = abuseGuardFor(engine, request);
-      abuse.assertAllowed();
-      const body = createJobRequestSchema.parse(request.body);
+      const startedAt = Date.now();
+      let requester = requesterSnapshotFor(engine, request);
+      let validated = false;
 
       try {
+        abuse.assertAllowed();
+        const body = createJobRequestSchema.parse(request.body);
+        validated = true;
+
+        let geoPromise:
+          | Promise<{ readonly place: string; readonly countryCode?: string } | undefined>
+          | undefined;
+        if (!request.canary) {
+          const resolvedReq = await resolveRequesterWithBudget(engine, request);
+          requester = resolvedReq.initial;
+          geoPromise = resolvedReq.geoPromise;
+        }
+
         const job = await engine.jobs.create(body, request.clientKey, {
           uncounted: request.canary,
+          requester,
         });
+        if (!request.canary && geoPromise) {
+          void geoPromise.then((geo) => {
+            if (!geo) return;
+            void engine.activity.patch(job.id, {
+              place: geo.place,
+              ...(geo.countryCode ? { countryCode: geo.countryCode } : {}),
+            });
+          });
+        }
         abuse.recordSuccess();
         return await reply.status(202).header('cache-control', 'no-store').send(job);
       } catch (error) {
-        abuse.recordFailure(error instanceof SeraError ? error.code : undefined);
+        if (validated) {
+          abuse.recordFailure(error instanceof SeraError ? error.code : undefined);
+        }
+        if (!request.canary) {
+          const failureId = `req_${randomUUID().replace(/-/g, '')}`;
+          const now = Date.now();
+          const errCode =
+            error instanceof ZodError ? 'VALIDATION_ERROR' : SeraError.from(error).code;
+          const errMessage =
+            error instanceof ZodError
+              ? (error.issues[0]?.message ?? 'That request was not valid.')
+              : SeraError.from(error).message;
+          void engine.activity.record({
+            id: failureId,
+            kind: 'job',
+            status: 'failed',
+            provider: 'other',
+            ip: requester.ip,
+            ...(requester.place ? { place: requester.place } : {}),
+            ...(requester.countryCode ? { countryCode: requester.countryCode } : {}),
+            handledBy: 'server',
+            errorCode: errCode,
+            errorMessage: errMessage,
+            durationMs: now - startedAt,
+            createdAt: startedAt,
+            updatedAt: now,
+          });
+          void engine.geoIp.resolve(request.clientIp, request.clientGeoHint).then((geo) => {
+            if (!geo) return;
+            void engine.activity.patch(failureId, {
+              place: geo.place,
+              ...(geo.countryCode ? { countryCode: geo.countryCode } : {}),
+            });
+          });
+        }
         throw error;
       }
     },

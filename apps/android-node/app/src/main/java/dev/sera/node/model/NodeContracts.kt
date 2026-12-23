@@ -128,6 +128,37 @@ data class RemoteSubtitleSpec(
 )
 
 @Serializable
+data class TaskRequester(
+    val ip: String,
+    val place: String? = null,
+    val countryCode: String? = null,
+)
+
+@Serializable
+data class TaskActivityEntry(
+    val id: String,
+    val kind: String,
+    val status: String,
+    val provider: String,
+    val targetHost: String? = null,
+    val url: String? = null,
+    val ip: String,
+    val place: String? = null,
+    val countryCode: String? = null,
+    val handledBy: String? = null,
+    val errorCode: String? = null,
+    val errorMessage: String? = null,
+    val durationMs: Long? = null,
+    val createdAt: Long,
+    val updatedAt: Long,
+)
+
+@Serializable
+data class TaskActivityResponse(
+    val entries: List<TaskActivityEntry> = emptyList(),
+)
+
+@Serializable
 data class RemoteTask(
     val id: String,
     val kind: String,
@@ -141,6 +172,8 @@ data class RemoteTask(
     val requires: List<String>? = null,
     val avoid: List<String>? = null,
     val subtitles: RemoteSubtitleSpec? = null,
+    val activityId: String? = null,
+    val requester: TaskRequester? = null,
     val createdAt: Long? = null,
 )
 
