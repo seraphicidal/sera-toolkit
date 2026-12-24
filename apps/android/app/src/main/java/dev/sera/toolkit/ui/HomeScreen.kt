@@ -51,6 +51,7 @@ import dev.sera.toolkit.ui.components.ErrorCard
 import dev.sera.toolkit.ui.components.KindSelectorRow
 import dev.sera.toolkit.ui.components.MediaPreviewHeader
 import dev.sera.toolkit.ui.components.NodeOfflineBanner
+import dev.sera.toolkit.ui.components.PackagingSelector
 import dev.sera.toolkit.ui.components.PrimaryDownloadButton
 import dev.sera.toolkit.ui.components.QualityOptionList
 import dev.sera.toolkit.ui.components.SubtitleOptionsSection
@@ -295,12 +296,19 @@ fun HomeScreen(
                         )
                     }
 
+                    if ((state.selection?.fileCount ?: 0) > 1) {
+                        PackagingSelector(
+                            packaging = state.packaging,
+                            onPackagingChange = onPackagingChange,
+                        )
+                    }
+
                     AdvancedOptionsSection(
                         expanded = state.showAdvanced,
                         onToggleExpanded = onToggleAdvanced,
                         filename = state.filename,
                         onFilenameChange = onFilenameChange,
-                        multipleItems = (state.selection?.fileCount ?: 0) > 1,
+                        multipleItems = false,
                         packaging = state.packaging,
                         onPackagingChange = onPackagingChange,
                         canTrim = state.canTrim,

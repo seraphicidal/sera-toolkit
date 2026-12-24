@@ -91,6 +91,69 @@ class UrlAndInstagramParserTest {
             assertEquals("DcOX3hWFiey", shortcodeFrom("https://www.instagram.com$path".toHttpUrl()))
         }
         assertNull(shortcodeFrom("https://www.instagram.com/nasa/".toHttpUrl()))
+        assertNull(shortcodeFrom("https://www.instagram.com/share/p/BAaBcDeFgH/".toHttpUrl()))
+        assertNull(shortcodeFrom("https://www.instagram.com/share/reel/BAaBcDeFgH/".toHttpUrl()))
+        assertNull(shortcodeFrom("https://www.instagram.com/share/BAaBcDeFgH/".toHttpUrl()))
+        assertTrue(isInstagramSharePath("https://www.instagram.com/share/p/BAaBcDeFgH/".toHttpUrl()))
+        assertFalse(isInstagramSharePath("https://www.instagram.com/p/DcOX3hWFiey/".toHttpUrl()))
+        assertTrue(isInstagramReelPath("https://www.instagram.com/reel/DcOX3hWFiey/".toHttpUrl()))
+        assertFalse(isInstagramReelPath("https://www.instagram.com/p/DcOX3hWFiey/".toHttpUrl()))
+        assertEquals(
+            "3967213292204992434",
+            instagramStoryMediaId("https://www.instagram.com/stories/nasa/3967213292204992434/".toHttpUrl()),
+        )
+        assertEquals(
+            "https://www.instagram.com/p/DcOX3hWFiey",
+            normalizeUrl(normalizeInstagramUrl("https://www.instagram.com/p/DcOX3hWFiey/?img_index=2&igsh=abc".toHttpUrl())).toString(),
+        )
+    }
+
+    @Test
+    fun buildsInstagramSessionHeadersAndParsesEmbedAndLongCarouselFilenames() {
+        val headers = sessionHeaders("  sessionid=tok%3A123; Path=/\r\n")
+        assertEquals("sessionid=tok%3A123", headers["cookie"])
+        assertEquals("empty", headers["sec-fetch-dest"])
+        assertEquals("cors", headers["sec-fetch-mode"])
+        assertEquals("same-origin", headers["sec-fetch-site"])
+
+        val embedHtml = """
+            <div class="Embed">
+              <span class="UsernameText">nasa</span>
+              <img class="EmbeddedMediaImage"
+                src="https://scontent-fra3-2.cdninstagram.com/v/t51/780.webp?stp=dst-jpg_e35_tt6&amp;oe=6B32"
+                srcset="https://scontent-fra3-2.cdninstagram.com/v/t51/780.webp?stp=dst-jpg_e35_tt6&amp;oe=6B32 1280w,https://scontent-fra3-2.cdninstagram.com/v/t51/780.webp?stp=dst-jpg_s640x640&amp;oe=6B32 640w" />
+              <div class="Caption"><a class="CaptionUsername">nasa</a>Deep cosmos<br>view</div>
+            </div>
+        """.trimIndent()
+        val embedMedia = parseInstagramEmbedHtml(embedHtml, "https://www.instagram.com/p/DcOX3hWFiey/".toHttpUrl())
+        assertEquals("nasa", embedMedia?.author)
+        assertEquals("Deep cosmos view", embedMedia?.title)
+        assertEquals("jpg", embedMedia?.items?.firstOrNull()?.container)
+        assertEquals(1280, embedMedia?.items?.firstOrNull()?.width)
+
+        val imagePlans = buildImagePlans(
+            parseYtdlpInfo("""{"id":"img1","title":"Photo","ext":"jpeg","width":1080,"height":1350}""").info,
+            "https://scontent.cdninstagram.com/v/photo.jpeg",
+        )
+        assertEquals("jpg", imagePlans.first().container)
+
+        val longCaption = "Photo by nasa on December 23 2026 May be an image of deep space galaxies and nebulae captured in high detail across the sky"
+        val slide1 = mediaFilename(author = "nasa", title = longCaption, container = "jpg", index = 1)
+        val slide2 = mediaFilename(author = "nasa", title = longCaption, container = "jpg", index = 2)
+        assertTrue(slide1 != slide2)
+        assertTrue(slide1.endsWith("(1).jpg"))
+        assertTrue(slide2.endsWith("(2).jpg"))
+        assertTrue(slide1.removeSuffix(".jpg").length <= 120)
+        assertTrue(slide2.removeSuffix(".jpg").length <= 120)
+
+        val taken = HashSet<String>()
+        val maxName = "${"a".repeat(120)}.jpg"
+        val first = dedupeFilename(maxName, taken)
+        val second = dedupeFilename(maxName, taken)
+        assertTrue(first != second)
+        assertTrue(second.endsWith(" (2).jpg"))
+        assertTrue(second.removeSuffix(".jpg").length <= 120)
+        assertEquals(second, buildFilename(second.removeSuffix(".jpg"), "jpg"))
     }
 
     @Test

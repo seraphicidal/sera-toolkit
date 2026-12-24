@@ -34,6 +34,7 @@ import dev.sera.toolkit.model.PackagingMode
 import dev.sera.toolkit.model.ServiceInfo
 import dev.sera.toolkit.model.SubtitleFormat
 import dev.sera.toolkit.model.SubtitleRequest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -371,6 +372,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         error = null,
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: SeraApiException) {
                 _homeState.update {
                     it.copy(
@@ -628,6 +631,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val health = healthDeferred.await()
                 val info = infoDeferred.await()
                 _connectionTestState.value = ConnectionTestState.Success(health, info)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: SeraApiException) {
                 _connectionTestState.value = ConnectionTestState.Failure(e.apiError)
             } catch (_: Exception) {

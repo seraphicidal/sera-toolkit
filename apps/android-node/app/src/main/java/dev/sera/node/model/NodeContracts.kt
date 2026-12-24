@@ -13,6 +13,7 @@ val SeraJson = Json {
     ignoreUnknownKeys = true
     encodeDefaults = true
     explicitNulls = false
+    coerceInputValues = true
 }
 
 const val DEFAULT_INSTAGRAM_USER_AGENT =

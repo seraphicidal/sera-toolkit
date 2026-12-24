@@ -412,7 +412,10 @@ class NodeForegroundService : Service() {
                     capacity = capacity,
                     networkClass = "residential",
                     role = settings.nodeRole,
-                    features = NodeServicePolicy.buildNodeFeatures(settings.instagramSessionId),
+                    features = NodeServicePolicy.buildNodeFeatures(
+                        instagramSessionId = settings.instagramSessionId,
+                        instagramEnabled = "instagram" in activeProviders,
+                    ),
                     transport = netState.transport.wireValueOrNull(),
                     appVersion = BuildConfig.VERSION_NAME.take(64),
                     ytdlpVersion = toolsInfo?.ytdlpVersion?.take(64),

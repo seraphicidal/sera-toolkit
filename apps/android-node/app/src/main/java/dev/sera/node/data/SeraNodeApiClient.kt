@@ -479,7 +479,16 @@ class SeraNodeApiClient(
         return withContext(Dispatchers.IO) {
             response.use { res ->
                 when (res.code) {
-                    409 -> throw TaskCancelledException()
+                    409 -> {
+                        val raw = res.body?.string().orEmpty()
+                        val parsed = runCatching {
+                            if (raw.isBlank()) null else SeraJson.decodeFromString<AcceptedResponse>(raw)
+                        }.getOrNull()
+                        if (parsed?.superseded == true && parsed.cancelled != true) {
+                            throw ApiStatusException(409, "upload superseded for $fileName")
+                        }
+                        throw TaskCancelledException()
+                    }
                     401, 403 -> throw FatalAuthException(res.code)
                     416 -> {
                         val serverReceived = res.header("X-Sera-Received-Bytes")?.toLongOrNull() ?: 0L
@@ -496,6 +505,9 @@ class SeraNodeApiClient(
                         if (parsed.cancelled == true) throw TaskCancelledException()
                         if (!parsed.accepted) {
                             throw ApiStatusException(res.code, "server did not accept uploaded file $fileName")
+                        }
+                        if (parsed.complete == false) {
+                            throw UploadOffsetMismatchException(parsed.sizeBytes ?: 0L)
                         }
                         parsed
                     }

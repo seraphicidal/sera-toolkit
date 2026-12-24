@@ -695,7 +695,7 @@ export interface InstagramHotConfig {
   readonly webApiAppId: string;
   readonly userAgent: string;
   readonly cdnHosts: readonly string[];
-  readonly strategyOrder: readonly ('ytdlp' | 'web-api' | 'oembed')[];
+  readonly strategyOrder: readonly ('ytdlp' | 'web-api' | 'embed' | 'oembed')[];
 }
 
 export interface ProviderHotConfig {

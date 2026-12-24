@@ -124,6 +124,28 @@ describe('dedupeFilename', () => {
     dedupeFilename('A.mp4', taken);
     expect(dedupeFilename('a.mp4', taken)).toBe('a (2).mp4');
   });
+
+  it('keeps numbered and deduped stems within the 120-character server limit', () => {
+    const longTitle =
+      'Photo by nasa on December 23 2026 May be an image of deep space galaxies and nebulae captured in high detail across the sky';
+    const first = mediaFilename({ author: 'nasa', title: longTitle, container: 'jpg', index: 1 });
+    const second = mediaFilename({ author: 'nasa', title: longTitle, container: 'jpg', index: 2 });
+    expect(first).not.toBe(second);
+    expect(first.endsWith('(1).jpg')).toBe(true);
+    expect(second.endsWith('(2).jpg')).toBe(true);
+    expect(first.slice(0, -4).length).toBeLessThanOrEqual(120);
+    expect(second.slice(0, -4).length).toBeLessThanOrEqual(120);
+
+    const taken = new Set<string>();
+    const maxStemName = `${'a'.repeat(120)}.jpg`;
+    const d1 = dedupeFilename(maxStemName, taken);
+    const d2 = dedupeFilename(maxStemName, taken);
+    expect(d1).toBe(maxStemName);
+    expect(d2).not.toBe(d1);
+    expect(d2.endsWith(' (2).jpg')).toBe(true);
+    expect(d2.slice(0, -4).length).toBeLessThanOrEqual(120);
+    expect(buildFilename(d2.slice(0, -4), 'jpg')).toBe(d2);
+  });
 });
 
 describe('assertSafeFilename', () => {

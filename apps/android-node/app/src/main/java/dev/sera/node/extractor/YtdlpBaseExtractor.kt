@@ -27,6 +27,7 @@ data class ExtractionExecutionContext(
     val maxItemsPerJob: Int = 50,
     val resolveTimeoutMs: Long = 60_000L,
     val allowDegraded: Boolean = false,
+    val requireSession: Boolean = false,
     val isCancelled: () -> Boolean = { false },
 )
 

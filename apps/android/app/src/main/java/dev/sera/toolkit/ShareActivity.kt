@@ -134,12 +134,24 @@ class ShareActivity : ComponentActivity() {
             intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.let { texts.add(it.toString()) }
             intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.let { texts.add(it.toString()) }
             intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.let { texts.add(it.toString()) }
+            intent.dataString?.takeIf { it.isNotBlank() }?.let { texts.add(it) }
             if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
                 intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT)?.forEach {
                     texts.add(it?.toString())
                 }
                 intent.getStringArrayListExtra(Intent.EXTRA_TEXT)?.forEach {
                     texts.add(it)
+                }
+            }
+            val clip = intent.clipData
+            if (clip != null) {
+                for (index in 0 until clip.itemCount) {
+                    val item = clip.getItemAt(index)
+                    item.text?.let { texts.add(it.toString()) }
+                    item.htmlText?.let { texts.add(it) }
+                    item.uri?.toString()?.takeIf { it.startsWith("http", ignoreCase = true) }?.let {
+                        texts.add(it)
+                    }
                 }
             }
             return texts

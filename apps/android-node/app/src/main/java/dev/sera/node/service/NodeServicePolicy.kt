@@ -43,9 +43,12 @@ object NodeServicePolicy {
 
     fun shouldStopOnStickyRestart(serviceEnabled: Boolean): Boolean = !serviceEnabled
 
-    fun buildNodeFeatures(instagramSessionId: String?): List<String> {
+    fun buildNodeFeatures(
+        instagramSessionId: String?,
+        instagramEnabled: Boolean = true,
+    ): List<String> {
         val features = mutableListOf("trim", "subtitles", "items")
-        if (!instagramSessionId.isNullOrBlank()) {
+        if (instagramEnabled && !instagramSessionId.isNullOrBlank()) {
             features += "instagram-session"
         }
         return features
@@ -73,7 +76,10 @@ object NodeServicePolicy {
             is FatalAuthException -> false
             is NonRetryableUploadException -> false
             is UploadOffsetMismatchException -> true
-            is ApiStatusException -> error.statusCode >= 500 || error.statusCode == 408 || error.statusCode == 429
+            is ApiStatusException -> error.statusCode >= 500 ||
+                error.statusCode == 408 ||
+                error.statusCode == 409 ||
+                error.statusCode == 429
             is IOException -> true
             else -> false
         }

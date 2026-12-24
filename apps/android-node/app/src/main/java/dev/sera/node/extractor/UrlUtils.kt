@@ -267,7 +267,10 @@ val DEFAULT_INSTAGRAM_CDN_HOSTS = listOf(
     "fbcdn.net",
 )
 
-private val INSTAGRAM_SHORTCODE_REGEX = Regex("""/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)""")
+private val INSTAGRAM_SHORTCODE_REGEX = Regex("""^/(?:([^/]+)/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)(?:/|$)""", RegexOption.IGNORE_CASE)
+private val INSTAGRAM_SHARE_PATH_REGEX = Regex("""^/share(?:/|$)""", RegexOption.IGNORE_CASE)
+private val INSTAGRAM_REEL_PATH_REGEX = Regex("""^/(?:[^/]+/)?(?:reel|reels|tv)/[A-Za-z0-9_-]+(?:/|$)""", RegexOption.IGNORE_CASE)
+private val INSTAGRAM_STORY_ID_REGEX = Regex("""^/stories/[^/]+/(\d+)(?:/|$)""", RegexOption.IGNORE_CASE)
 private val MASTODON_STATUS_PATH_REGEX = Regex("""^/(@[^/]+/\d+|users/[^/]+/statuses/\d+)/?$""")
 private val GDRIVE_PATH_ID_REGEX = Regex("""/(?:file|document|presentation|spreadsheets)/d/([a-zA-Z0-9_-]{6,})""", RegexOption.IGNORE_CASE)
 private val GDRIVE_QUERY_ID_REGEX = Regex("""^[a-zA-Z0-9_-]{6,}$""")
@@ -709,10 +712,25 @@ fun normalizeInstagramUrl(url: HttpUrl): HttpUrl =
     url.newBuilder()
         .scheme("https")
         .host("www.instagram.com")
+        .removeAllQueryParameters("img_index")
         .build()
 
-fun shortcodeFrom(url: HttpUrl): String? =
-    INSTAGRAM_SHORTCODE_REGEX.find(url.encodedPath)?.groupValues?.get(1)
+fun isInstagramSharePath(url: HttpUrl): Boolean =
+    INSTAGRAM_SHARE_PATH_REGEX.containsMatchIn(url.encodedPath)
+
+fun isInstagramReelPath(url: HttpUrl): Boolean =
+    INSTAGRAM_REEL_PATH_REGEX.containsMatchIn(url.encodedPath)
+
+fun instagramStoryMediaId(url: HttpUrl): String? =
+    INSTAGRAM_STORY_ID_REGEX.find(url.encodedPath)?.groupValues?.get(1)
+
+fun shortcodeFrom(url: HttpUrl): String? {
+    if (isInstagramSharePath(url)) return null
+    val match = INSTAGRAM_SHORTCODE_REGEX.find(url.encodedPath) ?: return null
+    val prefix = match.groupValues[1]
+    if (prefix.equals("share", ignoreCase = true)) return null
+    return match.groupValues[2].takeIf { it.isNotEmpty() }
+}
 
 fun mediaIdFromShortcode(shortcode: String): String {
     var id = BigInteger.ZERO
@@ -733,7 +751,9 @@ fun isAllowedMediaUrl(
     requireHttps: Boolean = true,
 ): Boolean {
     if (value.isNullOrBlank()) return false
-    val parsed = value.toHttpUrlOrNull() ?: return false
+    val trimmed = value.trim()
+    if (trimmed.length > 2048 || hasForbiddenUrlChar(trimmed)) return false
+    val parsed = trimmed.toHttpUrlOrNull() ?: return false
     if (parsed.encodedUsername.isNotEmpty() || parsed.encodedPassword.isNotEmpty()) return false
     if (requireHttps) {
         if (!parsed.isHttps || parsed.port != 443) return false

@@ -281,7 +281,10 @@ class SeraNodeTaskRunner(
         hotConfig: ProviderHotConfig?,
     ): String {
         val fingerprint = when (extractorId) {
-            "instagram" -> "ig:${shortHash(config.instagramSessionId.orEmpty())}"
+            "instagram" -> {
+                val igHot = hotConfig?.instagram
+                "ig:${shortHash(config.instagramSessionId.orEmpty())}|${igHot?.webApiAppId.orEmpty()}|${igHot?.userAgent.orEmpty()}|${igHot?.cdnHosts.orEmpty().joinToString(",")}|${igHot?.strategyOrder.orEmpty().joinToString(",")}"
+            }
             "youtube" -> "yt:${config.youtubePlayerClients.orEmpty()}|${config.youtubePotProviderUrl.orEmpty()}|${hotConfig?.youtube?.playerClients.orEmpty().joinToString(",")}|${hotConfig?.youtube?.potProviderUrl.orEmpty()}|${hotConfig?.youtube?.extraArgs.orEmpty().joinToString("\u001F")}|${hotConfig?.youtube?.remoteComponents.orEmpty().joinToString(",")}"
             "reddit" -> "rd:${config.redditClientId.orEmpty()}|${shortHash(config.redditClientSecret.orEmpty())}"
             else -> ""
@@ -318,10 +321,10 @@ class SeraNodeTaskRunner(
             hotConfig = hotConfig,
             resolveTimeoutMs = (config.jobTimeoutSeconds.coerceAtMost(90) * 1000L).coerceAtLeast(30_000L),
             allowDegraded = false,
+            requireSession = requireSession,
             isCancelled = isCancelled,
         )
 
-        var wasDegraded = false
         val result = try {
             extractor.resolve(canonical, execContext)
         } catch (error: Throwable) {
@@ -334,7 +337,6 @@ class SeraNodeTaskRunner(
                 !isDefinitive(failure)
             ) {
                 try {
-                    wasDegraded = true
                     extractor.resolve(canonical, execContext.copy(allowDegraded = true))
                 } catch (degradedError: Throwable) {
                     if (degradedError is CancellationException) throw degradedError
@@ -364,6 +366,8 @@ class SeraNodeTaskRunner(
                 throw sera
             }
         }
+
+        val wasDegraded = result.media.metadata?.get("degraded") != null
 
         val sanitizedResult = result.copy(media = sanitizeResolvedMedia(result.media))
         val rawBytes = (sanitizedResult.rawInfoJson?.length?.toLong() ?: 0L) * 2L
@@ -776,6 +780,11 @@ class SeraNodeTaskRunner(
                         onFraction(frac, step, p.bytesDownloaded, p.bytesTotal, p.speedBytesPerSecond, p.etaSeconds)
                     }
                 }
+                val allowedHosts = if (resolved.provider == "instagram") {
+                    hotConfig?.instagram?.cdnHosts?.takeIf { it.isNotEmpty() } ?: DEFAULT_INSTAGRAM_CDN_HOSTS
+                } else {
+                    null
+                }
                 try {
                     httpFetcher.downloadDirect(
                         url = plan.fetch.url,
@@ -783,6 +792,9 @@ class SeraNodeTaskRunner(
                         maxBytes = config.maxFilesizeBytes,
                         timeoutMs = timeoutMs,
                         allowPrivateAddresses = config.allowPrivateAddresses,
+                        allowUrl = { candidate ->
+                            allowedHosts == null || hostMatchesAny(candidate.host, allowedHosts)
+                        },
                         isCancelled = isCancelled,
                         onProgress = { progress -> resultRef.set(progress) },
                     )
@@ -1560,7 +1572,15 @@ private fun renameToActualFormat(path: File, claimed: String): File {
     if (actual == null || !contradicts(claimed, actual)) return path
     val base = path.name.substringBeforeLast('.', path.name)
     val corrected = File(path.parentFile, "$base.$actual")
-    return if (path.renameTo(corrected)) corrected else path
+    if (corrected == path) return path
+    if (corrected.exists()) corrected.delete()
+    if (path.renameTo(corrected)) return corrected
+    return try {
+        moveFile(path, corrected)
+        corrected
+    } catch (_: Exception) {
+        path
+    }
 }
 
 private fun moveFile(source: File, destination: File) {
@@ -1618,7 +1638,7 @@ fun sanitizeResolvedMedia(media: ResolvedMedia): ResolvedMedia {
                         ?.ifEmpty { null },
                     useExtractors = fetch.useExtractors?.trim()?.take(128)?.ifEmpty { null },
                 )
-                is FetchPlan.Direct -> fetch
+                is FetchPlan.Direct -> fetch.copy(url = fetch.url.trim())
             }
             plan.copy(
                 label = plan.label.trim().take(64).ifEmpty { plan.container.uppercase() },
@@ -1643,6 +1663,8 @@ fun sanitizeResolvedMedia(media: ResolvedMedia): ResolvedMedia {
         item.copy(
             sourceId = item.sourceId?.trim()?.takeIf { it.isNotEmpty() }?.let { stableSourceId(it) },
             title = item.title?.trim()?.take(500)?.ifEmpty { null },
+            thumbnailUrl = item.thumbnailUrl?.trim()?.takeIf { it.isNotEmpty() && it.length <= 2048 },
+            thumbnailFallbackUrl = item.thumbnailFallbackUrl?.trim()?.takeIf { it.isNotEmpty() && it.length <= 2048 },
             width = item.width?.takeIf { it > 0 },
             height = item.height?.takeIf { it > 0 },
             duration = item.duration?.takeIf { it.isFinite() && it >= 0.0 },
@@ -1654,9 +1676,12 @@ fun sanitizeResolvedMedia(media: ResolvedMedia): ResolvedMedia {
     }
     return media.copy(
         providerLabel = media.providerLabel.trim().take(64).ifEmpty { media.provider.take(64) },
+        url = media.url.trim(),
         title = media.title.trim().take(500).ifEmpty { "Untitled" },
         description = media.description?.trim()?.take(5_000)?.ifEmpty { null },
         author = media.author?.trim()?.take(200)?.ifEmpty { null },
+        authorUrl = media.authorUrl?.trim()?.takeIf { it.isNotEmpty() && it.length <= 2048 },
+        thumbnailUrl = media.thumbnailUrl?.trim()?.takeIf { it.isNotEmpty() && it.length <= 2048 },
         duration = media.duration?.takeIf { it.isFinite() && it >= 0.0 },
         items = sanitizedItems,
     )

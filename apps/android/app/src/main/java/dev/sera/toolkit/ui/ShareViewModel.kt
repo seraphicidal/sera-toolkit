@@ -16,6 +16,7 @@ import dev.sera.toolkit.model.MediaInfo
 import dev.sera.toolkit.model.MediaKind
 import dev.sera.toolkit.model.PackagingMode
 import dev.sera.toolkit.model.ServiceInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -189,6 +190,8 @@ class ShareViewModel(application: Application) : AndroidViewModel(application) {
                 maxItems = maxItems,
                 nodesOffline = nodesOffline,
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: SeraApiException) {
             val fetchedServiceInfo = infoDeferred.await() ?: serviceInfo
             serviceInfo = fetchedServiceInfo

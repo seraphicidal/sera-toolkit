@@ -41,6 +41,16 @@ export function buildFilename(stem: string, ext: string, fallbackStem = 'media')
   return `${sanitizeStem(stem, fallbackStem)}.${sanitizeExtension(ext)}`;
 }
 
+function truncateStemTo(stem: string, maxLength: number): string {
+  if (maxLength <= 0) return '';
+  if (stem.length <= maxLength) return stem;
+  const cut =
+    sliceUtf16Safe(stem, maxLength)
+      .replace(/\s+\S*$/, '')
+      .trim() || sliceUtf16Safe(stem, maxLength);
+  return cut.replace(/[.\-\s]+$/, '').trim();
+}
+
 export function mediaFilename(parts: {
   author?: string | undefined;
   title?: string | undefined;
@@ -51,7 +61,9 @@ export function mediaFilename(parts: {
   const title = parts.title ? sanitizeStem(parts.title, '') : '';
   let stem = [author, title].filter(Boolean).join(' - ');
   if (parts.index !== undefined && parts.index > 0) {
-    stem = stem ? `${stem} (${parts.index})` : `media (${parts.index})`;
+    const suffix = ` (${parts.index})`;
+    const base = truncateStemTo(stem, MAX_STEM_LENGTH - suffix.length);
+    stem = base ? `${base}${suffix}` : `media${suffix}`;
   }
   return buildFilename(stem, String(parts.container));
 }
@@ -65,13 +77,17 @@ export function dedupeFilename(name: string, taken: Set<string>): string {
   const ext = extname(name);
   const stem = name.slice(0, name.length - ext.length);
   for (let n = 2; n < 10_000; n += 1) {
-    const candidate = `${stem} (${n})${ext}`;
+    const suffix = ` (${n})`;
+    const base = truncateStemTo(stem, MAX_STEM_LENGTH - suffix.length) || 'media';
+    const candidate = `${base}${suffix}${ext}`;
     if (!taken.has(candidate.toLowerCase())) {
       taken.add(candidate.toLowerCase());
       return candidate;
     }
   }
-  const unique = `${stem} (${Date.now()})${ext}`;
+  const suffix = ` (${Date.now()})`;
+  const base = truncateStemTo(stem, MAX_STEM_LENGTH - suffix.length) || 'media';
+  const unique = `${base}${suffix}${ext}`;
   taken.add(unique.toLowerCase());
   return unique;
 }

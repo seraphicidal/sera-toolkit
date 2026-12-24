@@ -230,7 +230,7 @@ class OkHttpFetcher(
 
         val opened = openWithRedirects(
             initialUrl = parsed,
-            headers = emptyMap(),
+            headers = mapOf("Accept-Encoding" to "identity"),
             keepCookies = false,
             allowPrivateAddresses = allowPrivateAddresses,
             timeoutMs = timeoutMs,
@@ -307,6 +307,14 @@ class OkHttpFetcher(
                         if (received == 0L) {
                             destination.delete()
                             throw seraError(SeraErrorCode.MEDIA_UNAVAILABLE, detail = "server returned an empty file")
+                        }
+                        val contentEncoding = response.header("content-encoding")?.trim()
+                        if (declared != null && contentEncoding.isNullOrEmpty() && received < declared) {
+                            destination.delete()
+                            throw seraError(
+                                SeraErrorCode.NETWORK_ERROR,
+                                detail = "incomplete download: received $received of $declared bytes",
+                            )
                         }
 
                         onProgress(

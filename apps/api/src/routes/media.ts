@@ -19,12 +19,13 @@ import {
 } from '../plugins/client.js';
 import { clientAbortSignal } from '../plugins/disconnect.js';
 
-const MAX_THUMBNAIL_BYTES = 4 * 1024 * 1024;
+const MAX_THUMBNAIL_BYTES = 8 * 1024 * 1024;
 
 const MAX_IMPORT_BODY_BYTES = 512 * 1024;
 
 const IMAGE_TYPES = new Set([
   'image/jpeg',
+  'image/jpg',
   'image/png',
   'image/webp',
   'image/gif',

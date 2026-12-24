@@ -2,6 +2,8 @@ package dev.sera.toolkit.domain
 
 import dev.sera.toolkit.model.DownloadOption
 import dev.sera.toolkit.model.MediaKind
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -150,7 +152,20 @@ object Formatters {
     fun isSafeDownloadPath(path: String?): Boolean {
         if (path.isNullOrBlank() || path.length > 2_048) return false
         if (!path.startsWith("/api/") || path.startsWith("//")) return false
-        if (path.contains('\\') || path.contains("..") || path.contains('@')) return false
-        return path.none { it.code < 0x20 || it.code == 0x7f }
+        if (path.contains('\\') || path.contains('@')) return false
+        if (path.any { it.code < 0x20 || it.code == 0x7f }) return false
+        val pathOnly = path.substringBefore('?').substringBefore('#')
+        for (segment in pathOnly.split('/')) {
+            if (segment == "." || segment == "..") return false
+            val decoded = try {
+                URLDecoder.decode(segment, StandardCharsets.UTF_8.name())
+            } catch (_: Exception) {
+                return false
+            }
+            if (decoded == "." || decoded == ".." || decoded.contains('/') || decoded.contains('\\')) {
+                return false
+            }
+        }
+        return true
     }
 }

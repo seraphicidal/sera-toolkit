@@ -146,6 +146,10 @@ class ConnectivityAndPolicyTest {
             listOf("trim", "subtitles", "items", "instagram-session"),
             NodeServicePolicy.buildNodeFeatures("12345%3Asession"),
         )
+        assertEquals(
+            listOf("trim", "subtitles", "items"),
+            NodeServicePolicy.buildNodeFeatures("12345%3Asession", instagramEnabled = false),
+        )
     }
 
     @Test
@@ -167,6 +171,7 @@ class ConnectivityAndPolicyTest {
         assertTrue(NodeServicePolicy.isRetryableUploadFailure(IOException("wifi handoff reset")))
         assertTrue(NodeServicePolicy.isRetryableUploadFailure(ApiStatusException(502, "bad gateway")))
         assertTrue(NodeServicePolicy.isRetryableUploadFailure(ApiStatusException(503, "unavailable")))
+        assertTrue(NodeServicePolicy.isRetryableUploadFailure(ApiStatusException(409, "superseded")))
         assertTrue(NodeServicePolicy.isRetryableUploadFailure(ApiStatusException(429, "rate limit")))
 
         assertFalse(NodeServicePolicy.isRetryableUploadFailure(TaskCancelledException()))

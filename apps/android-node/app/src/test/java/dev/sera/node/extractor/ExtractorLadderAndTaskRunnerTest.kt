@@ -415,9 +415,89 @@ class ExtractorLadderAndTaskRunnerTest {
         assertTrue(requestedUrl?.contains("/api/v1/media/") == true)
         assertEquals("sessionid=sess%3D123", sentHeaders["cookie"])
         assertEquals("936619743392459", sentHeaders["x-ig-app-id"])
+        assertEquals("empty", sentHeaders["sec-fetch-dest"])
+        assertEquals("cors", sentHeaders["sec-fetch-mode"])
+        assertEquals("same-origin", sentHeaders["sec-fetch-site"])
         assertEquals("web-api", resolved.media.metadata?.get("source")?.content)
         assertEquals("web-api", resolved.media.metadata?.get("extractionStrategy")?.content)
         assertTrue(resolved.media.items[1].plans.any { it.kind == "audio" && it.container == "mp3" })
+    }
+
+    @Test
+    fun instagramExpandsShareLinksAndUsesEmbedInDegradedMode() = runTest {
+        val noOpExecutor = object : MediaCommandExecutor {
+            override suspend fun dumpInfo(url: String, options: YtdlpProbeOptions): ParsedYtdlpOutput {
+                throw seraError(SeraErrorCode.UNSUPPORTED_SOURCE, detail = "no video in post")
+            }
+
+            override suspend fun download(options: YtdlpDownloadOptions) = Unit
+            override suspend fun downloadSubtitles(options: YtdlpSubtitleOptions) = throw UnsupportedOperationException()
+            override suspend fun probeMedia(path: File, timeoutMs: Long, isCancelled: () -> Boolean) = throw UnsupportedOperationException()
+            override suspend fun keyframeAtOrBefore(path: File, seconds: Double, timeoutMs: Long, isCancelled: () -> Boolean) = null
+            override suspend fun runFfmpeg(args: List<String>, workDir: File, timeoutMs: Long, onStdoutLine: ((String) -> Unit)?, isCancelled: () -> Boolean) = throw UnsupportedOperationException()
+        }
+
+        val shareFetcher = object : HttpFetcher {
+            override suspend fun fetchNoFollow(
+                url: HttpUrl,
+                maxBytes: Long,
+                headers: Map<String, String>,
+                allowPrivateAddresses: Boolean,
+                timeoutMs: Long,
+                userAgent: String,
+                isCancelled: () -> Boolean,
+            ): HttpTextResponse = HttpTextResponse(
+                body = "",
+                url = url.toString(),
+                status = 302,
+                headers = mapOf("location" to "https://www.instagram.com/accounts/login/?next=%2Fp%2FDcOX3hWFiey%2F"),
+            )
+
+            override suspend fun fetchText(
+                url: HttpUrl,
+                maxBytes: Long,
+                headers: Map<String, String>,
+                keepCookies: Boolean,
+                allowPrivateAddresses: Boolean,
+                timeoutMs: Long,
+                userAgent: String,
+                isCancelled: () -> Boolean,
+            ): HttpTextResponse = HttpTextResponse(
+                body = """
+                    <div class="Embed">
+                      <span class="UsernameText">nasa</span>
+                      <img class="EmbeddedMediaImage"
+                        src="https://scontent.cdninstagram.com/v/t51/full.jpg"
+                        srcset="https://scontent.cdninstagram.com/v/t51/full.jpg 1280w" />
+                      <div class="Caption"><a class="CaptionUsername">nasa</a>Nebula photo</div>
+                    </div>
+                """.trimIndent(),
+                url = url.toString(),
+            )
+
+            override suspend fun downloadDirect(
+                url: String,
+                destination: File,
+                maxBytes: Long,
+                timeoutMs: Long,
+                allowPrivateAddresses: Boolean,
+                allowUrl: (HttpUrl) -> Boolean,
+                isCancelled: () -> Boolean,
+                onProgress: (DirectDownloadProgress) -> Unit,
+            ) = throw UnsupportedOperationException()
+        }
+
+        val extractor = InstagramExtractor(noOpExecutor, shareFetcher)
+        val degradedContext = ExtractionExecutionContext(
+            runtimeConfig = NodeRuntimeConfig(apiBaseUrl = "https://api.example.com", nodeToken = "tok"),
+            hotConfig = ProviderHotConfig(),
+            allowDegraded = true,
+        )
+        val resolved = extractor.resolve("https://www.instagram.com/share/p/BAopaqueToken/".toHttpUrl(), degradedContext)
+        assertEquals("https://www.instagram.com/p/DcOX3hWFiey", resolved.media.url)
+        assertEquals("embed", resolved.media.metadata?.get("source")?.content)
+        assertEquals("image", resolved.media.items.single().kind)
+        assertEquals(1280, resolved.media.items.single().width)
     }
 
     @Test

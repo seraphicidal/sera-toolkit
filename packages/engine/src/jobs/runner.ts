@@ -181,7 +181,8 @@ export class JobRunner {
           (resolved.metadata?.source === 'web-api' ||
             ((resolved.type === 'collection' ||
               resolved.items.some((item) => item.kind === 'image')) &&
-              resolved.metadata?.source !== 'oembed')));
+              resolved.metadata?.source !== 'oembed' &&
+              resolved.metadata?.source !== 'embed')));
       const networkClass = remoteNetworkClassFor(
         remoteBackend,
         spec.provider,

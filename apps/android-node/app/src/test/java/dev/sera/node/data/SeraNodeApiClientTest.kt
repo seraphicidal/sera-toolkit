@@ -252,6 +252,16 @@ class SeraNodeApiClientTest {
         val cancelReq = server.takeRequest()
         assertEquals("/internal/extraction/0123456789abcdef/file?name=video.mp4&mime=video%2Fmp4", cancelReq.path)
 
+        server.enqueue(MockResponse().setResponseCode(409).setBody("""{"accepted":false,"superseded":true}"""))
+        var supersededRetryable = false
+        try {
+            client.uploadFile(baseUrl, "tok_123", "0123456789abcdef", file, "photo.jpg", "image/jpeg")
+        } catch (err: ApiStatusException) {
+            supersededRetryable = err.statusCode == 409
+        }
+        assertTrue(supersededRetryable)
+        server.takeRequest()
+
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"accepted":true}"""))
         assertTrue(client.completeTask(baseUrl, "tok_123", "0123456789abcdef").accepted)
         val completeReq = server.takeRequest()

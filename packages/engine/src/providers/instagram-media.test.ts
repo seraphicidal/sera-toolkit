@@ -3,12 +3,17 @@ import {
   cdnExpiry,
   INSTAGRAM_MEDIA_HOSTS,
   isAllowedMediaUrl,
+  isReelPath,
+  isSharePath,
   itemsFrom,
   mediaFromImport,
-  sessionHeaders,
   mediaIdFromShortcode,
+  parseEmbedHtml,
+  sanitizeSessionId,
+  sessionHeaders,
   shortcodeFrom,
   slidesFrom,
+  storyMediaIdFrom,
   titleFor,
   type InstagramNode,
 } from './instagram-media.js';
@@ -123,11 +128,72 @@ describe('Instagram media normalization', () => {
 });
 
 describe('sessionHeaders', () => {
-  it('sends the session where Instagram looks for it, and nothing extra', () => {
+  it('sends the session and fetch-metadata headers Instagram requires', () => {
     const headers = sessionHeaders('a-session-value');
     expect(headers.cookie).toBe('sessionid=a-session-value');
     expect(headers['x-ig-app-id']).toBe('936619743392459');
-    expect(Object.keys(headers).sort()).toEqual(['cookie', 'x-ig-app-id', 'x-requested-with']);
+    expect(headers['sec-fetch-dest']).toBe('empty');
+    expect(headers['sec-fetch-mode']).toBe('cors');
+    expect(headers['sec-fetch-site']).toBe('same-origin');
+    expect(Object.keys(headers).sort()).toEqual([
+      'cookie',
+      'sec-fetch-dest',
+      'sec-fetch-mode',
+      'sec-fetch-site',
+      'x-ig-app-id',
+      'x-requested-with',
+    ]);
+  });
+
+  it('sanitizes pasted sessionid cookies and control characters', () => {
+    expect(sanitizeSessionId('  sessionid=abc%3A123; Path=/\r\n')).toBe('abc%3A123');
+    expect(sanitizeSessionId('SESSIONID=xyz')).toBe('xyz');
+    expect(sessionHeaders('sessionid=clean-token').cookie).toBe('sessionid=clean-token');
+  });
+});
+
+describe('container detection and embed parsing', () => {
+  it('prefers Instagram stp transcode parameter over legacy path extension', () => {
+    const items = itemsFrom(
+      image(
+        'transcoded',
+        1080,
+        'https://scontent.cdninstagram.com/v/t51.82787-15/photo.webp?stp=dst-jpg_e35_tt6',
+      ),
+      50,
+    );
+    expect(items[0]?.container).toBe('jpg');
+    expect(items[0]?.plans[0]?.container).toBe('jpg');
+  });
+
+  it('extracts full-resolution photo and caption from public embed HTML', () => {
+    const html = `
+      <div class="Embed">
+        <span class="UsernameText">nasa</span>
+        <img class="EmbeddedMediaImage"
+          src="https://scontent-fra3-2.cdninstagram.com/v/t51.82787-15/780_n.jpg?stp=dst-jpg_e35_tt6&amp;oe=6B32"
+          srcset="https://scontent-fra3-2.cdninstagram.com/v/t51.82787-15/780_n.jpg?stp=dst-jpg_e35_tt6&amp;oe=6B32 1280w,https://scontent-fra3-2.cdninstagram.com/v/t51.82787-15/780_n.jpg?stp=dst-jpg_s640x640&amp;oe=6B32 640w" />
+        <div class="Caption">
+          <a class="CaptionUsername">nasa</a>
+          With your powers combined<br>Space cosmos
+          <div class="CaptionComments">View all comments</div>
+        </div>
+      </div>
+    `;
+    const media = parseEmbedHtml(html, new URL('https://www.instagram.com/p/DcOX3hWFiey/'));
+    expect(media).toBeDefined();
+    expect(media?.author).toBe('nasa');
+    expect(media?.authorUrl).toBe('https://www.instagram.com/nasa/');
+    expect(media?.title).toBe('With your powers combined Space cosmos');
+    expect(media?.items[0]?.width).toBe(1280);
+    expect(media?.items[0]?.plans[0]?.label).toBe('Original');
+    expect(media?.items[0]?.plans[0]?.fetch).toEqual({
+      via: 'direct',
+      url: 'https://scontent-fra3-2.cdninstagram.com/v/t51.82787-15/780_n.jpg?stp=dst-jpg_e35_tt6&oe=6B32',
+    });
+    expect(media?.thumbnailUrl).toBe(
+      'https://scontent-fra3-2.cdninstagram.com/v/t51.82787-15/780_n.jpg?stp=dst-jpg_s640x640&oe=6B32',
+    );
   });
 });
 
@@ -185,6 +251,18 @@ describe('shortcodeFrom', () => {
       expect(shortcodeFrom(new URL(`https://www.instagram.com${path}`)), path).toBe('DcOX3hWFiey');
     }
     expect(shortcodeFrom(new URL('https://www.instagram.com/nasa/'))).toBeUndefined();
+    expect(shortcodeFrom(new URL('https://www.instagram.com/share/p/BAaBcDeFgH/'))).toBeUndefined();
+    expect(
+      shortcodeFrom(new URL('https://www.instagram.com/share/reel/BAaBcDeFgH/')),
+    ).toBeUndefined();
+    expect(shortcodeFrom(new URL('https://www.instagram.com/share/BAaBcDeFgH/'))).toBeUndefined();
+    expect(isSharePath(new URL('https://www.instagram.com/share/p/BAaBcDeFgH/'))).toBe(true);
+    expect(isSharePath(new URL('https://www.instagram.com/p/DcOX3hWFiey/'))).toBe(false);
+    expect(isReelPath(new URL('https://www.instagram.com/reel/DcOX3hWFiey/'))).toBe(true);
+    expect(isReelPath(new URL('https://www.instagram.com/p/DcOX3hWFiey/'))).toBe(false);
+    expect(
+      storyMediaIdFrom(new URL('https://www.instagram.com/stories/nasa/3967213292204992434/')),
+    ).toBe('3967213292204992434');
   });
 });
 

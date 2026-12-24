@@ -108,7 +108,8 @@ class DeviceDownloadManager(
 
         try {
             val writtenBytes = withContext(Dispatchers.IO) {
-                resolver.openFileDescriptor(itemUri, "rw")
+                runCatching { resolver.openFileDescriptor(itemUri, "rw") }.getOrNull()
+                    ?: resolver.openFileDescriptor(itemUri, "w")
             }?.use { pfd ->
                 FileOutputStream(pfd.fileDescriptor).use { fos ->
                     val sink = FileChannelSink(fos.channel)
@@ -432,6 +433,7 @@ class DeviceDownloadManager(
         fun safeViewMimeType(rawMime: String?): String {
             val normalized = rawMime?.substringBefore(';')?.trim()?.lowercase().orEmpty()
             return when {
+                normalized == "image/jpg" -> "image/jpeg"
                 normalized.startsWith("video/") -> normalized
                 normalized.startsWith("audio/") -> normalized
                 normalized.startsWith("image/") && normalized != "image/svg+xml" -> normalized

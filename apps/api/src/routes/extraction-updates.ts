@@ -108,7 +108,7 @@ const manifestOverrideSchema = z.object({
           userAgent: z.string().min(1).max(512).optional(),
           cdnHosts: z.array(z.string().min(1).max(256)).min(1).max(50).optional(),
           strategyOrder: z
-            .array(z.enum(['ytdlp', 'web-api', 'oembed']))
+            .array(z.enum(['ytdlp', 'web-api', 'embed', 'oembed']))
             .min(1)
             .max(10)
             .optional(),

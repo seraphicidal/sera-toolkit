@@ -63,6 +63,14 @@ fun sanitizeExtension(ext: String, fallback: String = "bin"): String {
 fun buildFilename(stem: String, ext: String, fallbackStem: String = "media"): String =
     "${sanitizeStem(stem, fallbackStem)}.${sanitizeExtension(ext)}"
 
+private fun truncateStemTo(stem: String, maxLength: Int): String {
+    if (maxLength <= 0) return ""
+    if (stem.length <= maxLength) return stem
+    val safe = sliceUtf16Safe(stem, maxLength)
+    val wordTrimmed = safe.replace(Regex("""\s+\S*$"""), "").trim()
+    return wordTrimmed.ifEmpty { safe }.trimEnd('.', '-', ' ').trim()
+}
+
 fun mediaFilename(
     author: String? = null,
     title: String? = null,
@@ -73,7 +81,9 @@ fun mediaFilename(
     val safeTitle = if (title != null) sanitizeStem(title, "") else ""
     var stem = listOf(safeAuthor, safeTitle).filter { it.isNotEmpty() }.joinToString(" - ")
     if (index != null && index > 0) {
-        stem = if (stem.isNotEmpty()) "$stem ($index)" else "media ($index)"
+        val suffix = " ($index)"
+        val base = truncateStemTo(stem, MAX_STEM_LENGTH - suffix.length)
+        stem = if (base.isNotEmpty()) "$base$suffix" else "media$suffix"
     }
     return buildFilename(stem, container)
 }
@@ -85,10 +95,14 @@ fun dedupeFilename(name: String, taken: MutableSet<String>): String {
     val ext = if (dot > 0) name.substring(dot) else ""
     val stem = if (dot > 0) name.substring(0, dot) else name
     for (n in 2 until 10_000) {
-        val candidate = "$stem ($n)$ext"
+        val suffix = " ($n)"
+        val base = truncateStemTo(stem, MAX_STEM_LENGTH - suffix.length).ifEmpty { "media" }
+        val candidate = "$base$suffix$ext"
         if (taken.add(candidate.lowercase())) return candidate
     }
-    val unique = "$stem (${System.currentTimeMillis()})$ext"
+    val suffix = " (${System.currentTimeMillis()})"
+    val base = truncateStemTo(stem, MAX_STEM_LENGTH - suffix.length).ifEmpty { "media" }
+    val unique = "$base$suffix$ext"
     taken.add(unique.lowercase())
     return unique
 }

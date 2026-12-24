@@ -368,7 +368,7 @@ fun buildAudioPlans(
 
 fun buildImagePlans(info: YtdlpInfo, directUrl: String?): List<ResolvedPlan> {
     val ext = (info.ext.asStr() ?: "jpg").lowercase()
-    val container = if (ext in IMAGE_EXTENSIONS) ext else "jpg"
+    val container = if (ext in IMAGE_EXTENSIONS) normalizeContainer(ext, "jpg") else "jpg"
     val width = info.width.asInt()?.takeIf { it > 0 }
     val height = info.height.asInt()?.takeIf { it > 0 }
     val exactSize = info.filesize.asLong()?.takeIf { it > 0L }

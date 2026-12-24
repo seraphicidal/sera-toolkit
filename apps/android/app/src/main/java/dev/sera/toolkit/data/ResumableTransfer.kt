@@ -81,7 +81,10 @@ class ResumableDownloader(
 
         while (true) {
             currentCoroutineContext().ensureActive()
-            val requestBuilder = Request.Builder().url(url).get()
+            val requestBuilder = Request.Builder()
+                .url(url)
+                .header("Accept-Encoding", "identity")
+                .get()
             if (bytesWritten > 0L) {
                 requestBuilder.header("Range", "bytes=$bytesWritten-")
                 if (!ifRangeValidator.isNullOrBlank()) {

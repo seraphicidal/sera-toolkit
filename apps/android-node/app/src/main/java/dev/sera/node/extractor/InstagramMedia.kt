@@ -12,6 +12,7 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 const val INSTAGRAM_APP_ID = "936619743392459"
+const val INSTAGRAM_EMBED_AGENT = "SERA.toolkit (+https://github.com/seraphicidal/sera-toolkit)"
 
 @Serializable
 data class InstagramCandidate(
@@ -22,7 +23,7 @@ data class InstagramCandidate(
 
 @Serializable
 data class InstagramImageVersions(
-    val candidates: List<InstagramCandidate> = emptyList(),
+    val candidates: List<InstagramCandidate>? = null,
 )
 
 @Serializable
@@ -53,6 +54,10 @@ data class InstagramNode(
 @Serializable
 data class InstagramMediaInfoResponse(
     val items: List<InstagramNode>? = null,
+    val status: String? = null,
+    val message: String? = null,
+    val require_login: Boolean? = null,
+    val requires_login: Boolean? = null,
 )
 
 @Serializable
@@ -84,6 +89,24 @@ data class InstagramSlide(
 
 private val USERNAME_REGEX = Regex("""^[A-Za-z0-9._]{1,30}$""")
 private val URL_EXT_REGEX = Regex("""\.([a-z0-9]{2,5})(?:[?#]|$)""", RegexOption.IGNORE_CASE)
+private val SESSION_PREFIX_REGEX = Regex("""^sessionid=""", RegexOption.IGNORE_CASE)
+private val SESSION_BAD_CHARS = Regex("""[\r\n\u0000-\u001f\u007f-\uffff]""")
+private val EMBED_IMG_TAG_REGEX = Regex("""<img\b[^>]*class=["'][^"']*EmbeddedMediaImage[^"']*["'][^>]*>""", RegexOption.IGNORE_CASE)
+private val ATTR_SRCSET_REGEX = Regex("""\bsrcset=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+private val ATTR_SRC_REGEX = Regex("""\bsrc=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+private val SRCSET_ITEM_REGEX = Regex("""(https://[^\s,]+)(?:\s+(\d+)w)?""", RegexOption.IGNORE_CASE)
+private val EMBED_USERNAME_REGEX = Regex("""class=["'][^"']*UsernameText[^"']*["'][^>]*>([^<]+)<""", RegexOption.IGNORE_CASE)
+private val EMBED_CAPTION_REGEX = Regex("""<div\b[^>]*class=["'][^"']*\bCaption\b[^"']*["'][^>]*>([\s\S]*?)</div>""", RegexOption.IGNORE_CASE)
+private val EMBED_CAPTION_NOISE_REGEX = Regex("""<(?:a|div|span)\b[^>]*class=["'][^"']*(?:CaptionUsername|CaptionComments|CaptionCommentsExpand)[^"']*["'][^>]*>[\s\S]*?</(?:a|div|span)>""", RegexOption.IGNORE_CASE)
+private val BR_TAG_REGEX = Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE)
+private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
+private val WHITESPACE_REGEX = Regex("""\s+""")
+
+fun sanitizeInstagramSessionId(raw: String): String {
+    val trimmed = SESSION_PREFIX_REGEX.replaceFirst(raw.trim(), "")
+    val withoutTail = trimmed.substringBefore(';')
+    return SESSION_BAD_CHARS.replace(withoutTail, "").trim()
+}
 
 fun sessionHeaders(
     sessionId: String,
@@ -92,7 +115,10 @@ fun sessionHeaders(
 ): Map<String, String> = mapOf(
     "x-ig-app-id" to appId,
     "x-requested-with" to "XMLHttpRequest",
-    "cookie" to "sessionid=$sessionId",
+    "sec-fetch-dest" to "empty",
+    "sec-fetch-mode" to "cors",
+    "sec-fetch-site" to "same-origin",
+    "cookie" to "sessionid=${sanitizeInstagramSessionId(sessionId)}",
     "user-agent" to userAgent,
 )
 
@@ -101,11 +127,28 @@ private fun widest(candidates: List<InstagramCandidate>?): InstagramCandidate? =
         .filter { nonEmpty(it.url) != null }
         .maxByOrNull { it.width ?: 0 }
 
+private fun thumbnailCandidate(candidates: List<InstagramCandidate>?): InstagramCandidate? {
+    val valid = candidates.orEmpty().filter { nonEmpty(it.url) != null }
+    if (valid.isEmpty()) return null
+    val compact = valid.filter { (it.width ?: 0) in 1..1080 }.maxByOrNull { it.width ?: 0 }
+    if (compact != null) return compact
+    return valid.minByOrNull { it.width ?: Int.MAX_VALUE }
+}
+
 private fun containerForUrl(url: String, fallback: String): String {
-    val extension = URL_EXT_REGEX.find(url)?.groupValues?.get(1)?.lowercase()
+    val parsed = url.trim().toHttpUrlOrNull()
+    val stp = parsed?.queryParameter("stp")?.lowercase().orEmpty()
+    when {
+        stp.contains("dst-jpg") || stp.contains("dst-jpeg") -> return "jpg"
+        stp.contains("dst-webp") -> return "webp"
+        stp.contains("dst-png") -> return "png"
+        stp.contains("dst-avif") -> return "avif"
+    }
+    val target = parsed?.encodedPath ?: url
+    val extension = URL_EXT_REGEX.find(target)?.groupValues?.get(1)?.lowercase()
     return when (extension) {
         "jpeg", "jpg" -> "jpg"
-        "png", "webp", "mp4" -> extension
+        "png", "webp", "avif", "mp4" -> extension
         else -> fallback
     }
 }
@@ -113,26 +156,28 @@ private fun containerForUrl(url: String, fallback: String): String {
 private fun slideFrom(node: InstagramNode, position: Int): InstagramSlide? {
     val video = widest(node.video_versions)
     val image = widest(node.image_versions2?.candidates)
+    val thumb = thumbnailCandidate(node.image_versions2?.candidates) ?: image
     val alt = nonEmpty(node.accessibility_caption)
     val sourceId = nonEmpty(node.id) ?: position.toString()
 
-    if (node.media_type == 2 && video?.url != null) {
+    if (node.media_type == 2 && !video?.url.isNullOrBlank()) {
+        val videoUrl = video!!.url!!.trim()
         return InstagramSlide(
             entry = ImportedEntry(
                 s = sourceId,
                 kind = "video",
-                url = video.url,
+                url = videoUrl,
                 w = video.width?.takeIf { it > 0 },
                 h = video.height?.takeIf { it > 0 },
-                container = containerForUrl(video.url, "mp4"),
+                container = containerForUrl(videoUrl, "mp4"),
                 d = node.video_duration?.takeIf { it > 0.0 },
             ),
             title = if (alt != null) truncateText(alt, 120) else "Video ${position + 1}",
-            thumbnailUrl = image?.url,
+            thumbnailUrl = thumb?.url?.trim(),
         )
     }
 
-    val imageUrl = image?.url ?: return null
+    val imageUrl = image?.url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     return InstagramSlide(
         entry = ImportedEntry(
             s = sourceId,
@@ -143,7 +188,7 @@ private fun slideFrom(node: InstagramNode, position: Int): InstagramSlide? {
             container = containerForUrl(imageUrl, "jpg"),
         ),
         title = if (alt != null) truncateText(alt, 120) else "Image ${position + 1}",
-        thumbnailUrl = imageUrl,
+        thumbnailUrl = thumb?.url?.trim()?.takeIf { it.isNotEmpty() } ?: imageUrl,
     )
 }
 
@@ -273,6 +318,112 @@ fun buildInstagramOembedEndpoint(url: HttpUrl): HttpUrl =
         .addQueryParameter("url", url.toString())
         .build()
 
+fun buildInstagramEmbedEndpoint(shortcode: String): HttpUrl =
+    "https://www.instagram.com/p/".toHttpUrlOrNull()!!
+        .newBuilder()
+        .addPathSegment(shortcode)
+        .addPathSegment("embed")
+        .addPathSegment("captioned")
+        .addPathSegment("")
+        .build()
+
+fun parseInstagramEmbedHtml(
+    html: String,
+    url: HttpUrl,
+    cdnHosts: Collection<String> = DEFAULT_INSTAGRAM_CDN_HOSTS,
+): ResolvedMedia? {
+    val imgTag = EMBED_IMG_TAG_REGEX.find(html)?.value ?: return null
+    val srcsetRaw = ATTR_SRCSET_REGEX.find(imgTag)?.groupValues?.get(1)
+    val srcsetCandidates = if (srcsetRaw != null) {
+        SRCSET_ITEM_REGEX.findAll(srcsetRaw).mapNotNull { m ->
+            val candidateUrl = decodeHtmlEntities(m.groupValues[1]).trim()
+            if (!isAllowedMediaUrl(candidateUrl, cdnHosts, requireHttps = true)) return@mapNotNull null
+            val width = m.groupValues[2].toIntOrNull()?.takeIf { it > 0 }
+            candidateUrl to width
+        }.toList()
+    } else {
+        emptyList()
+    }
+    val directSrc = ATTR_SRC_REGEX.find(imgTag)?.groupValues?.get(1)
+        ?.let { decodeHtmlEntities(it).trim() }
+        ?.takeIf { isAllowedMediaUrl(it, cdnHosts, requireHttps = true) }
+
+    val sorted = srcsetCandidates.sortedByDescending { it.second ?: 0 }
+    val best = sorted.firstOrNull()
+    val mediaUrl = best?.first ?: directSrc ?: return null
+    val thumbUrl = sorted.firstOrNull { (it.second ?: 0) in 1..1080 }?.first
+        ?: sorted.lastOrNull()?.first
+        ?: mediaUrl
+
+    val authorRaw = nonEmpty(EMBED_USERNAME_REGEX.find(html)?.groupValues?.get(1)?.let { decodeHtmlEntities(it) })
+    val author = authorRaw?.removePrefix("@")?.take(200)
+    val authorUrl = if (author != null && USERNAME_REGEX.matches(author)) {
+        "https://www.instagram.com/$author/"
+    } else {
+        null
+    }
+
+    val rawCaption = EMBED_CAPTION_REGEX.find(html)?.groupValues?.get(1)
+    val caption = rawCaption?.let { fragment ->
+        val withoutNoise = EMBED_CAPTION_NOISE_REGEX.replace(fragment, "")
+        val withSpaces = BR_TAG_REGEX.replace(withoutNoise, " ")
+        val plain = HTML_TAG_REGEX.replace(withSpaces, " ")
+        nonEmpty(WHITESPACE_REGEX.replace(decodeHtmlEntities(plain), " ").trim())
+    }
+
+    val container = containerForUrl(mediaUrl, "jpg")
+    val width = best?.second
+    val shortcode = shortcodeFrom(url) ?: "embed"
+    val item = ResolvedItem(
+        sourceId = shortcode.take(200),
+        index = 0,
+        kind = "image",
+        title = if (caption != null) truncateText(caption, 120) else "Image 1",
+        thumbnailUrl = thumbUrl,
+        width = width,
+        container = container,
+        plans = ensureRecommendations(
+            listOf(
+                ResolvedPlan(
+                    kind = "image",
+                    container = container,
+                    label = "Original",
+                    detail = listOfNotNull(
+                        container.uppercase(),
+                        if (width != null) "${width}w" else null,
+                    ).joinToString(" \u00b7 "),
+                    width = width,
+                    requiresConversion = false,
+                    recommended = true,
+                    fetch = FetchPlan.Direct(url = mediaUrl),
+                ),
+            ),
+        ),
+    )
+
+    val title = if (caption != null) {
+        truncateText(caption, 200)
+    } else {
+        "Post by ${author ?: "an Instagram account"}"
+    }
+    return ResolvedMedia(
+        provider = "instagram",
+        providerLabel = "Instagram",
+        url = url.toString(),
+        type = "single",
+        title = title.take(500),
+        author = author,
+        authorUrl = authorUrl,
+        thumbnailUrl = thumbUrl,
+        items = listOf(item),
+        metadata = mapOf(
+            "source" to JsonPrimitive("embed"),
+            "degraded" to JsonPrimitive("cover-image"),
+            "items" to JsonPrimitive("1"),
+        ),
+    )
+}
+
 fun resolvedMediaFromInstagramNode(
     node: InstagramNode,
     url: String,
@@ -307,6 +458,7 @@ fun resolvedMediaFromInstagramNode(
         metadata = mapOf(
             "items" to JsonPrimitive(items.size.toString()),
             "source" to JsonPrimitive("web-api"),
+            "extractionStrategy" to JsonPrimitive("web-api"),
         ),
     )
 }
