@@ -168,8 +168,8 @@ interface Dispatched {
 }
 
 interface FileUploadEntry {
-  readonly name: string;
-  readonly path: string;
+  name: string;
+  path: string;
   sizeBytes: number;
   complete: boolean;
   generation: number;
@@ -180,6 +180,7 @@ interface FileUploadEntry {
 interface TaskUploadState {
   readonly files: Map<string, FileUploadEntry>;
   updatedAt: number;
+  completing?: boolean;
   init?: Promise<void>;
 }
 
@@ -553,12 +554,21 @@ export function registerExtractionNodeRoutes(
         const { taskId } = request.params;
         if (!validateTaskOwnership(taskId, auth, reply)) return reply;
 
+        const pendingTask = extractionNodes.getTask(taskId);
+        if (pendingTask && pendingTask.kind !== 'job') {
+          throw seraError('VALIDATION_ERROR', {
+            message: 'Task does not accept uploaded files.',
+            detail: 'node: file status requested for non-job task',
+          });
+        }
+
         const query = fileStatusQuerySchema.parse(request.query);
         const name = sanitizeUploadedFilename(query.name ?? 'media.bin');
         const directory = join(config.dataDir, `remote-${taskId}`);
         const uploadState = taskUploads.get(taskId);
         const entry = uploadState?.files.get(name.toLowerCase());
-        const diskInfo = await stat(join(directory, name)).catch(() => undefined);
+        const diskPath = entry?.path ?? join(directory, name);
+        const diskInfo = await stat(diskPath).catch(() => undefined);
         const exists = Boolean(diskInfo?.isFile());
         const sizeBytes = diskInfo?.isFile() ? diskInfo.size : 0;
         const complete = Boolean(exists && entry?.complete);
@@ -650,6 +660,16 @@ export function registerExtractionNodeRoutes(
         if (extractionNodes.isCancelled(taskId)) {
           return reply.status(409).send({ accepted: false, cancelled: true });
         }
+        const pendingTask = extractionNodes.getTask(taskId);
+        if (!pendingTask) {
+          return reply.status(409).send({ accepted: false, cancelled: true });
+        }
+        if (pendingTask.kind !== 'job') {
+          throw seraError('VALIDATION_ERROR', {
+            message: 'Task does not accept uploaded files.',
+            detail: 'node: file uploaded for non-job task',
+          });
+        }
 
         const directory = join(config.dataDir, `remote-${taskId}`);
         const uploadState = await getOrInitUploadState(taskId, directory);
@@ -670,10 +690,15 @@ export function registerExtractionNodeRoutes(
           existing = uploadState.files.get(key);
         }
 
-        if (extractionNodes.isCancelled(taskId) || !extractionNodes.getTask(taskId)) {
+        if (
+          uploadState.completing ||
+          extractionNodes.isCancelled(taskId) ||
+          extractionNodes.getTask(taskId)?.kind !== 'job'
+        ) {
           return reply.status(409).send({ accepted: false, cancelled: true });
         }
 
+        const previousPath = existing?.path;
         const myGeneration = (existing?.generation ?? 0) + 1;
         const uploadAbort = new AbortController();
         let resolveDone!: () => void;
@@ -688,6 +713,8 @@ export function registerExtractionNodeRoutes(
           complete: false,
           generation: myGeneration,
         };
+        entry.name = name;
+        entry.path = path;
         entry.generation = myGeneration;
         entry.complete = false;
         entry.activeAbort = uploadAbort;
@@ -695,6 +722,10 @@ export function registerExtractionNodeRoutes(
         uploadState.files.set(key, entry);
 
         try {
+          if (previousPath && previousPath !== path) {
+            await rm(previousPath, { force: true }).catch(() => undefined);
+            entry.sizeBytes = 0;
+          }
           const diskSize = await stat(path).then(
             (info) => (info.isFile() ? info.size : 0),
             () => 0,
@@ -721,7 +752,11 @@ export function registerExtractionNodeRoutes(
             (expectedChunkBytes !== undefined &&
               totalTaskBytes(uploadState) + expectedChunkBytes > config.maxFilesizeBytes)
           ) {
-            if (startOffset === 0) uploadState.files.delete(key);
+            if (startOffset === 0) {
+              await rm(path, { force: true }).catch(() => undefined);
+              uploadState.files.delete(key);
+              await cleanupEmptyTaskDir(directory);
+            }
             throw seraError('TOO_LARGE', { detail: 'node: upload exceeds the size limit' });
           }
 
@@ -808,8 +843,8 @@ export function registerExtractionNodeRoutes(
               return await reply.status(409).send({ accepted: false, cancelled: true });
             }
             if (error instanceof SeraError && error.code === 'TOO_LARGE') {
-              uploadState.files.delete(key);
               await rm(path, { force: true }).catch(() => undefined);
+              uploadState.files.delete(key);
               await cleanupEmptyTaskDir(directory);
               throw error;
             }
@@ -874,14 +909,25 @@ export function registerExtractionNodeRoutes(
             }
           }
 
+          if (
+            uploadAbort.signal.aborted ||
+            uploadState.completing ||
+            extractionNodes.isCancelled(taskId)
+          ) {
+            await rm(path, { force: true }).catch(() => undefined);
+            uploadState.files.delete(key);
+            await cleanupEmptyTaskDir(directory);
+            return await reply.status(409).send({ accepted: false, cancelled: true });
+          }
+
           const accepted = extractionNodes.acceptFile(taskId, {
             name,
             mimeType: query.mime ?? 'application/octet-stream',
             path,
           });
           if (!accepted) {
-            uploadState.files.delete(key);
             await rm(path, { force: true }).catch(() => undefined);
+            uploadState.files.delete(key);
             await cleanupEmptyTaskDir(directory);
           } else {
             entry.complete = true;
@@ -903,9 +949,43 @@ export function registerExtractionNodeRoutes(
       async (request, reply) => {
         const auth = authenticateNode(request, reply);
         if (!auth) return reply;
-        if (!validateTaskOwnership(request.params.taskId, auth, reply)) return reply;
-        taskUploads.delete(request.params.taskId);
-        return reply.send({ accepted: extractionNodes.completeJob(request.params.taskId) });
+        const { taskId } = request.params;
+        if (!validateTaskOwnership(taskId, auth, reply)) return reply;
+
+        const pendingTask = extractionNodes.getTask(taskId);
+        if (!pendingTask) {
+          taskUploads.delete(taskId);
+          return reply.send({ accepted: false });
+        }
+        if (pendingTask.kind !== 'job') {
+          throw seraError('VALIDATION_ERROR', {
+            message: 'Task cannot be completed as a job.',
+            detail: 'node: complete submitted for non-job task',
+          });
+        }
+
+        const uploadState = taskUploads.get(taskId);
+        if (uploadState) {
+          uploadState.completing = true;
+          await uploadState.init?.catch(() => undefined);
+          for (;;) {
+            const waiters: Promise<void>[] = [];
+            for (const file of uploadState.files.values()) {
+              if (file.activeAbort) {
+                file.activeAbort.abort();
+                if (file.donePromise) {
+                  waiters.push(file.donePromise.catch(() => undefined));
+                }
+              }
+            }
+            if (waiters.length === 0) break;
+            await Promise.allSettled(waiters);
+          }
+        }
+
+        const accepted = extractionNodes.completeJob(taskId);
+        taskUploads.delete(taskId);
+        return reply.send({ accepted });
       },
     );
 

@@ -539,7 +539,7 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
 
   acceptFile(taskId: string, file: RemoteFile): boolean {
     const pending = this.pending.get(taskId);
-    if (!pending) return false;
+    if (pending?.task.kind !== 'job') return false;
     this.renew(pending);
     if (pending.claimedBy) {
       const node = this.nodes.get(pending.claimedBy);
@@ -558,7 +558,7 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
 
   completeJob(taskId: string): boolean {
     const pending = this.pending.get(taskId);
-    if (!pending) return false;
+    if (pending?.task.kind !== 'job') return false;
     if (!pending.files.length) {
       pending.settle({
         error: seraError('MEDIA_UNAVAILABLE', { detail: 'remote: node uploaded no files' }),

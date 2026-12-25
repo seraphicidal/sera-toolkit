@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -2154,5 +2154,238 @@ describe('PC primary vs phone backup routing, all-websites node default, and con
       await discEngine.close();
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('upload quota hardening, task-kind guards, and complete stream synchronization', () => {
+  it('rejects /file and /complete on resolve tasks without disturbing pending resolution', async () => {
+    engine.extractionNodes.register('kind-guard-node', ['youtube'], 1);
+    const dispatched = engine.extractionNodes.dispatch({
+      kind: 'resolve',
+      url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ',
+      providerId: 'youtube',
+    });
+
+    const claimed = await app.inject({
+      method: 'POST',
+      url: '/internal/extraction/claim',
+      headers: auth,
+      payload: { nodeId: 'kind-guard-node', providers: ['youtube'], capacity: 1 },
+    });
+    expect(claimed.statusCode).toBe(200);
+    const task = claimed.json<{ id: string; kind: string }>();
+    expect(task.kind).toBe('resolve');
+
+    const getFileRes = await app.inject({
+      method: 'GET',
+      url: `/internal/extraction/${task.id}/file?name=clip.mp4`,
+      headers: auth,
+    });
+    expect(getFileRes.statusCode).toBe(400);
+    expect(getFileRes.json().error.code).toBe('VALIDATION_ERROR');
+
+    const postFileRes = await app.inject({
+      method: 'POST',
+      url: `/internal/extraction/${task.id}/file?name=clip.mp4`,
+      headers: { ...auth, 'content-type': 'application/octet-stream' },
+      payload: Buffer.from('bytes'),
+    });
+    expect(postFileRes.statusCode).toBe(400);
+    expect(postFileRes.json().error.code).toBe('VALIDATION_ERROR');
+
+    const completeRes = await app.inject({
+      method: 'POST',
+      url: `/internal/extraction/${task.id}/complete`,
+      headers: auth,
+      payload: {},
+    });
+    expect(completeRes.statusCode).toBe(400);
+    expect(completeRes.json().error.code).toBe('VALIDATION_ERROR');
+
+    const resolvedRes = await app.inject({
+      method: 'POST',
+      url: `/internal/extraction/${task.id}/resolved`,
+      headers: auth,
+      payload: { media: remoteMedia },
+    });
+    expect(resolvedRes.statusCode).toBe(200);
+    expect(resolvedRes.json()).toEqual({ accepted: true });
+    await expect(dispatched).resolves.toMatchObject({ title: 'Resolved somewhere else' });
+  });
+
+  it('unlinks pre-existing file on TOO_LARGE at offset 0 and cleans prior case-variant path', async () => {
+    engine.extractionNodes.register('quota-case-node', ['youtube'], 2);
+    const dispatched = engine.extractionNodes.dispatchJob({
+      kind: 'job',
+      url: 'https://www.youtube.com/watch?v=quotacase',
+      providerId: 'youtube',
+      planKeys: ['video/mp4/1080p'],
+    });
+    const claimed = await app.inject({
+      method: 'POST',
+      url: '/internal/extraction/claim',
+      headers: auth,
+      payload: {
+        nodeId: 'quota-case-node',
+        providers: ['youtube'],
+        capacity: 2,
+        features: ['trim', 'subtitles'],
+      },
+    });
+    expect(claimed.statusCode).toBe(200);
+    const task = claimed.json<{ id: string }>();
+    const taskDir = join(dataDir, `remote-${task.id}`);
+
+    const firstPayload = Buffer.alloc(40 * 1024, 0x41);
+    const firstRes = await app.inject({
+      method: 'POST',
+      url: `/internal/extraction/${task.id}/file?name=first.mp4&mime=video%2Fmp4`,
+      headers: { ...auth, 'content-type': 'application/octet-stream' },
+      payload: firstPayload,
+    });
+    expect(firstRes.statusCode).toBe(200);
+
+    const secondPayload = Buffer.alloc(20 * 1024, 0x42);
+    const secondRes = await app.inject({
+      method: 'POST',
+      url: `/internal/extraction/${task.id}/file?name=Victim.mp4&mime=video%2Fmp4`,
+      headers: { ...auth, 'content-type': 'application/octet-stream' },
+      payload: secondPayload,
+    });
+    expect(secondRes.statusCode).toBe(200);
+    expect(existsSync(join(taskDir, 'Victim.mp4'))).toBe(true);
+
+    const renamePayload = Buffer.alloc(16 * 1024, 0x43);
+    const renameRes = await app.inject({
+      method: 'POST',
+      url: `/internal/extraction/${task.id}/file?name=victim.mp4&mime=video%2Fmp4`,
+      headers: { ...auth, 'content-type': 'application/octet-stream' },
+      payload: renamePayload,
+    });
+    expect(renameRes.statusCode).toBe(200);
+    const entriesAfterRename = await readdir(taskDir);
+    expect(entriesAfterRename.sort()).toEqual(['first.mp4', 'victim.mp4']);
+
+    const oversizedOverwrite = await fetch(
+      `http://127.0.0.1:${String(port)}/internal/extraction/${task.id}/file?name=victim.mp4&mime=video%2Fmp4`,
+      {
+        method: 'POST',
+        headers: { ...auth, 'content-type': 'application/octet-stream' },
+        body: Buffer.alloc(30 * 1024, 0x44),
+      },
+    );
+    expect(oversizedOverwrite.status).toBe(413);
+    expect(existsSync(join(taskDir, 'victim.mp4'))).toBe(false);
+    expect(existsSync(join(taskDir, 'first.mp4'))).toBe(true);
+
+    const replacementPayload = Buffer.alloc(20 * 1024, 0x45);
+    const replacementRes = await app.inject({
+      method: 'POST',
+      url: `/internal/extraction/${task.id}/file?name=victim.mp4&mime=video%2Fmp4`,
+      headers: { ...auth, 'content-type': 'application/octet-stream' },
+      payload: replacementPayload,
+    });
+    expect(replacementRes.statusCode).toBe(200);
+
+    await app.inject({
+      method: 'POST',
+      url: `/internal/extraction/${task.id}/complete`,
+      headers: auth,
+      payload: {},
+    });
+    const files = await dispatched;
+    expect(files.map((f) => f.name).sort()).toEqual(['first.mp4', 'victim.mp4']);
+    expect(await readFile(files.find((f) => f.name === 'victim.mp4')!.path)).toEqual(
+      replacementPayload,
+    );
+  });
+
+  it('aborts and awaits active in-flight /file streams before /complete finishes', async () => {
+    engine.extractionNodes.register('complete-race-node', ['youtube'], 2);
+    const dispatched = engine.extractionNodes.dispatchJob({
+      kind: 'job',
+      url: 'https://www.youtube.com/watch?v=completerace',
+      providerId: 'youtube',
+      planKeys: ['video/mp4/1080p'],
+    });
+    const claimed = await app.inject({
+      method: 'POST',
+      url: '/internal/extraction/claim',
+      headers: auth,
+      payload: {
+        nodeId: 'complete-race-node',
+        providers: ['youtube'],
+        capacity: 2,
+        features: ['trim', 'subtitles'],
+      },
+    });
+    expect(claimed.statusCode).toBe(200);
+    const task = claimed.json<{ id: string }>();
+    const taskDir = join(dataDir, `remote-${task.id}`);
+
+    const finishedBytes = Buffer.alloc(1024, 0x51);
+    const doneUpload = await app.inject({
+      method: 'POST',
+      url: `/internal/extraction/${task.id}/file?name=done.mp4&mime=video%2Fmp4`,
+      headers: { ...auth, 'content-type': 'application/octet-stream' },
+      payload: finishedBytes,
+    });
+    expect(doneUpload.statusCode).toBe(200);
+
+    let inflightSettled = false;
+    const inflightUpload = new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = httpRequest(
+        {
+          hostname: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: `/internal/extraction/${task.id}/file?name=inflight.mp4&mime=video%2Fmp4`,
+          headers: {
+            ...auth,
+            'content-type': 'application/octet-stream',
+            'transfer-encoding': 'chunked',
+          },
+        },
+        (res) => {
+          let body = '';
+          res.on('data', (chunk: Buffer) => {
+            body += chunk.toString('utf8');
+          });
+          res.on('end', () => {
+            inflightSettled = true;
+            resolve({ status: res.statusCode ?? 0, body });
+          });
+        },
+      );
+      req.on('error', reject);
+      req.write(Buffer.alloc(1024, 0x52));
+      setTimeout(() => {
+        if (!req.destroyed) req.end();
+      }, 2000);
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+
+    const startedComplete = Date.now();
+    const completeRes = await app.inject({
+      method: 'POST',
+      url: `/internal/extraction/${task.id}/complete`,
+      headers: auth,
+      payload: {},
+    });
+    expect(completeRes.statusCode).toBe(200);
+    expect(completeRes.json()).toEqual({ accepted: true });
+    expect(Date.now() - startedComplete).toBeLessThan(1000);
+
+    const inflightOutcome = await inflightUpload;
+    expect(inflightSettled).toBe(true);
+    expect(inflightOutcome.status).toBe(409);
+    expect(JSON.parse(inflightOutcome.body)).toEqual({ accepted: false, cancelled: true });
+    expect(existsSync(join(taskDir, 'inflight.mp4'))).toBe(false);
+
+    const files = await dispatched;
+    expect(files).toHaveLength(1);
+    expect(files[0]!.name).toBe('done.mp4');
+    expect(await readFile(files[0]!.path)).toEqual(finishedBytes);
   });
 });

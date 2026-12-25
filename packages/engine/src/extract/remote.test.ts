@@ -801,4 +801,24 @@ describe('primary over backup scheduling and failover', () => {
     nodes.completeResolve(laptopTask!.id, media);
     await expect(dispatched).resolves.toMatchObject({ title: 'A video' });
   });
+
+  it('rejects acceptFile and completeJob when the pending task is a resolve task', async () => {
+    const nodes = registry();
+    const dispatched = nodes.dispatch({ kind: 'resolve', url: media.url, providerId: 'youtube' });
+    const task = await nodes.claim('home', ['youtube'], 1, 1000);
+    expect(task?.kind).toBe('resolve');
+
+    expect(
+      nodes.acceptFile(task!.id, {
+        name: 'clip.mp4',
+        mimeType: 'video/mp4',
+        path: '/tmp/clip.mp4',
+      }),
+    ).toBe(false);
+    expect(nodes.completeJob(task!.id)).toBe(false);
+    expect(nodes.getTask(task!.id)?.kind).toBe('resolve');
+
+    expect(nodes.completeResolve(task!.id, media)).toBe(true);
+    await expect(dispatched).resolves.toMatchObject({ title: 'A video' });
+  });
 });
