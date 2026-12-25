@@ -74,4 +74,17 @@ describe('production secret and worker token hardening', () => {
     expect(custom.extractionNodes.preferNodes).toBe(false);
     expect(custom.extractionNodes.primaryGraceMs).toBe(1_500);
   });
+
+  it('defaults SERA_TRUSTED_EDGE to none, accepts cloudflare/vercel, rejects unknown values, and fails closed on SERA_TRUST_PROXY=0', () => {
+    expect(loadConfig(base).trustedEdge).toBe('none');
+    expect(loadConfig({ ...base, SERA_TRUSTED_EDGE: '' }).trustedEdge).toBe('none');
+    expect(loadConfig({ ...base, SERA_TRUSTED_EDGE: 'none' }).trustedEdge).toBe('none');
+    expect(loadConfig({ ...base, SERA_TRUSTED_EDGE: 'Cloudflare' }).trustedEdge).toBe('cloudflare');
+    expect(loadConfig({ ...base, SERA_TRUSTED_EDGE: ' VERCEL ' }).trustedEdge).toBe('vercel');
+    expect(() => loadConfig({ ...base, SERA_TRUSTED_EDGE: 'fastly' })).toThrow(ConfigError);
+
+    expect(loadConfig({ ...base, SERA_TRUST_PROXY: '0' }).trustProxy).toBe(false);
+    expect(loadConfig({ ...base, SERA_TRUST_PROXY: 'false' }).trustProxy).toBe(false);
+    expect(loadConfig({ ...base, SERA_TRUST_PROXY: '1' }).trustProxy).toBe(1);
+  });
 });

@@ -84,6 +84,45 @@ describe('GeoIpResolver', () => {
     expect(second).toEqual({ place: 'Poland', countryCode: 'PL' });
     expect(lookup).toHaveBeenCalledTimes(1);
   });
+
+  it('never writes untrusted geo hints into the shared cache and caches only trusted hints', async () => {
+    const lookup = vi.fn(async (ip: string) => ({
+      place: ip === '1.1.1.1' ? 'Vienna, Austria' : 'Prague, Czechia',
+      countryCode: ip === '1.1.1.1' ? 'AT' : 'CZ',
+    }));
+    const resolver = new GeoIpResolver({ enabled: true, lookup });
+
+    const spoofed = await resolver.resolve('1.1.1.1', {
+      city: 'Spoofville',
+      countryCode: 'AQ',
+    });
+    expect(spoofed).toEqual({ place: 'Spoofville, Antarctica', countryCode: 'AQ' });
+    expect(resolver.peek('1.1.1.1')).toBeUndefined();
+
+    const real = await resolver.resolve('1.1.1.1');
+    expect(real).toEqual({ place: 'Vienna, Austria', countryCode: 'AT' });
+    expect(lookup).toHaveBeenCalledTimes(1);
+
+    const afterCached = await resolver.resolve('1.1.1.1', {
+      city: 'PoisonCity',
+      countryCode: 'AQ',
+    });
+    expect(afterCached).toEqual({ place: 'Vienna, Austria', countryCode: 'AT' });
+    expect(resolver.peek('1.1.1.1')).toEqual({ place: 'Vienna, Austria', countryCode: 'AT' });
+
+    const trusted = await resolver.resolve('8.8.8.8', {
+      city: 'Bratislava',
+      countryCode: 'SK',
+      trusted: true,
+    });
+    expect(trusted).toEqual({ place: 'Bratislava, Slovakia', countryCode: 'SK' });
+    expect(resolver.peek('8.8.8.8')).toEqual({ place: 'Bratislava, Slovakia', countryCode: 'SK' });
+    expect(await resolver.resolve('8.8.8.8')).toEqual({
+      place: 'Bratislava, Slovakia',
+      countryCode: 'SK',
+    });
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('MemoryTaskActivityStore', () => {

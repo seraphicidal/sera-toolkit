@@ -1,5 +1,11 @@
+import type { FastifyRequest } from 'fastify';
 import { describe, expect, it } from 'vitest';
-import { computeClientKey, normalizeClientAddress } from './client.js';
+import {
+  computeClientKey,
+  extractClientGeoHint,
+  extractClientIp,
+  normalizeClientAddress,
+} from './client.js';
 
 describe('computeClientKey', () => {
   it('generates consistent keys for the same address within the same rotation epoch', () => {
@@ -58,5 +64,79 @@ describe('normalizeClientAddress', () => {
     expect(normalizeClientAddress('0:0:0:0:0:ffff:198.51.100.7')).toBe('198.51.100.7');
     expect(normalizeClientAddress('[0::ffff:127.0.0.1%eth0]')).toBe('127.0.0.1');
     expect(normalizeClientAddress('2001:db8::192.0.2.1')).toBe('2001:db8:0:0::/64');
+  });
+});
+
+function fakeRequest(ip: string, headers: Record<string, string | undefined>): FastifyRequest {
+  return { ip, headers } as unknown as FastifyRequest;
+}
+
+describe('SERA_TRUSTED_EDGE header extraction', () => {
+  const mixedHeaders = {
+    'cf-connecting-ip': '203.0.113.55',
+    'cf-ipcity': 'Ko%C5%A1ice',
+    'cf-region': 'Košice Region',
+    'cf-ipcountry': 'SK',
+    'x-vercel-ip-city': 'Vienna',
+    'x-vercel-ip-country-region': '9',
+    'x-vercel-ip-country': 'AT',
+  };
+
+  it('ignores Cloudflare and Vercel headers when trustedEdge is none or trustProxy is disabled', () => {
+    const req = fakeRequest('198.51.100.10', mixedHeaders);
+    expect(extractClientIp(req, true, 'none')).toBe('198.51.100.10');
+    expect(extractClientGeoHint(req, true, 'none')).toBeUndefined();
+    expect(extractClientIp(req, false, 'cloudflare')).toBe('198.51.100.10');
+    expect(extractClientGeoHint(req, false, 'cloudflare')).toBeUndefined();
+    expect(extractClientIp(req, false, 'vercel')).toBe('198.51.100.10');
+    expect(extractClientGeoHint(req, false, 'vercel')).toBeUndefined();
+  });
+
+  it('trusts only Cloudflare headers when trustedEdge is cloudflare and never falls back to Vercel', () => {
+    const cfReq = fakeRequest('198.51.100.10', mixedHeaders);
+    expect(extractClientIp(cfReq, true, 'cloudflare')).toBe('203.0.113.55');
+    expect(extractClientGeoHint(cfReq, true, 'cloudflare')).toEqual({
+      city: 'Košice',
+      region: 'Košice Region',
+      countryCode: 'SK',
+      trusted: true,
+    });
+
+    const vercelOnlyReq = fakeRequest('198.51.100.10', {
+      'x-vercel-ip-city': 'Vienna',
+      'x-vercel-ip-country-region': '9',
+      'x-vercel-ip-country': 'AT',
+    });
+    expect(extractClientIp(vercelOnlyReq, true, 'cloudflare')).toBe('198.51.100.10');
+    expect(extractClientGeoHint(vercelOnlyReq, true, 'cloudflare')).toBeUndefined();
+
+    const partialCfWithVercel = fakeRequest('198.51.100.10', {
+      'cf-ipcity': 'Bratislava',
+      'x-vercel-ip-country': 'AT',
+      'x-vercel-ip-country-region': '9',
+    });
+    expect(extractClientGeoHint(partialCfWithVercel, true, 'cloudflare')).toEqual({
+      city: 'Bratislava',
+      trusted: true,
+    });
+  });
+
+  it('trusts only Vercel geo headers when trustedEdge is vercel and ignores Cloudflare headers', () => {
+    const req = fakeRequest('198.51.100.10', mixedHeaders);
+    expect(extractClientIp(req, true, 'vercel')).toBe('198.51.100.10');
+    expect(extractClientGeoHint(req, true, 'vercel')).toEqual({
+      city: 'Vienna',
+      region: '9',
+      countryCode: 'AT',
+      trusted: true,
+    });
+
+    const cfOnlyReq = fakeRequest('198.51.100.10', {
+      'cf-connecting-ip': '203.0.113.55',
+      'cf-ipcity': 'Bratislava',
+      'cf-ipcountry': 'SK',
+    });
+    expect(extractClientIp(cfOnlyReq, true, 'vercel')).toBe('198.51.100.10');
+    expect(extractClientGeoHint(cfOnlyReq, true, 'vercel')).toBeUndefined();
   });
 });

@@ -4,6 +4,7 @@ export interface GeoHint {
   readonly city?: string;
   readonly region?: string;
   readonly countryCode?: string;
+  readonly trusted?: boolean;
 }
 
 export interface GeoPlace {
@@ -254,7 +255,7 @@ export class GeoIpResolver {
 
     const hintPlace = hint ? formatGeoPlace(hint) : undefined;
     const hintHasCity = Boolean(cleanTextPart(hint?.city) && hintPlace?.countryCode);
-    if (hintHasCity && hintPlace) {
+    if (hint?.trusted && hintHasCity && hintPlace) {
       this.putCache(ip, hintPlace, this.successTtlMs);
       return hintPlace;
     }
@@ -266,6 +267,10 @@ export class GeoIpResolver {
     }
     if (cached) {
       this.cache.delete(ip);
+    }
+
+    if (hintHasCity && hintPlace) {
+      return hintPlace;
     }
 
     if (!this.enabled) {

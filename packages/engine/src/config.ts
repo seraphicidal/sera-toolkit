@@ -14,22 +14,37 @@ const booleanish = z
     typeof v === 'boolean' ? v : ['1', 'true', 'yes', 'on'].includes(v.trim().toLowerCase()),
   );
 
+export type TrustedEdge = 'none' | 'cloudflare' | 'vercel';
+
+const trustedEdgeValue = z
+  .string()
+  .optional()
+  .transform((v) => {
+    const normalized = v?.trim().toLowerCase() ?? '';
+    return normalized === '' ? 'none' : normalized;
+  })
+  .pipe(z.enum(['none', 'cloudflare', 'vercel']));
+
 const trustProxyValue = z
   .union([z.boolean(), z.number(), z.string()])
   .default(false)
   .transform((v): boolean | number | string | string[] => {
     if (typeof v === 'boolean') return v;
-    if (typeof v === 'number') return Number.isInteger(v) && v >= 0 ? v : false;
+    if (typeof v === 'number') return Number.isInteger(v) && v > 0 ? v : false;
     const trimmed = v.trim();
     if (!trimmed) return false;
     const lower = trimmed.toLowerCase();
     if (['true', 'yes', 'on'].includes(lower)) return true;
     if (['false', 'no', 'off'].includes(lower)) return false;
-    if (/^\d+$/.test(trimmed)) return Number(trimmed);
+    if (/^\d+$/.test(trimmed)) {
+      const count = Number(trimmed);
+      return count > 0 ? count : false;
+    }
     const list = trimmed
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
+    if (list.length === 0) return false;
     return list.length === 1 ? list[0]! : list;
   });
 
@@ -110,6 +125,7 @@ const envSchema = z.object({
   SERA_RATE_LIMIT_THUMB_PER_MINUTE: z.coerce.number().int().min(1).optional(),
   SERA_MAX_CONCURRENT_JOBS_PER_CLIENT: z.coerce.number().int().min(1).default(3),
   SERA_TRUST_PROXY: trustProxyValue,
+  SERA_TRUSTED_EDGE: trustedEdgeValue,
 
   SERA_YTDLP_PATH: z.string().default(''),
   SERA_FFMPEG_PATH: z.string().default(''),
@@ -202,6 +218,7 @@ export interface EngineConfig {
   readonly rateLimitThumbnailsPerMinute: number;
   readonly maxConcurrentJobsPerClient: number;
   readonly trustProxy: boolean | number | string | string[];
+  readonly trustedEdge: TrustedEdge;
 
   readonly ytdlpPath: string;
   readonly ffmpegPath: string;
@@ -397,6 +414,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): EngineConfig {
       Math.max(300, e.SERA_RATE_LIMIT_RESOLVE_PER_MINUTE * (e.SERA_MAX_ITEMS_PER_JOB + 1)),
     maxConcurrentJobsPerClient: e.SERA_MAX_CONCURRENT_JOBS_PER_CLIENT,
     trustProxy: e.SERA_TRUST_PROXY,
+    trustedEdge: e.SERA_TRUSTED_EDGE,
 
     ytdlpPath: locateTool('yt-dlp', e.SERA_YTDLP_PATH),
     ffmpegPath: locateTool('ffmpeg', e.SERA_FFMPEG_PATH),

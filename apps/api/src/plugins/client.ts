@@ -6,10 +6,13 @@ import {
   cleanClientIp,
   isIpLiteral,
   normalizeCountryCode,
+  type EngineConfig,
   type GeoHint,
   type GeoPlace,
   type SeraEngine,
 } from '@sera/engine';
+
+export type TrustedEdge = EngineConfig['trustedEdge'];
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -156,8 +159,12 @@ function decodeHeaderLocation(raw: string | undefined): string | undefined {
   }
 }
 
-export function extractClientIp(request: FastifyRequest, trustProxy: boolean): string {
-  if (trustProxy) {
+export function extractClientIp(
+  request: FastifyRequest,
+  trustProxy: boolean,
+  trustedEdge: TrustedEdge = 'none',
+): string {
+  if (trustProxy && trustedEdge === 'cloudflare') {
     const cfIp = firstHeaderValue(request.headers['cf-connecting-ip']);
     if (cfIp) {
       const cleaned = cleanClientIp(cfIp);
@@ -170,24 +177,43 @@ export function extractClientIp(request: FastifyRequest, trustProxy: boolean): s
 export function extractClientGeoHint(
   request: FastifyRequest,
   trustProxy: boolean,
+  trustedEdge: TrustedEdge = 'none',
 ): GeoHint | undefined {
   if (!trustProxy) return undefined;
-  const city =
-    decodeHeaderLocation(firstHeaderValue(request.headers['cf-ipcity'])) ??
-    decodeHeaderLocation(firstHeaderValue(request.headers['x-vercel-ip-city']));
-  const region =
-    decodeHeaderLocation(firstHeaderValue(request.headers['cf-region'])) ??
-    decodeHeaderLocation(firstHeaderValue(request.headers['cf-region-code'])) ??
-    decodeHeaderLocation(firstHeaderValue(request.headers['x-vercel-ip-country-region']));
-  const countryCode =
-    normalizeCountryCode(firstHeaderValue(request.headers['cf-ipcountry'])) ??
-    normalizeCountryCode(firstHeaderValue(request.headers['x-vercel-ip-country']));
-  if (!city && !region && !countryCode) return undefined;
-  return {
-    ...(city ? { city } : {}),
-    ...(region ? { region } : {}),
-    ...(countryCode ? { countryCode } : {}),
-  };
+  switch (trustedEdge) {
+    case 'none':
+      return undefined;
+    case 'cloudflare': {
+      const city = decodeHeaderLocation(firstHeaderValue(request.headers['cf-ipcity']));
+      const region =
+        decodeHeaderLocation(firstHeaderValue(request.headers['cf-region'])) ??
+        decodeHeaderLocation(firstHeaderValue(request.headers['cf-region-code']));
+      const countryCode = normalizeCountryCode(firstHeaderValue(request.headers['cf-ipcountry']));
+      if (!city && !region && !countryCode) return undefined;
+      return {
+        ...(city ? { city } : {}),
+        ...(region ? { region } : {}),
+        ...(countryCode ? { countryCode } : {}),
+        trusted: true,
+      };
+    }
+    case 'vercel': {
+      const city = decodeHeaderLocation(firstHeaderValue(request.headers['x-vercel-ip-city']));
+      const region = decodeHeaderLocation(
+        firstHeaderValue(request.headers['x-vercel-ip-country-region']),
+      );
+      const countryCode = normalizeCountryCode(
+        firstHeaderValue(request.headers['x-vercel-ip-country']),
+      );
+      if (!city && !region && !countryCode) return undefined;
+      return {
+        ...(city ? { city } : {}),
+        ...(region ? { region } : {}),
+        ...(countryCode ? { countryCode } : {}),
+        trusted: true,
+      };
+    }
+  }
 }
 
 export function toTaskRequester(ip: string, geo?: GeoPlace): TaskRequester {
@@ -237,10 +263,6 @@ export async function resolveRequesterWithBudget(
   };
 }
 
-function addressOf(request: FastifyRequest): string {
-  return request.ip;
-}
-
 export const clientKeyPlugin = fp(function clientKeyPlugin(
   app: FastifyInstance,
   options: { engine: SeraEngine },
@@ -248,6 +270,7 @@ export const clientKeyPlugin = fp(function clientKeyPlugin(
 ) {
   const { config } = options.engine;
   const trustProxy = Boolean(config.trustProxy);
+  const trustedEdge = config.trustedEdge;
 
   app.decorateRequest('clientKey', '');
   app.decorateRequest('clientKeys', undefined as unknown as readonly [string, string]);
@@ -256,9 +279,10 @@ export const clientKeyPlugin = fp(function clientKeyPlugin(
   app.decorateRequest('canary', false);
   app.addHook('onRequest', (request, _reply, next) => {
     request.canary = isCanaryToken(request.headers['x-sera-canary'], config.canaryToken);
-    request.clientIp = extractClientIp(request, trustProxy);
-    request.clientGeoHint = extractClientGeoHint(request, trustProxy);
-    const address = normalizeClientAddress(addressOf(request));
+    const clientIp = extractClientIp(request, trustProxy, trustedEdge);
+    request.clientIp = clientIp;
+    request.clientGeoHint = extractClientGeoHint(request, trustProxy, trustedEdge);
+    const address = normalizeClientAddress(clientIp);
     const keys = computeClientKeys(address, config.secret);
     request.clientKey = keys[0];
     request.clientKeys = keys;

@@ -36,6 +36,7 @@ beforeAll(async () => {
       SERA_SECRET: 'test-activity-secret-123456789012',
       SERA_DATA_DIR: dataDir,
       SERA_TRUST_PROXY: '1',
+      SERA_TRUSTED_EDGE: 'cloudflare',
       SERA_EXTRACTION_NODE_TOKENS: `phone-node:${NODE_TOKEN}`,
       SERA_EXTRACTION_CLAIM_HOLD_SECONDS: '5',
       SERA_EXTRACTION_PREFER_NODES: 'true',
