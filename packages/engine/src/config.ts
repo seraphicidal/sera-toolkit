@@ -429,7 +429,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): EngineConfig {
     ffprobePath: locateTool('ffprobe', e.SERA_FFPROBE_PATH),
 
     browserSniff: {
-      enabled: e.SERA_BROWSER_SNIFF ?? e.NODE_ENV !== 'test',
+      enabled: e.SERA_BROWSER_SNIFF ?? false,
       executablePath: e.SERA_BROWSER_PATH.trim(),
       timeoutSeconds: e.SERA_BROWSER_TIMEOUT_SECONDS,
       timeoutMs: e.SERA_BROWSER_TIMEOUT_SECONDS * 1000,
