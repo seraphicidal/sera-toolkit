@@ -163,6 +163,33 @@ describe('Denylist', () => {
     expect(denylist.isBlocked('https://www.youtube.com/watch?v=otherVideo12').blocked).toBe(false);
   });
 
+  it('blocks percent-encoded unreserved pathname variants without decoding %2F or double-decoding', async () => {
+    const { ProviderRegistry, normalizeForProvider } = await import('../providers/index.js');
+    const registry = new ProviderRegistry();
+    const denylist = new Denylist({
+      canonicalizeUrl: (url) => {
+        const provider = registry.detect(url);
+        return provider ? normalizeForProvider(provider, url) : url;
+      },
+    });
+
+    denylist.blockUrl('https://example.com/infringing-track.mp3', 'DMCA notice');
+    expect(denylist.isBlocked('https://example.com/%69nfringing%2Dtrack%2Emp3').blocked).toBe(true);
+
+    denylist.blockUrl('https://example.com/users/~alice_1/video.mp4', 'DMCA notice');
+    expect(denylist.isBlocked('https://example.com/users/%7e%61lice%5F%31/video.mp4').blocked).toBe(
+      true,
+    );
+
+    denylist.blockUrl('https://example.com/a/b', 'DMCA notice');
+    expect(denylist.isBlocked('https://example.com/a%2Fb').blocked).toBe(false);
+    expect(denylist.isBlocked('https://example.com/a%252Fb').blocked).toBe(false);
+
+    denylist.blockUrl('https://youtu.be/dQw4w9WgXcQ', 'Copyright notice');
+    expect(denylist.isBlocked('https://youtu.be/%64Qw4w9WgXcQ').blocked).toBe(true);
+    expect(denylist.isBlocked('https://www.youtube.com/shorts/%64Qw4w9WgXcQ').blocked).toBe(true);
+  });
+
   it('merges concurrent multi-process writes and notifies listeners on async disk reload', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'sera-deny-sync-'));
     try {

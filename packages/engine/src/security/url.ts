@@ -123,6 +123,24 @@ export function stripWww(host: string): string {
   return clean.replace(/\.+$/, '');
 }
 
+export function decodeUnreservedPathname(pathname: string): string {
+  return pathname.replace(/%([0-9A-Fa-f]{2})/g, (match, hex: string) => {
+    const code = Number.parseInt(hex, 16);
+    if (
+      (code >= 0x41 && code <= 0x5a) ||
+      (code >= 0x61 && code <= 0x7a) ||
+      (code >= 0x30 && code <= 0x39) ||
+      code === 0x2d ||
+      code === 0x2e ||
+      code === 0x5f ||
+      code === 0x7e
+    ) {
+      return String.fromCharCode(code);
+    }
+    return match;
+  });
+}
+
 export function normalizeUrl(url: URL): URL {
   const out = new URL(url.toString());
   out.hostname = out.hostname.toLowerCase().replace(/\.+$/, '');
@@ -143,6 +161,7 @@ export function normalizeUrl(url: URL): URL {
     out.searchParams.append(key, value);
   }
 
+  out.pathname = decodeUnreservedPathname(out.pathname);
   if (out.pathname.length > 1 && out.pathname.endsWith('/')) {
     out.pathname = out.pathname.replace(/\/+$/, '');
   }

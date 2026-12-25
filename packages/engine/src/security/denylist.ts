@@ -1,6 +1,12 @@
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { hostMatches, hostMatchesAny, normalizeUrl, stripWww } from './url.js';
+import {
+  decodeUnreservedPathname,
+  hostMatches,
+  hostMatchesAny,
+  normalizeUrl,
+  stripWww,
+} from './url.js';
 
 export interface BlockedEntry {
   readonly id: string;
@@ -274,12 +280,14 @@ export class Denylist {
   }
 
   private canonicalKeys(url: URL): CanonicalUrlKeys {
-    let candidate = url;
+    const decoded = new URL(url.toString());
+    decoded.pathname = decodeUnreservedPathname(decoded.pathname);
+    let candidate = decoded;
     if (this.canonicalizeUrl) {
       try {
-        candidate = this.canonicalizeUrl(url);
+        candidate = this.canonicalizeUrl(decoded);
       } catch {
-        candidate = url;
+        candidate = decoded;
       }
     }
     return canonicalUrlKeys(candidate);
