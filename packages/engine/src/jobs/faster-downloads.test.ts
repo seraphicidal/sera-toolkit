@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -302,5 +304,189 @@ describe('download acceleration and efficiency', () => {
     expect(record?.spec.resolvedMedia).toEqual(multiMedia);
     expect(record?.spec.rawInfoJson).toBe('{"id":"xyz"}');
     expect(record?.spec.resolvedAt).toBe(123456789);
+  });
+
+  it('enforces shared cumulative byte budget across sequential items before fetching remaining items', async () => {
+    const requested: string[] = [];
+    const payload = Buffer.concat([
+      Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+      Buffer.alloc(10 * 1024 - 4, 0x22),
+    ]);
+    const server = createServer((req, res) => {
+      requested.push(req.url ?? '');
+      res.writeHead(200, {
+        'content-type': 'image/jpeg',
+        'content-length': String(payload.length),
+      });
+      res.end(payload);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${String(port)}`;
+
+    const budgetConfig = loadConfig({
+      NODE_ENV: 'test',
+      LOG_LEVEL: 'silent',
+      SERA_SECRET: 'budget-seq-secret',
+      SERA_DATA_DIR: dataDir,
+      SERA_ALLOW_PRIVATE_ADDRESSES: 'true',
+      SERA_MAX_FILESIZE_BYTES: String(15 * 1024),
+      SERA_ITEM_CONCURRENCY: '1',
+    });
+    const resolver = new MediaResolver({ config: budgetConfig, logger: silentLogger() });
+    try {
+      const names = ['/a.jpg', '/b.jpg', '/c.jpg', '/d.jpg'];
+      const directMulti: ResolvedMedia = {
+        provider: 'direct',
+        providerLabel: 'Direct',
+        url: `${baseUrl}/a.jpg`,
+        type: 'collection',
+        title: 'Four Photos',
+        items: names.map((path, index) => ({
+          index,
+          kind: 'image',
+          title: `Photo ${String(index + 1)}`,
+          plans: [
+            {
+              kind: 'image',
+              container: 'jpg',
+              label: 'Original',
+              requiresConversion: false,
+              recommended: true,
+              fetch: { via: 'direct', url: `${baseUrl}${path}` },
+            },
+          ],
+        })),
+      };
+
+      const runner = new JobRunner({
+        config: budgetConfig,
+        logger: silentLogger(),
+        resolver,
+        workspaces,
+      });
+
+      await expect(
+        runner.run(
+          {
+            jobId: '55555555555555555555555555555555',
+            provider: 'direct',
+            url: directMulti.url,
+            selections: names.map((_, index) => ({
+              itemIndex: index,
+              planKey: 'image/jpg/Original',
+            })),
+            packaging: 'individual',
+            resolvedMedia: directMulti,
+            resolvedAt: Date.now(),
+          },
+          () => undefined,
+        ),
+      ).rejects.toMatchObject({ code: 'TOO_LARGE' });
+
+      expect(requested).toEqual(['/a.jpg', '/b.jpg']);
+    } finally {
+      await resolver.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('aborts concurrent chunked downloads as soon as cumulative bytes exceed maxFilesizeBytes', async () => {
+    const requested: string[] = [];
+    let thirdChunksWritten = 0;
+    const headChunk = Buffer.concat([
+      Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+      Buffer.alloc(5 * 1024 - 4, 0x33),
+    ]);
+    const bodyChunk = Buffer.alloc(5 * 1024, 0x34);
+    const timers: ReturnType<typeof setTimeout>[] = [];
+
+    const server = createServer((req, res) => {
+      requested.push(req.url ?? '');
+      res.writeHead(200, { 'content-type': 'image/jpeg' });
+      res.write(headChunk);
+      const t1 = setTimeout(() => {
+        if (res.destroyed || res.writableEnded) return;
+        res.write(bodyChunk);
+        const t2 = setTimeout(() => {
+          if (res.destroyed || res.writableEnded) return;
+          thirdChunksWritten += 1;
+          res.end(bodyChunk);
+        }, 280);
+        timers.push(t2);
+      }, 280);
+      timers.push(t1);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${String(port)}`;
+
+    const budgetConfig = loadConfig({
+      NODE_ENV: 'test',
+      LOG_LEVEL: 'silent',
+      SERA_SECRET: 'budget-conc-secret',
+      SERA_DATA_DIR: dataDir,
+      SERA_ALLOW_PRIVATE_ADDRESSES: 'true',
+      SERA_MAX_FILESIZE_BYTES: String(16 * 1024),
+      SERA_ITEM_CONCURRENCY: '2',
+    });
+    const resolver = new MediaResolver({ config: budgetConfig, logger: silentLogger() });
+    try {
+      const names = ['/s1.jpg', '/s2.jpg', '/s3.jpg'];
+      const directMulti: ResolvedMedia = {
+        provider: 'direct',
+        providerLabel: 'Direct',
+        url: `${baseUrl}/s1.jpg`,
+        type: 'collection',
+        title: 'Concurrent Photos',
+        items: names.map((path, index) => ({
+          index,
+          kind: 'image',
+          title: `Stream ${String(index + 1)}`,
+          plans: [
+            {
+              kind: 'image',
+              container: 'jpg',
+              label: 'Original',
+              requiresConversion: false,
+              recommended: true,
+              fetch: { via: 'direct', url: `${baseUrl}${path}` },
+            },
+          ],
+        })),
+      };
+
+      const runner = new JobRunner({
+        config: budgetConfig,
+        logger: silentLogger(),
+        resolver,
+        workspaces,
+      });
+
+      await expect(
+        runner.run(
+          {
+            jobId: '66666666666666666666666666666666',
+            provider: 'direct',
+            url: directMulti.url,
+            selections: names.map((_, index) => ({
+              itemIndex: index,
+              planKey: 'image/jpg/Original',
+            })),
+            packaging: 'individual',
+            resolvedMedia: directMulti,
+            resolvedAt: Date.now(),
+          },
+          () => undefined,
+        ),
+      ).rejects.toMatchObject({ code: 'TOO_LARGE' });
+
+      expect(requested).not.toContain('/s3.jpg');
+      expect(thirdChunksWritten).toBe(0);
+    } finally {
+      for (const timer of timers) clearTimeout(timer);
+      await resolver.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

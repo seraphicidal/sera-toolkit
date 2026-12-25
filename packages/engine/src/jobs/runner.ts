@@ -360,6 +360,10 @@ export class JobRunner {
 
       const queue = matched.map((entry, index) => ({ ...entry, index }));
       let firstError: unknown;
+      const budget = createByteBudget(config.maxFilesizeBytes, (error) => {
+        firstError ??= error;
+        itemAbort.abort();
+      });
 
       const processItem = async (
         index: number,
@@ -407,6 +411,7 @@ export class JobRunner {
             subtitles: spec.subtitles,
             signal: itemSignal,
           });
+          await budget.recordFile(index, path);
           itemFractions[index] = 1;
           fileProgress(1);
           return { kind: 'subtitles', index, path, item, plan };
@@ -420,12 +425,14 @@ export class JobRunner {
           index,
           report: itemReport,
           fileProgress,
+          budget,
           ...(sharedInfoJsonPath ? { loadInfoJsonPath: sharedInfoJsonPath } : {}),
           ...(spec.imported ? { imported: true } : {}),
           ...(spec.trim ? { trim: spec.trim } : {}),
           ...(spec.subtitles?.format === 'embed' ? { embedSubtitles: spec.subtitles } : {}),
           signal: itemSignal,
         });
+        let itemBytes = await budget.recordFile(index, downloaded);
 
         const converted = used.convert
           ? await this.convertOne({
@@ -435,10 +442,14 @@ export class JobRunner {
               index,
               report: itemReport,
               fileProgress,
+              budget,
               ...(item.duration !== undefined ? { durationSeconds: item.duration } : {}),
               signal: itemSignal,
             })
           : downloaded;
+        if (used.convert) {
+          itemBytes = await budget.recordFile(index, converted);
+        }
 
         const finished =
           used.kind === 'audio'
@@ -452,6 +463,9 @@ export class JobRunner {
                 signal: itemSignal,
               })
             : converted;
+        if (used.kind === 'audio') {
+          itemBytes = await budget.recordFile(index, finished);
+        }
 
         let subtitlePath: string | undefined;
         if (spec.subtitles && spec.subtitles.format !== 'embed') {
@@ -469,6 +483,7 @@ export class JobRunner {
             subtitles: spec.subtitles,
             signal: itemSignal,
           });
+          await budget.recordFile(index, subtitlePath, itemBytes);
         }
 
         itemFractions[index] = 1;
@@ -591,6 +606,7 @@ export class JobRunner {
     index: number;
     report: ReportFn;
     fileProgress: (fraction: number, extra?: Partial<JobProgress>) => JobProgress;
+    budget?: SharedByteBudget;
     loadInfoJsonPath?: string;
     imported?: boolean;
     trim?: TrimRange;
@@ -631,6 +647,7 @@ export class JobRunner {
     index: number;
     report: ReportFn;
     fileProgress: (fraction: number, extra?: Partial<JobProgress>) => JobProgress;
+    budget?: SharedByteBudget;
     loadInfoJsonPath?: string;
     imported?: boolean;
     trim?: TrimRange;
@@ -655,13 +672,17 @@ export class JobRunner {
           detail: 'embed requested on a direct download',
         });
       }
+      args.budget?.resetItem(index);
+      const maxDownloadBytes = args.budget
+        ? args.budget.remainingFor(index)
+        : config.maxFilesizeBytes;
       const destination = join(scratch, `media.${plan.container}`);
       const importHosts = args.imported ? this.deps.resolver.importHosts : undefined;
       await downloadDirect({
         url: plan.fetch.url,
         destination,
         dispatcher: this.deps.resolver.dispatcher,
-        maxBytes: config.maxFilesizeBytes,
+        maxBytes: maxDownloadBytes,
         timeoutMs: config.jobTimeoutSeconds * 1000,
         allowPrivateAddresses: config.allowPrivateAddresses,
         ...(plan.fetch.headers ? { headers: plan.fetch.headers } : {}),
@@ -671,6 +692,7 @@ export class JobRunner {
           (!importHosts || isAllowedMediaUrl(url, importHosts)),
         ...(signal ? { signal } : {}),
         onProgress: (progress) => {
+          args.budget?.reportProgress(index, progress.bytesDownloaded);
           const fraction = progress.bytesTotal
             ? (progress.bytesDownloaded / progress.bytesTotal) * DOWNLOAD_SHARE
             : 0;
@@ -697,6 +719,7 @@ export class JobRunner {
 
       report({ state: 'converting', step: 'Trimming', progress: fileProgress(DOWNLOAD_SHARE) });
       const trimmed = join(scratch, `trimmed${extname(fetched)}`);
+      const maxTrimBytes = args.budget ? args.budget.remainingFor(index) : config.maxFilesizeBytes;
       await trimMedia({
         input: fetched,
         output: trimmed,
@@ -705,7 +728,7 @@ export class JobRunner {
         ffprobePath: config.ffprobePath,
         timeoutMs: config.jobTimeoutSeconds * 1000,
         threads: config.ffmpegThreads,
-        maxOutputBytes: config.maxFilesizeBytes,
+        maxOutputBytes: maxTrimBytes,
         ...(signal ? { signal } : {}),
       });
       await rm(fetched, { force: true });
@@ -742,6 +765,10 @@ export class JobRunner {
       formatSelector = fetchPlan.selector,
     ) => {
       sawPostprocessor = undefined;
+      args.budget?.resetItem(index);
+      const maxDownloadBytes = args.budget
+        ? args.budget.remainingFor(index)
+        : config.maxFilesizeBytes;
       await rm(scratch, { recursive: true, force: true });
       await mkdir(scratch, { recursive: true });
       return ytdlpDownload({
@@ -752,7 +779,7 @@ export class JobRunner {
         format: formatSelector,
         workdir: scratch,
         outputTemplate: 'media.%(ext)s',
-        maxFilesizeBytes: config.maxFilesizeBytes,
+        maxFilesizeBytes: maxDownloadBytes,
         ...(proxy ? { proxy } : {}),
         ...(fetchPlan.useExtractors ? { useExtractors: fetchPlan.useExtractors } : {}),
         ...(fetchPlan.headers ? { headers: fetchPlan.headers } : {}),
@@ -774,6 +801,7 @@ export class JobRunner {
         ...(sections ? { sections } : {}),
         ...(downloadSignal ? { signal: downloadSignal } : {}),
         onProgress: (progress) => {
+          args.budget?.reportProgress(index, progress.bytesDownloaded);
           if (progress.postprocessor && progress.postprocessor !== sawPostprocessor) {
             sawPostprocessor = progress.postprocessor;
           }
@@ -904,6 +932,7 @@ export class JobRunner {
     const full = await findSingleFile(scratch);
     report({ state: 'converting', step: 'Trimming', progress: fileProgress(DOWNLOAD_SHARE) });
     const trimmed = join(scratch, `trimmed${extname(full)}`);
+    const maxTrimBytes = args.budget ? args.budget.remainingFor(index) : config.maxFilesizeBytes;
     await trimMedia({
       input: full,
       output: trimmed,
@@ -912,7 +941,7 @@ export class JobRunner {
       ffprobePath: config.ffprobePath,
       timeoutMs: config.jobTimeoutSeconds * 1000,
       threads: config.ffmpegThreads,
-      maxOutputBytes: config.maxFilesizeBytes,
+      maxOutputBytes: maxTrimBytes,
       ...(signal ? { signal } : {}),
     });
     await rm(full, { force: true });
@@ -1062,6 +1091,7 @@ export class JobRunner {
     index: number;
     report: ReportFn;
     fileProgress: (fraction: number, extra?: Partial<JobProgress>) => JobProgress;
+    budget?: SharedByteBudget;
     durationSeconds?: number;
     signal?: AbortSignal;
   }): Promise<string> {
@@ -1076,6 +1106,10 @@ export class JobRunner {
       progress: args.fileProgress(DOWNLOAD_SHARE),
     });
 
+    const maxOutputBytes = args.budget
+      ? args.budget.remainingFor(args.index)
+      : config.maxFilesizeBytes;
+
     await convert({
       ffmpegPath: config.ffmpegPath,
       ffprobePath: config.ffprobePath,
@@ -1083,7 +1117,7 @@ export class JobRunner {
       input: args.input,
       output,
       spec: args.spec,
-      maxOutputBytes: config.maxFilesizeBytes,
+      maxOutputBytes,
       threads: config.ffmpegThreads,
       ...(args.durationSeconds !== undefined ? { durationSeconds: args.durationSeconds } : {}),
       ...(args.signal ? { signal: args.signal } : {}),
@@ -1369,6 +1403,77 @@ export class JobRunner {
 interface MatchedSelection {
   readonly item: ResolvedItem;
   readonly plan: DownloadPlan;
+}
+
+interface SharedByteBudget {
+  remainingFor(index: number): number;
+  resetItem(index: number): void;
+  reportProgress(index: number, bytes: number): void;
+  recordFile(index: number, path: string, extraBytes?: number): Promise<number>;
+}
+
+function createByteBudget(
+  limitBytes: number,
+  onExceed: (error: SeraError) => void,
+): SharedByteBudget {
+  const bytesByItem = new Map<number, number>();
+  let exceeded = false;
+
+  const totalBytes = (): number => {
+    let total = 0;
+    for (const value of bytesByItem.values()) total += value;
+    return total;
+  };
+
+  const makeError = (total: number): SeraError =>
+    seraError('TOO_LARGE', {
+      message: 'The output exceeds the maximum allowed size.',
+      hint: 'Try a lower quality or fewer items.',
+      detail: `${total} bytes exceeded shared limit of ${limitBytes}`,
+    });
+
+  const triggerExceed = (total: number): SeraError => {
+    const err = makeError(total);
+    if (!exceeded) {
+      exceeded = true;
+      onExceed(err);
+    }
+    return err;
+  };
+
+  return {
+    remainingFor(index: number): number {
+      const current = bytesByItem.get(index) ?? 0;
+      const others = totalBytes() - current;
+      const remaining = limitBytes - others;
+      if (remaining <= 0) {
+        throw triggerExceed(others);
+      }
+      return remaining;
+    },
+    resetItem(index: number): void {
+      bytesByItem.set(index, 0);
+    },
+    reportProgress(index: number, bytes: number): void {
+      bytesByItem.set(index, Math.max(0, bytes));
+      const total = totalBytes();
+      if (total > limitBytes) {
+        triggerExceed(total);
+      }
+    },
+    async recordFile(index: number, path: string, extraBytes = 0): Promise<number> {
+      const size = await stat(path).then(
+        (info) => (info.isFile() ? info.size : 0),
+        () => 0,
+      );
+      bytesByItem.set(index, size + extraBytes);
+      const total = totalBytes();
+      if (total > limitBytes) {
+        throw triggerExceed(total);
+      }
+      return size;
+    },
+  };
 }
 
 function localExtractorArgs(
