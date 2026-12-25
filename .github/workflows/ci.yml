@@ -267,6 +267,9 @@ jobs:
       - name: Build extractor node
         run: npm run build:node
 
+      - name: Enable Chromium user namespace sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       - name: Test
         run: npx vitest run --shard=${{ matrix.shard }}/2
         env:
