@@ -105,6 +105,52 @@ export function mergeActivityPatch(
   return sanitizeActivityEntry(merged);
 }
 
+function sanitizeActivityPatch(patch: TaskActivityPatch): TaskActivityPatch {
+  const kind = patch.kind === 'job' || patch.kind === 'resolve' ? patch.kind : undefined;
+  const status: TaskActivityStatus | undefined =
+    patch.status === 'succeeded' ||
+    patch.status === 'failed' ||
+    patch.status === 'cancelled' ||
+    patch.status === 'running'
+      ? patch.status
+      : undefined;
+  const provider = cleanOptionalText(patch.provider, 64);
+  const targetHost = cleanOptionalText(patch.targetHost, 255);
+  const url = cleanOptionalText(patch.url, 2048);
+  const ip = patch.ip !== undefined ? cleanClientIp(patch.ip) || undefined : undefined;
+  const place = cleanOptionalText(patch.place, 160);
+  const countryCode = normalizeCountryCode(patch.countryCode);
+  const handledBy = cleanOptionalText(patch.handledBy, 64);
+  const errorCode = cleanOptionalText(patch.errorCode, 64);
+  const errorMessage = cleanOptionalText(patch.errorMessage, 500);
+  const durationMs =
+    typeof patch.durationMs === 'number' &&
+    Number.isFinite(patch.durationMs) &&
+    patch.durationMs >= 0
+      ? Math.round(patch.durationMs)
+      : undefined;
+  const updatedAt =
+    typeof patch.updatedAt === 'number' && Number.isFinite(patch.updatedAt) && patch.updatedAt >= 0
+      ? Math.round(patch.updatedAt)
+      : undefined;
+
+  return {
+    ...(kind ? { kind } : {}),
+    ...(status ? { status } : {}),
+    ...(provider ? { provider } : {}),
+    ...(targetHost ? { targetHost } : {}),
+    ...(url ? { url } : {}),
+    ...(ip ? { ip } : {}),
+    ...(place ? { place } : {}),
+    ...(countryCode ? { countryCode } : {}),
+    ...(handledBy ? { handledBy } : {}),
+    ...(errorCode ? { errorCode } : {}),
+    ...(errorMessage ? { errorMessage } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(updatedAt !== undefined ? { updatedAt } : {}),
+  };
+}
+
 export interface MemoryTaskActivityOptions {
   readonly maxEntries?: number;
   readonly filePath?: string;
@@ -226,22 +272,114 @@ export class MemoryTaskActivityStore implements TaskActivityStore {
 }
 
 export interface ActivityRedis {
-  hset(key: string, field: string, value: string): Promise<number>;
-  hget(key: string, field: string): Promise<string | null>;
+  eval(script: string, numkeys: number, ...args: (string | number)[]): Promise<unknown>;
   hmget(key: string, ...fields: string[]): Promise<(string | null)[]>;
-  hdel(key: string, ...fields: string[]): Promise<number>;
-  zadd(key: string, score: number, member: string): Promise<number>;
-  zcard(key: string): Promise<number>;
-  zrange(key: string, start: number, stop: number): Promise<string[]>;
   zrevrange(key: string, start: number, stop: number): Promise<string[]>;
-  zrem(key: string, ...members: string[]): Promise<number>;
-  expire(key: string, seconds: number): Promise<number>;
   del(...keys: string[]): Promise<number>;
   quit(): Promise<unknown>;
+  hset?(key: string, field: string, value: string): Promise<number>;
+  hget?(key: string, field: string): Promise<string | null>;
+  hdel?(key: string, ...fields: string[]): Promise<number>;
+  zadd?(key: string, score: number, member: string): Promise<number>;
+  zcard?(key: string): Promise<number>;
+  zrange?(key: string, start: number, stop: number): Promise<string[]>;
+  zrem?(key: string, ...members: string[]): Promise<number>;
+  expire?(key: string, seconds: number): Promise<number>;
 }
 
 const REDIS_ENTRIES_KEY = 'sera:activity:entries';
 const REDIS_ORDER_KEY = 'sera:activity:order';
+
+export const RECORD_ACTIVITY_LUA = `
+local id = ARGV[1]
+local incoming = cjson.decode(ARGV[2])
+local ttl = tonumber(ARGV[3])
+local maxEntries = tonumber(ARGV[4])
+local existingRaw = redis.call('hget', KEYS[1], id)
+local merged = incoming
+if existingRaw then
+  local ok, existing = pcall(cjson.decode, existingRaw)
+  if ok and type(existing) == 'table' and next(existing) ~= nil and existing.id ~= nil then
+    local existingTerminal = (existing.status == 'succeeded' or existing.status == 'failed' or existing.status == 'cancelled')
+    local nextStatus = existing.status
+    if incoming.status ~= nil and incoming.status ~= cjson.null and not (existingTerminal and incoming.status == 'running') then
+      nextStatus = incoming.status
+    end
+    local existingUpdated = tonumber(existing.updatedAt) or 0
+    local incomingUpdated = tonumber(incoming.updatedAt) or 0
+    local createdAt = tonumber(existing.createdAt) or tonumber(incoming.createdAt) or incomingUpdated
+    for k, v in pairs(incoming) do
+      if k ~= 'id' and k ~= 'createdAt' and k ~= 'status' and k ~= 'updatedAt' and v ~= nil and v ~= cjson.null then
+        existing[k] = v
+      end
+    end
+    existing.id = id
+    existing.createdAt = createdAt
+    existing.status = nextStatus
+    if incomingUpdated > existingUpdated then
+      existing.updatedAt = incomingUpdated
+    else
+      existing.updatedAt = existingUpdated
+    end
+    merged = existing
+  end
+end
+local score = tonumber(merged.createdAt) or 0
+local encoded = cjson.encode(merged)
+redis.call('hset', KEYS[1], id, encoded)
+redis.call('zadd', KEYS[2], score, id)
+redis.call('expire', KEYS[1], ttl)
+redis.call('expire', KEYS[2], ttl)
+local count = tonumber(redis.call('zcard', KEYS[2])) or 0
+if count > maxEntries then
+  local overflow = count - maxEntries
+  local staleIds = redis.call('zrange', KEYS[2], 0, overflow - 1)
+  if #staleIds > 0 then
+    for i = 1, #staleIds, 100 do
+      local chunk = {}
+      local last = math.min(i + 99, #staleIds)
+      for j = i, last do
+        chunk[#chunk + 1] = staleIds[j]
+      end
+      redis.call('zrem', KEYS[2], unpack(chunk))
+      redis.call('hdel', KEYS[1], unpack(chunk))
+    end
+  end
+end
+return encoded
+`;
+
+export const PATCH_ACTIVITY_LUA = `
+local id = ARGV[1]
+local existingRaw = redis.call('hget', KEYS[1], id)
+if not existingRaw then return nil end
+local ok, existing = pcall(cjson.decode, existingRaw)
+if not ok or type(existing) ~= 'table' or next(existing) == nil or existing.id == nil then return nil end
+local patchOk, patch = pcall(cjson.decode, ARGV[2])
+if not patchOk or type(patch) ~= 'table' then return nil end
+local existingTerminal = (existing.status == 'succeeded' or existing.status == 'failed' or existing.status == 'cancelled')
+if patch.status ~= nil and patch.status ~= cjson.null and not (existingTerminal and patch.status == 'running') then
+  existing.status = patch.status
+end
+for k, v in pairs(patch) do
+  if k ~= 'id' and k ~= 'createdAt' and k ~= 'status' and k ~= 'updatedAt' and v ~= nil and v ~= cjson.null then
+    existing[k] = v
+  end
+end
+local existingUpdated = tonumber(existing.updatedAt) or 0
+local patchUpdated = tonumber(ARGV[4]) or 0
+if patchUpdated > existingUpdated then
+  existing.updatedAt = patchUpdated
+else
+  existing.updatedAt = existingUpdated
+end
+local ttl = tonumber(ARGV[3])
+local encoded = cjson.encode(existing)
+redis.call('hset', KEYS[1], id, encoded)
+redis.call('expire', KEYS[1], ttl)
+redis.call('expire', KEYS[2], ttl)
+return encoded
+`;
 
 export class RedisTaskActivityStore implements TaskActivityStore {
   private readonly maxEntries: number;
@@ -257,38 +395,35 @@ export class RedisTaskActivityStore implements TaskActivityStore {
   async record(entry: TaskActivityEntry): Promise<void> {
     const clean = sanitizeActivityEntry(entry);
     try {
-      const existingRaw = await this.redis.hget(REDIS_ENTRIES_KEY, clean.id);
-      const merged = existingRaw
-        ? mergeActivityPatch(parseStoredEntry(existingRaw) ?? clean, clean)
-        : clean;
-      await this.redis.hset(REDIS_ENTRIES_KEY, merged.id, JSON.stringify(merged));
-      await this.redis.zadd(REDIS_ORDER_KEY, merged.createdAt, merged.id);
-      await this.redis.expire(REDIS_ENTRIES_KEY, ACTIVITY_TTL_SECONDS);
-      await this.redis.expire(REDIS_ORDER_KEY, ACTIVITY_TTL_SECONDS);
-      const count = await this.redis.zcard(REDIS_ORDER_KEY);
-      if (count > this.maxEntries) {
-        const overflow = count - this.maxEntries;
-        const staleIds = await this.redis.zrange(REDIS_ORDER_KEY, 0, overflow - 1);
-        if (staleIds.length > 0) {
-          await this.redis.zrem(REDIS_ORDER_KEY, ...staleIds);
-          await this.redis.hdel(REDIS_ENTRIES_KEY, ...staleIds);
-        }
-      }
+      await this.redis.eval(
+        RECORD_ACTIVITY_LUA,
+        2,
+        REDIS_ENTRIES_KEY,
+        REDIS_ORDER_KEY,
+        clean.id,
+        JSON.stringify(clean),
+        ACTIVITY_TTL_SECONDS,
+        this.maxEntries,
+      );
     } catch (error) {
       this.logger.warn({ err: error }, 'could not record task activity in redis');
     }
   }
 
   async patch(id: string, patch: TaskActivityPatch): Promise<void> {
+    const cleanPatch = sanitizeActivityPatch(patch);
+    const updatedAt = cleanPatch.updatedAt ?? Date.now();
     try {
-      const existingRaw = await this.redis.hget(REDIS_ENTRIES_KEY, id);
-      if (!existingRaw) return;
-      const existing = parseStoredEntry(existingRaw);
-      if (!existing) return;
-      const updated = mergeActivityPatch(existing, patch);
-      await this.redis.hset(REDIS_ENTRIES_KEY, id, JSON.stringify(updated));
-      await this.redis.expire(REDIS_ENTRIES_KEY, ACTIVITY_TTL_SECONDS);
-      await this.redis.expire(REDIS_ORDER_KEY, ACTIVITY_TTL_SECONDS);
+      await this.redis.eval(
+        PATCH_ACTIVITY_LUA,
+        2,
+        REDIS_ENTRIES_KEY,
+        REDIS_ORDER_KEY,
+        id,
+        JSON.stringify(cleanPatch),
+        ACTIVITY_TTL_SECONDS,
+        updatedAt,
+      );
     } catch (error) {
       this.logger.warn({ err: error }, 'could not patch task activity in redis');
     }

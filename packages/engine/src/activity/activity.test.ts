@@ -190,15 +190,98 @@ describe('MemoryTaskActivityStore', () => {
 });
 
 describe('RedisTaskActivityStore', () => {
-  it('stores, patches, trims, lists, and clears entries via Redis', async () => {
+  function createFakeActivityRedis() {
     const hash = new Map<string, string>();
     const zset = new Map<string, number>();
-    const fakeRedis: ActivityRedis = {
+    let evalCalls = 0;
+    let hgetCalls = 0;
+
+    const redis: ActivityRedis = {
+      async eval(script, numkeys, ...args) {
+        evalCalls += 1;
+        expect(numkeys).toBe(2);
+        const entriesKey = String(args[0]);
+        const orderKey = String(args[1]);
+        expect(entriesKey).toBe('sera:activity:entries');
+        expect(orderKey).toBe('sera:activity:order');
+        expect(script).not.toMatch(/^\s*--/m);
+        const id = String(args[2]);
+        const payload = JSON.parse(String(args[3])) as Record<string, unknown>;
+        if (script.includes("redis.call('zadd'")) {
+          const maxEntries = Number(args[5]);
+          const existingRaw = hash.get(id);
+          let merged: Record<string, unknown> = { ...payload };
+          if (existingRaw) {
+            const existing = JSON.parse(existingRaw) as Record<string, unknown>;
+            if (Object.keys(existing).length > 0 && existing.id !== undefined) {
+              const existingTerminal =
+                existing.status === 'succeeded' ||
+                existing.status === 'failed' ||
+                existing.status === 'cancelled';
+              const nextStatus =
+                typeof payload.status === 'string' &&
+                !(existingTerminal && payload.status === 'running')
+                  ? payload.status
+                  : existing.status;
+              merged = {
+                ...existing,
+                ...payload,
+                id,
+                createdAt:
+                  typeof existing.createdAt === 'number' ? existing.createdAt : payload.createdAt,
+                status: nextStatus,
+                updatedAt: Math.max(
+                  Number(existing.updatedAt ?? 0),
+                  Number(payload.updatedAt ?? 0),
+                ),
+              };
+            }
+          }
+          const encoded = JSON.stringify(merged);
+          hash.set(id, encoded);
+          zset.set(id, Number(merged.createdAt ?? 0));
+          if (zset.size > maxEntries) {
+            const sorted = [...zset.entries()]
+              .sort((a, b) => a[1] - b[1])
+              .map(([entryId]) => entryId);
+            for (const staleId of sorted.slice(0, zset.size - maxEntries)) {
+              zset.delete(staleId);
+              hash.delete(staleId);
+            }
+          }
+          return encoded;
+        }
+        const existingRaw = hash.get(id);
+        if (!existingRaw) return null;
+        const existing = JSON.parse(existingRaw) as Record<string, unknown>;
+        if (!Object.keys(existing).length || existing.id === undefined) return null;
+        const existingTerminal =
+          existing.status === 'succeeded' ||
+          existing.status === 'failed' ||
+          existing.status === 'cancelled';
+        const nextStatus =
+          typeof payload.status === 'string' && !(existingTerminal && payload.status === 'running')
+            ? payload.status
+            : existing.status;
+        const updated: Record<string, unknown> = {
+          ...existing,
+          ...payload,
+          id: existing.id,
+          createdAt: existing.createdAt,
+          status: nextStatus,
+          updatedAt: Math.max(Number(existing.updatedAt ?? 0), Number(args[5] ?? 0)),
+        };
+        const encoded = JSON.stringify(updated);
+        hash.set(id, encoded);
+        return encoded;
+      },
       async hset(_key, field, value) {
         hash.set(field, value);
         return 1;
       },
       async hget(_key, field) {
+        hgetCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 15));
         return hash.get(field) ?? null;
       },
       async hmget(_key, ...fields) {
@@ -246,7 +329,22 @@ describe('RedisTaskActivityStore', () => {
       },
     };
 
-    const store = new RedisTaskActivityStore(fakeRedis, silentLogger(), 2);
+    return {
+      redis,
+      hash,
+      zset,
+      get evalCalls() {
+        return evalCalls;
+      },
+      get hgetCalls() {
+        return hgetCalls;
+      },
+    };
+  }
+
+  it('stores, patches, trims, lists, and clears entries via Redis', async () => {
+    const fake = createFakeActivityRedis();
+    const store = new RedisTaskActivityStore(fake.redis, silentLogger(), 2);
     await store.record({
       id: 'a1',
       kind: 'resolve',
@@ -285,10 +383,54 @@ describe('RedisTaskActivityStore', () => {
 
     const entries = await store.list();
     expect(entries.map((entry) => entry.id)).toEqual(['a3', 'a2']);
-    expect(hash.has('a1')).toBe(false);
+    expect(fake.hash.has('a1')).toBe(false);
 
     await store.clear();
     expect(await store.list()).toEqual([]);
+    await store.close();
+  });
+
+  it('merges concurrent status and geo patches atomically without losing terminal state', async () => {
+    const fake = createFakeActivityRedis();
+    const store = new RedisTaskActivityStore(fake.redis, silentLogger(), 2);
+    await store.record({
+      id: 'race1',
+      kind: 'job',
+      status: 'running',
+      provider: 'youtube',
+      ip: '198.51.100.1',
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+
+    await Promise.all([
+      store.patch('race1', {
+        status: 'succeeded',
+        handledBy: 'pc-node',
+        durationMs: 250,
+        updatedAt: 1250,
+      }),
+      store.patch('race1', {
+        place: 'Vienna, Austria',
+        countryCode: 'AT',
+        updatedAt: 1200,
+      }),
+    ]);
+
+    await store.patch('race1', { status: 'running', updatedAt: 1300 });
+    await store.patch('race1', {});
+
+    const [entry] = await store.list();
+    expect(fake.evalCalls).toBe(5);
+    expect(fake.hgetCalls).toBe(0);
+    expect(entry).toMatchObject({
+      id: 'race1',
+      status: 'succeeded',
+      handledBy: 'pc-node',
+      durationMs: 250,
+      place: 'Vienna, Austria',
+      countryCode: 'AT',
+    });
     await store.close();
   });
 });

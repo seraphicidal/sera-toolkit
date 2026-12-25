@@ -111,7 +111,7 @@ export function registerJobRoutes(app: FastifyInstance, engine: SeraEngine): voi
             error instanceof ZodError
               ? (error.issues[0]?.message ?? 'That request was not valid.')
               : SeraError.from(error).message;
-          void engine.activity.record({
+          await engine.activity.record({
             id: failureId,
             kind: 'job',
             status: 'failed',

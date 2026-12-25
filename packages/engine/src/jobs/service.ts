@@ -179,22 +179,42 @@ export class JobService {
         ...(uncounted ? { uncounted: true } : {}),
       };
 
-      await backend.submit(record);
-      if (!uncounted && requester && this.deps.activity) {
+      const recordActivity = !uncounted && Boolean(requester) && Boolean(this.deps.activity);
+      if (recordActivity && requester && this.deps.activity) {
         const targetHost = hostOf(info.u);
-        void this.deps.activity.record({
-          id: spec.jobId,
-          kind: 'job',
-          status: 'running',
-          provider: info.p,
-          ...(targetHost ? { targetHost } : {}),
-          url: logSafeUrl(info.u),
-          ip: requester.ip,
-          ...(requester.place ? { place: requester.place } : {}),
-          ...(requester.countryCode ? { countryCode: requester.countryCode } : {}),
-          createdAt: nowMs,
-          updatedAt: nowMs,
-        });
+        await this.deps.activity
+          .record({
+            id: spec.jobId,
+            kind: 'job',
+            status: 'running',
+            provider: info.p,
+            ...(targetHost ? { targetHost } : {}),
+            url: logSafeUrl(info.u),
+            ip: requester.ip,
+            ...(requester.place ? { place: requester.place } : {}),
+            ...(requester.countryCode ? { countryCode: requester.countryCode } : {}),
+            createdAt: nowMs,
+            updatedAt: nowMs,
+          })
+          .catch(() => undefined);
+      }
+      try {
+        await backend.submit(record);
+      } catch (error) {
+        if (recordActivity && this.deps.activity) {
+          const seraErr = SeraError.from(error);
+          await this.deps.activity
+            .patch(spec.jobId, {
+              status: 'failed',
+              handledBy: 'server',
+              errorCode: seraErr.code,
+              errorMessage: seraErr.message,
+              durationMs: Date.now() - nowMs,
+              updatedAt: Date.now(),
+            })
+            .catch(() => undefined);
+        }
+        throw error;
       }
       this.deps.logger.info(
         {

@@ -374,4 +374,67 @@ describe('JobService timeout and cancellation', () => {
       await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
   });
+
+  it('awaits activity.record before submitting the job to the backend', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sera-srv-activity-order-'));
+    let engine: SeraEngine | undefined;
+    try {
+      const order: string[] = [];
+      const baseBackend = new MemoryJobBackend(silentLogger());
+      const originalSubmit = baseBackend.submit.bind(baseBackend);
+      baseBackend.submit = async (rec) => {
+        order.push('backend.submit');
+        return originalSubmit(rec);
+      };
+      const config = loadConfig({
+        NODE_ENV: 'test',
+        LOG_LEVEL: 'silent',
+        SERA_SECRET: 'srv-activity-order-secret',
+        SERA_DATA_DIR: dir,
+      });
+      engine = await SeraEngine.create({
+        config,
+        logger: silentLogger(),
+        backend: baseBackend,
+        activity: {
+          record: async () => {
+            order.push('activity.record:start');
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            order.push('activity.record:end');
+          },
+          patch: async () => undefined,
+          list: async () => [],
+          clear: async () => undefined,
+          close: async () => undefined,
+        },
+      });
+
+      const info = engine.resolver.importSubmitted({
+        url: 'https://www.instagram.com/p/OrderTestPost1/',
+        node: {
+          code: 'OrderTestPost1',
+          media_type: 1,
+          image_versions2: {
+            candidates: [
+              {
+                url: 'https://scontent-vie1-1.cdninstagram.com/v/t51/a.jpg',
+                width: 640,
+                height: 480,
+              },
+            ],
+          },
+        },
+      });
+      const optionId = info.items[0]!.options[0]!.id;
+
+      await engine.jobs.create({ infoId: info.id, optionIds: [optionId] }, 'order-client', {
+        requester: { ip: '198.51.100.10' },
+      });
+
+      expect(order).toEqual(['activity.record:start', 'activity.record:end', 'backend.submit']);
+    } finally {
+      await engine?.close();
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
 });
