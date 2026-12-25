@@ -171,6 +171,7 @@ describe('server hardening', () => {
       id === jobId
         ? Promise.resolve({
             id: jobId,
+            state: 'ready',
             provider: 'direct',
           } as unknown as Awaited<ReturnType<typeof engine.jobs.get>>)
         : originalGet(id, clientKeys);
@@ -193,6 +194,67 @@ describe('server hardening', () => {
       jobs.get = originalGet;
       jobs.markExpired = originalMarkExpired;
       await engine.workspaces.destroy(jobId);
+    }
+  });
+
+  it('rejects download and file routes for non-ready jobs without marking them expired', async () => {
+    const jobs = engine.jobs as unknown as {
+      get: typeof engine.jobs.get;
+      markExpired: typeof engine.jobs.markExpired;
+    };
+    const originalGet = jobs.get.bind(engine.jobs);
+    const originalMarkExpired = jobs.markExpired.bind(engine.jobs);
+    const expiredIds: string[] = [];
+    const states = new Map<string, string>();
+    const activeJobId = 'deadbeef0123456789abcdef01234567';
+    const failedJobId = 'deadbeef0123456789abcdef01234568';
+    const cancelledJobId = 'deadbeef0123456789abcdef01234569';
+    const expiredJobId = 'deadbeef0123456789abcdef0123456a';
+    states.set(activeJobId, 'downloading');
+    states.set(failedJobId, 'failed');
+    states.set(cancelledJobId, 'cancelled');
+    states.set(expiredJobId, 'expired');
+
+    jobs.get = (id, clientKeys) => {
+      const state = states.get(id);
+      if (state) {
+        return Promise.resolve({
+          id,
+          state,
+          provider: 'direct',
+        } as unknown as Awaited<ReturnType<typeof engine.jobs.get>>);
+      }
+      return originalGet(id, clientKeys);
+    };
+    jobs.markExpired = async (id) => {
+      expiredIds.push(id);
+      return originalMarkExpired(id);
+    };
+
+    try {
+      for (const method of ['GET', 'HEAD'] as const) {
+        for (const path of [
+          `/api/jobs/${activeJobId}/download`,
+          `/api/jobs/${activeJobId}/files/clip.mp4`,
+        ]) {
+          const response = await app.inject({ method, url: path });
+          expect(response.statusCode, `${method} ${path}`).toBe(409);
+        }
+      }
+
+      for (const id of [failedJobId, cancelledJobId, expiredJobId]) {
+        for (const method of ['GET', 'HEAD'] as const) {
+          for (const path of [`/api/jobs/${id}/download`, `/api/jobs/${id}/files/clip.mp4`]) {
+            const response = await app.inject({ method, url: path });
+            expect([404, 410], `${method} ${path}`).toContain(response.statusCode);
+          }
+        }
+      }
+
+      expect(expiredIds).toEqual([]);
+    } finally {
+      jobs.get = originalGet;
+      jobs.markExpired = originalMarkExpired;
     }
   });
 

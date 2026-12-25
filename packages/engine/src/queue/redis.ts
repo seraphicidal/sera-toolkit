@@ -17,12 +17,15 @@ const RECORD_PREFIX = 'sera:job:';
 const CLIENT_PREFIX = 'sera:client:';
 const UPDATE_CHANNEL = 'sera:job-updates';
 
-const PATCH_LUA = `
+export const PATCH_LUA = `
 local raw = redis.call('get', KEYS[1])
 if not raw then return nil end
 local current = cjson.decode(raw)
 local patch = cjson.decode(ARGV[1])
 local st = current.state
+if patch.state == 'expired' and st ~= 'ready' then
+  return raw
+end
 local allowingExpiration = (st == 'ready' and patch.state == 'expired')
 if (st == 'ready' or st == 'failed' or st == 'cancelled' or st == 'expired') and not allowingExpiration then
   return raw
