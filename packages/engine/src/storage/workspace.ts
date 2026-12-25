@@ -79,20 +79,19 @@ export class WorkspaceManager {
     void this.enqueueActiveLeaseOp(jobId, () => unlink(leasePath).catch(() => undefined));
   }
 
-  acquireDownload(jobId: string): () => void {
+  async acquireDownload(jobId: string): Promise<() => void> {
     this.activeDownloads.set(jobId, (this.activeDownloads.get(jobId) ?? 0) + 1);
     let leasePath: string | undefined;
-    let leaseOp: Promise<void> = Promise.resolve();
     try {
       leasePath = join(
         this.jobDir(jobId),
         `${DOWNLOAD_LEASE_PREFIX}${String(process.pid)}-${randomBytes(6).toString('hex')}`,
       );
-      const target = leasePath;
-      leaseOp = writeFile(target, String(process.pid)).catch(() => undefined);
+      await writeFile(leasePath, String(process.pid)).catch(() => undefined);
     } catch {
       leasePath = undefined;
     }
+    let leaseOp: Promise<void> = Promise.resolve();
     let released = false;
     const refreshTimer = leasePath
       ? setInterval(() => {
@@ -183,6 +182,14 @@ export class WorkspaceManager {
     await rm(this.jobDir(jobId), { recursive: true, force: true }).catch(() => undefined);
   }
 
+  private async hasActiveJobLease(path: string, now: number): Promise<boolean> {
+    const lease = await stat(join(path, ACTIVE_LEASE_NAME)).catch(() => undefined);
+    return Boolean(
+      lease &&
+      (now - lease.mtimeMs) / 1000 < Math.max(this.retentionSeconds, MAX_ACTIVE_LEASE_SECONDS),
+    );
+  }
+
   async reap(now = Date.now()): Promise<number> {
     let removed = 0;
     let entries;
@@ -199,11 +206,7 @@ export class WorkspaceManager {
 
       const path = join(this.rootDir, entry.name);
       try {
-        const lease = await stat(join(path, ACTIVE_LEASE_NAME)).catch(() => undefined);
-        if (
-          lease &&
-          (now - lease.mtimeMs) / 1000 < Math.max(this.retentionSeconds, MAX_ACTIVE_LEASE_SECONDS)
-        ) {
+        if (await this.hasActiveJobLease(path, now)) {
           continue;
         }
         if (await hasActiveDownloadLease(path, now)) {
@@ -216,6 +219,9 @@ export class WorkspaceManager {
         }
         const ageSeconds = (now - newestMs) / 1000;
         if (ageSeconds < this.retentionSeconds) continue;
+        if (this.activeJobs.has(entry.name) || this.activeDownloads.has(entry.name)) continue;
+        if (await this.hasActiveJobLease(path, now)) continue;
+        if (await hasActiveDownloadLease(path, now)) continue;
         await rm(path, { recursive: true, force: true });
         removed += 1;
       } catch (error) {

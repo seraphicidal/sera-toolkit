@@ -371,7 +371,7 @@ async function serveJobFile(
   ) => string | undefined,
 ): Promise<FastifyReply> {
   let leaseReleased = false;
-  const rawRelease = engine.workspaces.acquireDownload(jobId);
+  const rawRelease = await engine.workspaces.acquireDownload(jobId);
   const releaseLease = (): void => {
     if (leaseReleased) return;
     leaseReleased = true;

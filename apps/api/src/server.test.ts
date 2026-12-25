@@ -258,6 +258,65 @@ describe('server hardening', () => {
     }
   });
 
+  it('awaits acquireDownload before reading manifest on download', async () => {
+    const jobId = 'beef0123456789abcdef0123456789ab';
+    const ws = await engine.workspaces.create(jobId);
+    const { writeFile } = await import('node:fs/promises');
+    await writeFile(ws.outputPath('clip.mp4'), Buffer.from('test-bytes'));
+    await ws.writeManifest({
+      jobId,
+      primary: 'clip.mp4',
+      isArchive: false,
+      files: [{ name: 'clip.mp4', sizeBytes: 10, mimeType: 'video/mp4' }],
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+
+    const order: string[] = [];
+    const jobs = engine.jobs as unknown as { get: typeof engine.jobs.get };
+    const workspaces = engine.workspaces as unknown as {
+      acquireDownload: (id: string) => unknown;
+      readManifest: typeof engine.workspaces.readManifest;
+    };
+    const originalGet = jobs.get.bind(engine.jobs);
+    const originalAcquire = workspaces.acquireDownload.bind(engine.workspaces);
+    const originalReadManifest = workspaces.readManifest.bind(engine.workspaces);
+
+    jobs.get = (id, clientKeys) =>
+      id === jobId
+        ? Promise.resolve({
+            id: jobId,
+            state: 'ready',
+            provider: 'direct',
+          } as unknown as Awaited<ReturnType<typeof engine.jobs.get>>)
+        : originalGet(id, clientKeys);
+    workspaces.acquireDownload = async (id: string) => {
+      order.push('acquire:start');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const release = await originalAcquire(id);
+      order.push('acquire:end');
+      return release;
+    };
+    workspaces.readManifest = async (id: string) => {
+      order.push('readManifest');
+      return originalReadManifest(id);
+    };
+
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: `/api/jobs/${jobId}/download`,
+      });
+      expect(response.statusCode).toBe(200);
+      expect(order).toEqual(['acquire:start', 'acquire:end', 'readManifest']);
+    } finally {
+      jobs.get = originalGet;
+      workspaces.acquireDownload = originalAcquire;
+      workspaces.readManifest = originalReadManifest;
+      await engine.workspaces.destroy(jobId);
+    }
+  });
+
   it('bounds default ThumbnailCache memory to 32 MiB and 128 entries', () => {
     const cache = new ThumbnailCache();
     const chunk = Buffer.alloc(1024 * 1024, 0xaa);
