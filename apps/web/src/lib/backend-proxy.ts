@@ -10,20 +10,35 @@ const ALLOWED_REQUEST_HEADERS = new Set([
   'if-modified-since',
   'user-agent',
   'origin',
+]);
+
+const PROXY_REQUEST_HEADERS = new Set([
   'x-forwarded-for',
   'x-forwarded-proto',
   'x-forwarded-host',
   'x-real-ip',
+  'forwarded',
+]);
+
+const CLOUDFLARE_REQUEST_HEADERS = new Set([
   'cf-connecting-ip',
   'cf-ipcountry',
   'cf-ipcity',
   'cf-region',
   'cf-region-code',
+]);
+
+const VERCEL_REQUEST_HEADERS = new Set([
   'x-vercel-ip-city',
   'x-vercel-ip-country',
   'x-vercel-ip-country-region',
-  'forwarded',
 ]);
+
+function isEnvEnabled(name: string): boolean {
+  const raw = process.env[name];
+  if (!raw) return false;
+  return ['1', 'true', 'yes', 'on'].includes(raw.trim().toLowerCase());
+}
 
 const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
   'connection',
@@ -110,10 +125,18 @@ export function getApiOrigin(): string {
 
 function forwardRequestHeaders(request: NextRequest): Headers {
   const headers = new Headers();
+  const trustProxy = isEnvEnabled('SERA_WEB_TRUST_PROXY');
+  const trustCf = isEnvEnabled('SERA_WEB_TRUST_CF');
+  const trustVercel = isEnvEnabled('SERA_WEB_TRUST_VERCEL');
 
   request.headers.forEach((value, key) => {
     const lower = key.toLowerCase();
-    if (!ALLOWED_REQUEST_HEADERS.has(lower)) return;
+    const allowed =
+      ALLOWED_REQUEST_HEADERS.has(lower) ||
+      (trustProxy && PROXY_REQUEST_HEADERS.has(lower)) ||
+      (trustCf && CLOUDFLARE_REQUEST_HEADERS.has(lower)) ||
+      (trustVercel && VERCEL_REQUEST_HEADERS.has(lower));
+    if (!allowed) return;
     headers.set(key, value);
   });
 

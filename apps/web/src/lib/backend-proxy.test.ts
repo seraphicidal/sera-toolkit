@@ -114,14 +114,28 @@ describe('resolveSafeApiPath', () => {
 
 describe('backend-proxy runtime routing', () => {
   const originalUrl = process.env.SERA_API_URL;
+  const originalTrustProxy = process.env.SERA_WEB_TRUST_PROXY;
+  const originalTrustCf = process.env.SERA_WEB_TRUST_CF;
+  const originalTrustVercel = process.env.SERA_WEB_TRUST_VERCEL;
+
+  const restoreEnv = (key: string, value: string | undefined) => {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  };
 
   afterEach(() => {
-    if (originalUrl === undefined) delete process.env.SERA_API_URL;
-    else process.env.SERA_API_URL = originalUrl;
+    restoreEnv('SERA_API_URL', originalUrl);
+    restoreEnv('SERA_WEB_TRUST_PROXY', originalTrustProxy);
+    restoreEnv('SERA_WEB_TRUST_CF', originalTrustCf);
+    restoreEnv('SERA_WEB_TRUST_VERCEL', originalTrustVercel);
     vi.restoreAllMocks();
   });
 
-  it('enforces a strict request-header allowlist, resists Connection header stripping, and forces identity encoding', async () => {
+  it('strips proxy and CDN identity/geo headers by default and enforces the request-header allowlist', async () => {
+    delete process.env.SERA_WEB_TRUST_PROXY;
+    delete process.env.SERA_WEB_TRUST_CF;
+    delete process.env.SERA_WEB_TRUST_VERCEL;
+
     let seenHeaders: Record<string, string | string[] | undefined> = {};
     let seenUrl = '';
     const srv = createServer((req, res) => {
@@ -147,9 +161,18 @@ describe('backend-proxy runtime routing', () => {
           accept: 'application/json',
           connection: 'x-forwarded-for, x-real-ip, cf-connecting-ip, forwarded',
           'x-forwarded-for': '203.0.113.10',
+          'x-forwarded-proto': 'https',
+          'x-forwarded-host': 'spoof.example',
           'x-real-ip': '203.0.113.10',
+          forwarded: 'for=203.0.113.10;proto=https',
+          'cf-connecting-ip': '198.51.100.44',
           'cf-ipcountry': 'SK',
           'cf-ipcity': 'Bratislava',
+          'cf-region': 'Bratislava Region',
+          'cf-region-code': 'BL',
+          'x-vercel-ip-city': 'Vienna',
+          'x-vercel-ip-country': 'AT',
+          'x-vercel-ip-country-region': '9',
           cookie: 'session=secret',
           authorization: 'Bearer admin-secret',
           'x-sera-canary': 'canary-secret',
@@ -163,14 +186,116 @@ describe('backend-proxy runtime routing', () => {
       expect(seenUrl).toBe('/api/info?v=1');
       expect(seenHeaders['accept-encoding']).toBe('identity');
       expect(seenHeaders.accept).toBe('application/json');
+      for (const stripped of [
+        'x-forwarded-for',
+        'x-forwarded-proto',
+        'x-forwarded-host',
+        'x-real-ip',
+        'forwarded',
+        'cf-connecting-ip',
+        'cf-ipcountry',
+        'cf-ipcity',
+        'cf-region',
+        'cf-region-code',
+        'x-vercel-ip-city',
+        'x-vercel-ip-country',
+        'x-vercel-ip-country-region',
+        'cookie',
+        'authorization',
+        'x-sera-canary',
+        'x-unlisted',
+      ]) {
+        expect(seenHeaders[stripped], stripped).toBeUndefined();
+      }
+    } finally {
+      await new Promise<void>((done) => srv.close(() => done()));
+    }
+  });
+
+  it('forwards proxy, Cloudflare, and Vercel headers only when their respective opt-in flags are enabled', async () => {
+    let seenHeaders: Record<string, string | string[] | undefined> = {};
+    const srv = createServer((req, res) => {
+      seenHeaders = req.headers;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((done) => srv.listen(0, '127.0.0.1', () => done()));
+    const port = (srv.address() as { port: number }).port;
+
+    const allSpoofableHeaders = {
+      connection: 'x-forwarded-for, x-real-ip, cf-connecting-ip, forwarded',
+      'x-forwarded-for': '203.0.113.10',
+      'x-forwarded-proto': 'https',
+      'x-forwarded-host': 'edge.example',
+      'x-real-ip': '203.0.113.10',
+      forwarded: 'for=203.0.113.10',
+      'cf-connecting-ip': '198.51.100.44',
+      'cf-ipcountry': 'SK',
+      'cf-ipcity': 'Bratislava',
+      'cf-region': 'Bratislava Region',
+      'cf-region-code': 'BL',
+      'x-vercel-ip-city': 'Vienna',
+      'x-vercel-ip-country': 'AT',
+      'x-vercel-ip-country-region': '9',
+    };
+
+    try {
+      process.env.SERA_API_URL = `http://127.0.0.1:${port}`;
+
+      process.env.SERA_WEB_TRUST_PROXY = 'true';
+      delete process.env.SERA_WEB_TRUST_CF;
+      delete process.env.SERA_WEB_TRUST_VERCEL;
+      await proxyToBackend(
+        new NextRequest('http://localhost:3000/api/info', { headers: allSpoofableHeaders }),
+        '/api/info',
+      );
       expect(seenHeaders['x-forwarded-for']).toBe('203.0.113.10');
+      expect(seenHeaders['x-forwarded-proto']).toBe('https');
+      expect(seenHeaders['x-forwarded-host']).toBe('edge.example');
       expect(seenHeaders['x-real-ip']).toBe('203.0.113.10');
+      expect(seenHeaders.forwarded).toBe('for=203.0.113.10');
+      expect(seenHeaders['cf-connecting-ip']).toBeUndefined();
+      expect(seenHeaders['cf-ipcountry']).toBeUndefined();
+      expect(seenHeaders['cf-ipcity']).toBeUndefined();
+      expect(seenHeaders['cf-region']).toBeUndefined();
+      expect(seenHeaders['cf-region-code']).toBeUndefined();
+      expect(seenHeaders['x-vercel-ip-city']).toBeUndefined();
+      expect(seenHeaders['x-vercel-ip-country']).toBeUndefined();
+      expect(seenHeaders['x-vercel-ip-country-region']).toBeUndefined();
+
+      delete process.env.SERA_WEB_TRUST_PROXY;
+      process.env.SERA_WEB_TRUST_CF = '1';
+      delete process.env.SERA_WEB_TRUST_VERCEL;
+      await proxyToBackend(
+        new NextRequest('http://localhost:3000/api/info', { headers: allSpoofableHeaders }),
+        '/api/info',
+      );
+      expect(seenHeaders['cf-connecting-ip']).toBe('198.51.100.44');
       expect(seenHeaders['cf-ipcountry']).toBe('SK');
       expect(seenHeaders['cf-ipcity']).toBe('Bratislava');
-      expect(seenHeaders.cookie).toBeUndefined();
-      expect(seenHeaders.authorization).toBeUndefined();
-      expect(seenHeaders['x-sera-canary']).toBeUndefined();
-      expect(seenHeaders['x-unlisted']).toBeUndefined();
+      expect(seenHeaders['cf-region']).toBe('Bratislava Region');
+      expect(seenHeaders['cf-region-code']).toBe('BL');
+      expect(seenHeaders['x-forwarded-for']).toBeUndefined();
+      expect(seenHeaders['x-real-ip']).toBeUndefined();
+      expect(seenHeaders.forwarded).toBeUndefined();
+      expect(seenHeaders['x-vercel-ip-city']).toBeUndefined();
+      expect(seenHeaders['x-vercel-ip-country']).toBeUndefined();
+      expect(seenHeaders['x-vercel-ip-country-region']).toBeUndefined();
+
+      delete process.env.SERA_WEB_TRUST_PROXY;
+      delete process.env.SERA_WEB_TRUST_CF;
+      process.env.SERA_WEB_TRUST_VERCEL = 'true';
+      await proxyToBackend(
+        new NextRequest('http://localhost:3000/api/info', { headers: allSpoofableHeaders }),
+        '/api/info',
+      );
+      expect(seenHeaders['x-vercel-ip-city']).toBe('Vienna');
+      expect(seenHeaders['x-vercel-ip-country']).toBe('AT');
+      expect(seenHeaders['x-vercel-ip-country-region']).toBe('9');
+      expect(seenHeaders['x-forwarded-for']).toBeUndefined();
+      expect(seenHeaders['x-real-ip']).toBeUndefined();
+      expect(seenHeaders['cf-connecting-ip']).toBeUndefined();
+      expect(seenHeaders['cf-ipcountry']).toBeUndefined();
     } finally {
       await new Promise<void>((done) => srv.close(() => done()));
     }
