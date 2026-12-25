@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { SeraEngine } from '@sera/engine';
 
 const HEARTBEAT_INTERVAL_MS = 15_000;
+const SHUTDOWN_TIMEOUT_MS = 10_000;
 
 async function main(): Promise<void> {
   const engine = await SeraEngine.create();
@@ -31,9 +32,15 @@ async function main(): Promise<void> {
     shuttingDown = true;
     engine.logger.info({ signal }, 'draining worker');
     clearInterval(ticker);
+    const forceExit = setTimeout(() => {
+      engine.logger.warn({ signal }, 'worker shutdown deadline exceeded; forcing exit');
+      process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS);
+    forceExit.unref();
     void (async () => {
       await handle.close().catch(() => undefined);
       await engine.close().catch(() => undefined);
+      clearTimeout(forceExit);
       process.exit(0);
     })();
   };

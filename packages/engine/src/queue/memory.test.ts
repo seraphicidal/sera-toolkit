@@ -102,6 +102,36 @@ describe('MemoryJobBackend', () => {
     await backend.close();
   });
 
+  it('refuses to transition active or non-ready terminal jobs to expired', async () => {
+    const backend = new MemoryJobBackend(silentLogger());
+    await backend.submit(record('a-active', 'client-a'));
+
+    const queuedAttempt = await backend.patch('a-active', { state: 'expired', step: 'Expired' });
+    expect(queuedAttempt?.state).toBe('queued');
+    expect(await backend.activeCountFor('client-a')).toBe(1);
+
+    await backend.patch('a-active', { state: 'downloading', step: 'Downloading' });
+    const downloadingAttempt = await backend.patch('a-active', {
+      state: 'expired',
+      step: 'Expired',
+    });
+    expect(downloadingAttempt?.state).toBe('downloading');
+    expect(await backend.activeCountFor('client-a')).toBe(1);
+
+    await backend.patch('a-active', { state: 'failed', step: 'Failed' });
+    const failedAttempt = await backend.patch('a-active', { state: 'expired', step: 'Expired' });
+    expect(failedAttempt?.state).toBe('failed');
+
+    await backend.submit(record('a-cancelled', 'client-a'));
+    await backend.patch('a-cancelled', { state: 'cancelled', step: 'Cancelled' });
+    const cancelledAttempt = await backend.patch('a-cancelled', {
+      state: 'expired',
+      step: 'Expired',
+    });
+    expect(cancelledAttempt?.state).toBe('cancelled');
+    await backend.close();
+  });
+
   it('never lets progress move backwards', async () => {
     const backend = new MemoryJobBackend(silentLogger());
     await backend.submit(record('a3'));

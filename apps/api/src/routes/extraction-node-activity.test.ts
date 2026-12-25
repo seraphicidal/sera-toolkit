@@ -248,4 +248,100 @@ describe('/internal/extraction/activity and requester propagation', () => {
     });
     expect((afterClear.json() as TaskActivityResponse).entries).toEqual([]);
   });
+
+  it('awaits activity.record before geoIp patches run on job failure and media routes', async () => {
+    await app.inject({
+      method: 'DELETE',
+      url: '/internal/extraction/activity',
+      headers: { authorization: `Bearer ${NODE_TOKEN}` },
+    });
+
+    const originalRecord = engine.activity.record.bind(engine.activity);
+    const originalPatch = engine.activity.patch.bind(engine.activity);
+    const pendingRecords = new Set<string>();
+    const prematurePatches: string[] = [];
+
+    engine.activity.record = async (entry) => {
+      pendingRecords.add(entry.id);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      try {
+        await originalRecord(entry);
+      } finally {
+        pendingRecords.delete(entry.id);
+      }
+    };
+    engine.activity.patch = async (id, patch) => {
+      if (pendingRecords.has(id)) {
+        prematurePatches.push(id);
+      }
+      await originalPatch(id, patch);
+    };
+
+    try {
+      const badJob = await app.inject({
+        method: 'POST',
+        url: '/api/jobs',
+        headers: { 'x-forwarded-for': '8.8.8.8' },
+        payload: { infoId: 'invalid-token', optionIds: ['bad'] },
+      });
+      expect(badJob.statusCode).toBe(410);
+
+      const badInfo = await app.inject({
+        method: 'POST',
+        url: '/api/media/info',
+        headers: { 'x-forwarded-for': '8.8.8.8' },
+        payload: { url: 'ftp://example.com/nope.mp4' },
+      });
+      expect(badInfo.statusCode).toBe(400);
+
+      const okImport = await app.inject({
+        method: 'POST',
+        url: '/api/media/import',
+        headers: { 'x-forwarded-for': '8.8.8.8' },
+        payload: {
+          url: 'https://www.instagram.com/p/AwaitOrder1/',
+          node: {
+            code: 'AwaitOrder1',
+            media_type: 1,
+            image_versions2: {
+              candidates: [
+                {
+                  url: 'https://scontent-vie1-1.cdninstagram.com/v/t51/a.jpg',
+                  width: 640,
+                  height: 480,
+                },
+              ],
+            },
+          },
+        },
+      });
+      expect(okImport.statusCode).toBe(200);
+
+      const badImport = await app.inject({
+        method: 'POST',
+        url: '/api/media/import',
+        headers: { 'x-forwarded-for': '8.8.8.8' },
+        payload: { url: 'ftp://example.com/bad', node: {} },
+      });
+      expect(badImport.statusCode).toBe(400);
+
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(prematurePatches).toEqual([]);
+      const listRes = await app.inject({
+        method: 'GET',
+        url: '/internal/extraction/activity?limit=10',
+        headers: { authorization: `Bearer ${NODE_TOKEN}` },
+      });
+      const { entries } = listRes.json() as TaskActivityResponse;
+      expect(entries).toHaveLength(4);
+      for (const entry of entries) {
+        expect(entry.place).toBe('Bratislava, Slovakia');
+        expect(entry.countryCode).toBe('SK');
+      }
+    } finally {
+      engine.activity.record = originalRecord;
+      engine.activity.patch = originalPatch;
+    }
+  });
 });

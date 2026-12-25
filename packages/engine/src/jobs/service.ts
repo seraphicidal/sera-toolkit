@@ -33,6 +33,7 @@ export interface JobServiceDependencies {
 }
 
 const PROGRESS_THROTTLE_MS = 250;
+const SHUTDOWN_DRAIN_TIMEOUT_MS = 6_000;
 
 export class JobService {
   private readonly runner: JobRunner;
@@ -179,22 +180,42 @@ export class JobService {
         ...(uncounted ? { uncounted: true } : {}),
       };
 
-      await backend.submit(record);
-      if (!uncounted && requester && this.deps.activity) {
+      const recordActivity = !uncounted && Boolean(requester) && Boolean(this.deps.activity);
+      if (recordActivity && requester && this.deps.activity) {
         const targetHost = hostOf(info.u);
-        void this.deps.activity.record({
-          id: spec.jobId,
-          kind: 'job',
-          status: 'running',
-          provider: info.p,
-          ...(targetHost ? { targetHost } : {}),
-          url: logSafeUrl(info.u),
-          ip: requester.ip,
-          ...(requester.place ? { place: requester.place } : {}),
-          ...(requester.countryCode ? { countryCode: requester.countryCode } : {}),
-          createdAt: nowMs,
-          updatedAt: nowMs,
-        });
+        await this.deps.activity
+          .record({
+            id: spec.jobId,
+            kind: 'job',
+            status: 'running',
+            provider: info.p,
+            ...(targetHost ? { targetHost } : {}),
+            url: logSafeUrl(info.u),
+            ip: requester.ip,
+            ...(requester.place ? { place: requester.place } : {}),
+            ...(requester.countryCode ? { countryCode: requester.countryCode } : {}),
+            createdAt: nowMs,
+            updatedAt: nowMs,
+          })
+          .catch(() => undefined);
+      }
+      try {
+        await backend.submit(record);
+      } catch (error) {
+        if (recordActivity && this.deps.activity) {
+          const seraErr = SeraError.from(error);
+          await this.deps.activity
+            .patch(spec.jobId, {
+              status: 'failed',
+              handledBy: 'server',
+              errorCode: seraErr.code,
+              errorMessage: seraErr.message,
+              durationMs: Date.now() - nowMs,
+              updatedAt: Date.now(),
+            })
+            .catch(() => undefined);
+        }
+        throw error;
       }
       this.deps.logger.info(
         {
@@ -244,21 +265,23 @@ export class JobService {
     return updated ? toPublicJob(updated) : undefined;
   }
 
-  private async abortAndWait(id: string): Promise<boolean> {
+  private async abortAndWait(
+    id: string,
+  ): Promise<{ readonly settled: boolean; readonly updated: JobRecord | undefined }> {
     const active = this.inFlight.get(id);
     active?.controller.abort();
-    await this.deps.backend.patch(id, {
+    const updated = await this.deps.backend.patch(id, {
       state: 'cancelled',
       step: 'Cancelled',
       error: seraError('CANCELLED').toJobError(),
     });
-    if (this.deps.activity) {
+    if (this.deps.activity && updated?.state === 'cancelled') {
       void this.deps.activity.patch(id, {
         status: 'cancelled',
         updatedAt: Date.now(),
       });
     }
-    if (!active) return true;
+    if (!active) return { settled: true, updated };
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([
@@ -276,7 +299,7 @@ export class JobService {
         void this.deps.workspaces.destroy(id).catch(() => undefined);
       });
     }
-    return settled;
+    return { settled, updated };
   }
 
   async cancel(id: string, clientKey?: string | readonly string[]): Promise<boolean> {
@@ -289,7 +312,8 @@ export class JobService {
       return false;
     }
 
-    const settled = await this.abortAndWait(id);
+    const { settled, updated } = await this.abortAndWait(id);
+    if (updated?.state === 'ready') return false;
     if (settled) {
       await this.deps.workspaces.destroy(id);
     }
@@ -306,7 +330,18 @@ export class JobService {
       isTerminalJobState(record.state);
     let settled = true;
     if (!isTerminalJobState(record.state)) {
-      settled = await this.abortAndWait(id);
+      const result = await this.abortAndWait(id);
+      settled = result.settled;
+      if (result.updated?.state === 'ready') {
+        await this.deps.backend.patch(id, {
+          state: 'expired',
+          step: 'Expired',
+        });
+        if (settled) {
+          await this.deps.workspaces.destroy(id);
+        }
+        return true;
+      }
     } else if (record.state === 'ready') {
       await this.deps.backend.patch(id, {
         state: 'expired',
@@ -376,8 +411,51 @@ export class JobService {
     }
   }
 
-  startWorker(concurrency = this.deps.config.workerConcurrency): WorkerHandle {
-    return this.deps.backend.startWorker((record) => this.execute(record), concurrency);
+  startWorker(
+    concurrency = this.deps.config.workerConcurrency,
+    shutdownTimeoutMs = SHUTDOWN_DRAIN_TIMEOUT_MS,
+  ): WorkerHandle {
+    let shuttingDown = false;
+    let closePromise: Promise<void> | undefined;
+    const backendHandle = this.deps.backend.startWorker(async (record) => {
+      if (shuttingDown) {
+        await this.deps.backend
+          .patch(record.id, {
+            state: 'cancelled',
+            step: 'Cancelled',
+            progress: { percent: 0 },
+            error: seraError('CANCELLED').toJobError(),
+          })
+          .catch(() => undefined);
+        return;
+      }
+      await this.execute(record);
+    }, concurrency);
+
+    return {
+      close: () => {
+        if (closePromise) return closePromise;
+        shuttingDown = true;
+        closePromise = (async () => {
+          const backendClosing = backendHandle.close().catch(() => undefined);
+          const dones: Promise<void>[] = [];
+          for (const active of this.inFlight.values()) {
+            active.controller.abort();
+            dones.push(active.done);
+          }
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            Promise.allSettled([backendClosing, ...dones]),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, shutdownTimeoutMs);
+              timer.unref();
+            }),
+          ]);
+          if (timer) clearTimeout(timer);
+        })();
+        return closePromise;
+      },
+    };
   }
 
   private count(
@@ -534,12 +612,14 @@ export class JobService {
         });
       }
 
-      await backend.patch(record.id, {
-        state: cancelled ? 'cancelled' : 'failed',
-        step: cancelled ? 'Cancelled' : 'Failed',
-        progress: { percent: 0 },
-        error: (cancelled ? seraError('CANCELLED') : seraErr).toJobError(),
-      });
+      await backend
+        .patch(record.id, {
+          state: cancelled ? 'cancelled' : 'failed',
+          step: cancelled ? 'Cancelled' : 'Failed',
+          progress: { percent: 0 },
+          error: (cancelled ? seraError('CANCELLED') : seraErr).toJobError(),
+        })
+        .catch(() => undefined);
       await workspaces.destroy(record.id).catch(() => undefined);
 
       logger.info(

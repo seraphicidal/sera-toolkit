@@ -3,8 +3,9 @@ import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createJobRequestSchema } from '@sera/contracts';
+import type { Job } from '@sera/contracts/types';
 import type { SeraEngine } from '@sera/engine';
-import { contentDispositionValue, mimeTypeFor, seraError, SeraError } from '@sera/engine';
+import { contentDispositionValue, isActive, mimeTypeFor, seraError, SeraError } from '@sera/engine';
 import { ZodError } from 'zod';
 import {
   abuseGuardFor,
@@ -21,6 +22,26 @@ const MAX_SSE_BUFFER_BYTES = 256 * 1024;
 function assertJobId(id: string): string {
   if (!JOB_ID.test(id)) throw seraError('NOT_FOUND', { detail: 'malformed job id' });
   return id;
+}
+
+function assertDownloadableJob(job: Job | undefined): Job {
+  if (!job) throw seraError('NOT_FOUND', { message: 'That download has expired.' });
+  if (job.state === 'ready') return job;
+  if (isActive(job.state)) {
+    throw new SeraError('VALIDATION_ERROR', 'That download is not ready yet.', {
+      httpStatus: 409,
+      retryable: true,
+      hint: 'Wait for processing to finish, then try again.',
+      detail: `job state is ${job.state}`,
+    });
+  }
+  const message =
+    job.state === 'failed'
+      ? 'That download failed.'
+      : job.state === 'cancelled'
+        ? 'That download was cancelled.'
+        : 'That download has expired.';
+  throw seraError('NOT_FOUND', { message, detail: `job state is ${job.state}` });
 }
 
 function isEnoentError(error: unknown): boolean {
@@ -90,7 +111,7 @@ export function registerJobRoutes(app: FastifyInstance, engine: SeraEngine): voi
             error instanceof ZodError
               ? (error.issues[0]?.message ?? 'That request was not valid.')
               : SeraError.from(error).message;
-          void engine.activity.record({
+          await engine.activity.record({
             id: failureId,
             kind: 'job',
             status: 'failed',
@@ -272,8 +293,7 @@ export function registerJobRoutes(app: FastifyInstance, engine: SeraEngine): voi
     ...jobStatusRateLimit,
     handler: async (request, reply) => {
       const id = assertJobId(request.params.id);
-      const job = await engine.jobs.get(id, request.clientKeys);
-      if (!job) throw seraError('NOT_FOUND', { message: 'That download has expired.' });
+      const job = assertDownloadableJob(await engine.jobs.get(id, request.clientKeys));
       return serveJobFile(
         engine,
         request,
@@ -292,8 +312,7 @@ export function registerJobRoutes(app: FastifyInstance, engine: SeraEngine): voi
     ...jobStatusRateLimit,
     handler: async (request, reply) => {
       const id = assertJobId(request.params.id);
-      const job = await engine.jobs.get(id, request.clientKeys);
-      if (!job) throw seraError('NOT_FOUND', { message: 'That download has expired.' });
+      const job = assertDownloadableJob(await engine.jobs.get(id, request.clientKeys));
       const name = request.params.name;
       return serveJobFile(engine, request, reply, id, !request.canary, job.provider, (manifest) =>
         manifest.files.some((file) => file.name === name) ? name : undefined,
@@ -352,7 +371,7 @@ async function serveJobFile(
   ) => string | undefined,
 ): Promise<FastifyReply> {
   let leaseReleased = false;
-  const rawRelease = engine.workspaces.acquireDownload(jobId);
+  const rawRelease = await engine.workspaces.acquireDownload(jobId);
   const releaseLease = (): void => {
     if (leaseReleased) return;
     leaseReleased = true;

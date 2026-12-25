@@ -118,8 +118,7 @@ describe('reaper', () => {
     await writeFile(workspace.outputPath('stream.mp4'), Buffer.alloc(1024));
 
     const otherProcessManager = new WorkspaceManager(root, RETENTION_SECONDS, silentLogger());
-    const release = manager.acquireDownload(id);
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    const release = await manager.acquireDownload(id);
     await age(id, RETENTION_SECONDS + 30);
 
     expect(await otherProcessManager.reap()).toBe(0);
@@ -138,7 +137,7 @@ describe('reaper', () => {
     await manager.create(id);
 
     for (let i = 0; i < 10; i += 1) {
-      const release = manager.acquireDownload(id);
+      const release = await manager.acquireDownload(id);
       release();
       manager.markActive(id);
       manager.markInactive(id);

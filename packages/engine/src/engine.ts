@@ -423,6 +423,7 @@ async function createTaskActivityStore(
     });
     return new RedisTaskActivityStore(
       {
+        eval: (script, numkeys, ...args) => redis.eval(script, numkeys, ...args),
         hset: (key, field, value) => redis.hset(key, field, value),
         hget: (key, field) => redis.hget(key, field),
         hmget: (key, ...fields) => redis.hmget(key, ...fields),

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Redis } from 'ioredis';
 import { silentLogger } from '../logging.js';
 import type { JobSpec } from '../jobs/runner.js';
-import { parseRedisRecord, QUEUE_NAME, RedisJobBackend } from './redis.js';
+import { parseRedisRecord, PATCH_LUA, QUEUE_NAME, RedisJobBackend } from './redis.js';
 import type { JobRecord } from './types.js';
 
 describe('queue naming', () => {
@@ -16,6 +16,10 @@ describe('queue naming', () => {
 
   it('is still namespaced to this application', () => {
     expect(QUEUE_NAME.startsWith('sera')).toBe(true);
+  });
+
+  it('guards expired transitions strictly to ready jobs in PATCH_LUA', () => {
+    expect(PATCH_LUA).toContain("if patch.state == 'expired' and st ~= 'ready' then");
   });
 });
 
@@ -270,5 +274,16 @@ describe.skipIf(!REDIS_URL)('RedisJobBackend against a live Redis', () => {
 
     const after = await backend.patch('b11', { state: 'ready', step: 'Ready' });
     expect(after?.state).toBe('expired');
+  });
+
+  it('refuses to transition active or non-ready terminal jobs to expired', async () => {
+    await backend.submit(record('b12', 'client-expire-guard'));
+    const activeAttempt = await backend.patch('b12', { state: 'expired', step: 'Expired' });
+    expect(activeAttempt?.state).toBe('queued');
+    expect(await backend.activeCountFor('client-expire-guard')).toBe(1);
+
+    await backend.patch('b12', { state: 'failed', step: 'Failed' });
+    const failedAttempt = await backend.patch('b12', { state: 'expired', step: 'Expired' });
+    expect(failedAttempt?.state).toBe('failed');
   });
 });

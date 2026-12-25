@@ -171,6 +171,7 @@ describe('server hardening', () => {
       id === jobId
         ? Promise.resolve({
             id: jobId,
+            state: 'ready',
             provider: 'direct',
           } as unknown as Awaited<ReturnType<typeof engine.jobs.get>>)
         : originalGet(id, clientKeys);
@@ -192,6 +193,126 @@ describe('server hardening', () => {
     } finally {
       jobs.get = originalGet;
       jobs.markExpired = originalMarkExpired;
+      await engine.workspaces.destroy(jobId);
+    }
+  });
+
+  it('rejects download and file routes for non-ready jobs without marking them expired', async () => {
+    const jobs = engine.jobs as unknown as {
+      get: typeof engine.jobs.get;
+      markExpired: typeof engine.jobs.markExpired;
+    };
+    const originalGet = jobs.get.bind(engine.jobs);
+    const originalMarkExpired = jobs.markExpired.bind(engine.jobs);
+    const expiredIds: string[] = [];
+    const states = new Map<string, string>();
+    const activeJobId = 'deadbeef0123456789abcdef01234567';
+    const failedJobId = 'deadbeef0123456789abcdef01234568';
+    const cancelledJobId = 'deadbeef0123456789abcdef01234569';
+    const expiredJobId = 'deadbeef0123456789abcdef0123456a';
+    states.set(activeJobId, 'downloading');
+    states.set(failedJobId, 'failed');
+    states.set(cancelledJobId, 'cancelled');
+    states.set(expiredJobId, 'expired');
+
+    jobs.get = (id, clientKeys) => {
+      const state = states.get(id);
+      if (state) {
+        return Promise.resolve({
+          id,
+          state,
+          provider: 'direct',
+        } as unknown as Awaited<ReturnType<typeof engine.jobs.get>>);
+      }
+      return originalGet(id, clientKeys);
+    };
+    jobs.markExpired = async (id) => {
+      expiredIds.push(id);
+      return originalMarkExpired(id);
+    };
+
+    try {
+      for (const method of ['GET', 'HEAD'] as const) {
+        for (const path of [
+          `/api/jobs/${activeJobId}/download`,
+          `/api/jobs/${activeJobId}/files/clip.mp4`,
+        ]) {
+          const response = await app.inject({ method, url: path });
+          expect(response.statusCode, `${method} ${path}`).toBe(409);
+        }
+      }
+
+      for (const id of [failedJobId, cancelledJobId, expiredJobId]) {
+        for (const method of ['GET', 'HEAD'] as const) {
+          for (const path of [`/api/jobs/${id}/download`, `/api/jobs/${id}/files/clip.mp4`]) {
+            const response = await app.inject({ method, url: path });
+            expect([404, 410], `${method} ${path}`).toContain(response.statusCode);
+          }
+        }
+      }
+
+      expect(expiredIds).toEqual([]);
+    } finally {
+      jobs.get = originalGet;
+      jobs.markExpired = originalMarkExpired;
+    }
+  });
+
+  it('awaits acquireDownload before reading manifest on download', async () => {
+    const jobId = 'beef0123456789abcdef0123456789ab';
+    const ws = await engine.workspaces.create(jobId);
+    const { writeFile } = await import('node:fs/promises');
+    await writeFile(ws.outputPath('clip.mp4'), Buffer.from('test-bytes'));
+    await ws.writeManifest({
+      jobId,
+      primary: 'clip.mp4',
+      isArchive: false,
+      files: [{ name: 'clip.mp4', sizeBytes: 10, mimeType: 'video/mp4' }],
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+
+    const order: string[] = [];
+    const jobs = engine.jobs as unknown as { get: typeof engine.jobs.get };
+    const workspaces = engine.workspaces as unknown as {
+      acquireDownload: (id: string) => unknown;
+      readManifest: typeof engine.workspaces.readManifest;
+    };
+    const originalGet = jobs.get.bind(engine.jobs);
+    const originalAcquire = workspaces.acquireDownload.bind(engine.workspaces);
+    const originalReadManifest = workspaces.readManifest.bind(engine.workspaces);
+
+    jobs.get = (id, clientKeys) =>
+      id === jobId
+        ? Promise.resolve({
+            id: jobId,
+            state: 'ready',
+            provider: 'direct',
+          } as unknown as Awaited<ReturnType<typeof engine.jobs.get>>)
+        : originalGet(id, clientKeys);
+    workspaces.acquireDownload = async (id: string) => {
+      order.push('acquire:start');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const release = await originalAcquire(id);
+      order.push('acquire:end');
+      return release;
+    };
+    workspaces.readManifest = async (id: string) => {
+      order.push('readManifest');
+      return originalReadManifest(id);
+    };
+
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: `/api/jobs/${jobId}/download`,
+      });
+      expect(response.statusCode).toBe(200);
+      expect(order).toEqual(['acquire:start', 'acquire:end', 'readManifest']);
+    } finally {
+      jobs.get = originalGet;
+      workspaces.acquireDownload = originalAcquire;
+      workspaces.readManifest = originalReadManifest;
       await engine.workspaces.destroy(jobId);
     }
   });

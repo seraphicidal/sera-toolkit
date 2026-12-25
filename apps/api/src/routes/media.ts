@@ -238,7 +238,7 @@ export function registerMediaRoutes(app: FastifyInstance, engine: SeraEngine): v
           } else {
             const targetHost = rawUrl ? hostOf(rawUrl) : undefined;
             const now = Date.now();
-            void engine.activity.record({
+            await engine.activity.record({
               id: activityId,
               kind: 'resolve',
               status: cancelled ? 'cancelled' : 'failed',
@@ -312,7 +312,7 @@ export function registerMediaRoutes(app: FastifyInstance, engine: SeraEngine): v
           void engine.usage.record({ source: info.provider, kind: 'resolve', ok: true });
           const targetHost = hostOf(body.url);
           const now = Date.now();
-          void engine.activity.record({
+          await engine.activity.record({
             id: activityId,
             kind: 'resolve',
             status: 'succeeded',
@@ -352,7 +352,7 @@ export function registerMediaRoutes(app: FastifyInstance, engine: SeraEngine): v
           const errInfo = describeActivityError(error);
           const targetHost = rawUrl ? hostOf(rawUrl) : undefined;
           const now = Date.now();
-          void engine.activity.record({
+          await engine.activity.record({
             id: activityId,
             kind: 'resolve',
             status: 'failed',

@@ -48,6 +48,7 @@ export class MemoryJobBackend implements JobBackend {
     const current = this.records.get(id);
     if (!current) return Promise.resolve(undefined);
 
+    if (patch.state === 'expired' && current.state !== 'ready') return Promise.resolve(current);
     const allowingExpiration = current.state === 'ready' && patch.state === 'expired';
     if (isTerminalJobState(current.state) && !allowingExpiration) return Promise.resolve(current);
 
