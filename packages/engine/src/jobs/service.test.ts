@@ -692,4 +692,74 @@ describe('JobService timeout and cancellation', () => {
       await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
   });
+
+  it('rejects duplicate (itemIndex, sourceId, planKey) selections in JobService.create', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sera-srv-dup-opt-'));
+    let engine: SeraEngine | undefined;
+    try {
+      const config = loadConfig({
+        NODE_ENV: 'test',
+        LOG_LEVEL: 'silent',
+        SERA_SECRET: 'srv-dup-opt-secret',
+        SERA_DATA_DIR: dir,
+      });
+      engine = await SeraEngine.create({ config, logger: silentLogger() });
+      const sampleMedia = {
+        provider: 'youtube',
+        providerLabel: 'YouTube',
+        url: 'https://www.youtube.com/watch?v=dupTest1234',
+        type: 'single' as const,
+        title: 'Duplicate Test',
+        items: [
+          {
+            sourceId: 'vid-0',
+            index: 0,
+            kind: 'video' as const,
+            plans: [
+              {
+                kind: 'video' as const,
+                container: 'mp4' as const,
+                label: '1080p',
+                requiresConversion: false,
+                recommended: true,
+                fetch: { via: 'ytdlp' as const, selector: 'best' },
+              },
+              {
+                kind: 'audio' as const,
+                container: 'mp3' as const,
+                label: 'MP3',
+                requiresConversion: true,
+                recommended: true,
+                fetch: { via: 'ytdlp' as const, selector: 'bestaudio' },
+              },
+            ],
+          },
+        ],
+      };
+
+      const infoA = engine.resolver.toMediaInfo(sampleMedia, { ttlSeconds: 600 });
+      const infoB = engine.resolver.toMediaInfo(sampleMedia, { ttlSeconds: 601 });
+      const videoOptA = infoA.items[0]!.options[0]!.id;
+      const audioOptA = infoA.items[0]!.options[1]!.id;
+      const videoOptB = infoB.items[0]!.options[0]!.id;
+      expect(videoOptA).not.toBe(videoOptB);
+
+      await expect(
+        engine.jobs.create({ infoId: infoA.id, optionIds: [videoOptA, videoOptA] }, 'dup-client'),
+      ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+
+      await expect(
+        engine.jobs.create({ infoId: infoA.id, optionIds: [videoOptA, videoOptB] }, 'dup-client'),
+      ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+
+      const distinct = await engine.jobs.create(
+        { infoId: infoA.id, optionIds: [videoOptA, audioOptA] },
+        'dup-client',
+      );
+      expect(distinct.state).toBe('queued');
+    } finally {
+      await engine?.close();
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
 });

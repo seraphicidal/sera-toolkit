@@ -4,6 +4,8 @@ import { silentLogger } from '../logging.js';
 import type { ResolvedMedia } from '../providers/types.js';
 import {
   ExtractionNodeRegistry,
+  isLanOrAndroidNode,
+  isUntrustedForLanNode,
   remoteBackend,
   remoteBackends,
   requiredFeatures,
@@ -800,5 +802,195 @@ describe('primary over backup scheduling and failover', () => {
 
     nodes.completeResolve(laptopTask!.id, media);
     await expect(dispatched).resolves.toMatchObject({ title: 'A video' });
+  });
+
+  it('rejects acceptFile and completeJob when the pending task is a resolve task', async () => {
+    const nodes = registry();
+    const dispatched = nodes.dispatch({ kind: 'resolve', url: media.url, providerId: 'youtube' });
+    const task = await nodes.claim('home', ['youtube'], 1, 1000);
+    expect(task?.kind).toBe('resolve');
+
+    expect(
+      nodes.acceptFile(task!.id, {
+        name: 'clip.mp4',
+        mimeType: 'video/mp4',
+        path: '/tmp/clip.mp4',
+      }),
+    ).toBe(false);
+    expect(nodes.completeJob(task!.id)).toBe(false);
+    expect(nodes.getTask(task!.id)?.kind).toBe('resolve');
+
+    expect(nodes.completeResolve(task!.id, media)).toBe(true);
+    await expect(dispatched).resolves.toMatchObject({ title: 'A video' });
+  });
+
+  it('never dispatches generic tasks or unpinned manifest URLs to Android or LAN-tagged nodes', async () => {
+    const nodes = new ExtractionNodeRegistry(silentLogger(), 5000, 5000, 1000, 5000, 0);
+
+    const legacyAndroidClaim = nodes.claim(
+      'legacy-phone',
+      ['*'],
+      2,
+      150,
+      'residential',
+      ['trim', 'subtitles', 'items'],
+      { transport: 'wifi', appVersion: '1.2.0' },
+    );
+    const androidPlatformClaim = nodes.claim(
+      'android-modern',
+      ['*'],
+      2,
+      150,
+      'residential',
+      ['trim'],
+      { platform: 'android', role: 'primary' },
+    );
+    const explicitLanClaim = nodes.claim('explicit-lan', ['*'], 2, 150, 'residential', ['trim'], {
+      platform: 'linux',
+      lan: true,
+      role: 'primary',
+    });
+    const taggedLanClaim = nodes.claim('lan-box', ['*'], 2, 150, 'residential', ['lan', 'trim'], {
+      role: 'primary',
+    });
+
+    expect(isLanOrAndroidNode({ platform: 'android' })).toBe(true);
+    expect(isLanOrAndroidNode({ platform: 'linux', lan: true })).toBe(true);
+    expect(isLanOrAndroidNode({ platform: 'linux', lan: false })).toBe(false);
+    expect(isLanOrAndroidNode({ transport: 'wifi', appVersion: '1.2.0' })).toBe(true);
+    expect(isLanOrAndroidNode({ features: ['lan'] })).toBe(true);
+    expect(isLanOrAndroidNode({})).toBe(false);
+
+    expect(isUntrustedForLanNode({ providerId: 'generic', url: 'https://example.com' })).toBe(true);
+    expect(
+      isUntrustedForLanNode({ providerId: 'direct', url: 'https://cdn.example.com/a.m3u8' }),
+    ).toBe(true);
+    expect(
+      isUntrustedForLanNode({ providerId: 'direct', url: 'https://cdn.example.com/a.mp4' }),
+    ).toBe(false);
+    expect(isUntrustedForLanNode({ providerId: 'youtube', url: media.url })).toBe(false);
+
+    await expect(
+      nodes.dispatch({
+        kind: 'resolve',
+        url: 'https://untrusted.example/page',
+        providerId: 'generic',
+      }),
+    ).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+
+    await expect(
+      nodes.dispatchJob({
+        kind: 'job',
+        url: 'https://untrusted.example/page',
+        providerId: 'generic',
+        planKeys: ['video/mp4/best'],
+      }),
+    ).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+
+    for (const manifestUrl of [
+      'https://cdn.example.com/live/master.m3u8',
+      'https://cdn.example.com/live/master%2Em3u8',
+      'https://cdn.example.com/live/playlist.m3u',
+      'https://cdn.example.com/dash/manifest.mpd',
+    ]) {
+      await expect(
+        nodes.dispatch({
+          kind: 'resolve',
+          url: manifestUrl,
+          providerId: 'direct',
+        }),
+      ).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+
+      await expect(
+        nodes.dispatchJob({
+          kind: 'job',
+          url: manifestUrl,
+          providerId: 'direct',
+          planKeys: ['video/mp4/best'],
+        }),
+      ).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    }
+
+    expect(await legacyAndroidClaim).toBeUndefined();
+    expect(await androidPlatformClaim).toBeUndefined();
+    expect(await explicitLanClaim).toBeUndefined();
+    expect(await taggedLanClaim).toBeUndefined();
+
+    const ytDispatched = nodes.dispatch({
+      kind: 'resolve',
+      url: media.url,
+      providerId: 'youtube',
+    });
+    const ytTask = await nodes.claim('legacy-phone', ['*'], 2, 500, 'residential', [], {
+      transport: 'wifi',
+      appVersion: '1.2.0',
+    });
+    expect(ytTask?.providerId).toBe('youtube');
+    expect(nodes.completeResolve(ytTask!.id, media)).toBe(true);
+    await expect(ytDispatched).resolves.toMatchObject({ title: 'A video' });
+
+    const directMp4Media: ResolvedMedia = {
+      ...media,
+      provider: 'direct',
+      url: 'https://cdn.example.com/clip.mp4',
+    };
+    const mp4Dispatched = nodes.dispatch({
+      kind: 'resolve',
+      url: directMp4Media.url,
+      providerId: 'direct',
+    });
+    const mp4Task = await nodes.claim('legacy-phone', ['*'], 2, 500, 'residential', [], {
+      transport: 'wifi',
+      appVersion: '1.2.0',
+    });
+    expect(mp4Task?.providerId).toBe('direct');
+    expect(nodes.completeResolve(mp4Task!.id, directMp4Media)).toBe(true);
+    await expect(mp4Dispatched).resolves.toMatchObject({ provider: 'direct' });
+  });
+
+  it('routes generic and manifest tasks only to isolated non-Android nodes even when Android nodes wait', async () => {
+    const nodes = new ExtractionNodeRegistry(silentLogger(), 5000, 5000, 1000, 5000, 0);
+
+    const androidWaiting = nodes.claim('android-phone', ['*'], 2, 200, 'residential', ['trim'], {
+      transport: 'cellular',
+      appVersion: '1.3.0',
+      role: 'primary',
+      priority: 100,
+    });
+    const isolatedClaim = nodes.claim('isolated-worker', ['*'], 2, 500, 'residential', ['trim'], {
+      role: 'backup',
+      priority: 0,
+    });
+
+    const genericMedia: ResolvedMedia = {
+      ...media,
+      provider: 'generic',
+      url: 'https://blog.example.com/embed',
+    };
+    const dispatched = remoteBackend(nodes, 'residential').resolve(
+      new URL(genericMedia.url),
+      'generic',
+    );
+
+    const isolatedTask = await isolatedClaim;
+    expect(isolatedTask?.providerId).toBe('generic');
+    expect(nodes.claimedBy(isolatedTask!.id)).toBe('isolated-worker');
+    expect(nodes.completeResolve(isolatedTask!.id, genericMedia)).toBe(true);
+    await expect(dispatched).resolves.toMatchObject({ provider: 'generic' });
+
+    const failIsolated = nodes.claim('isolated-worker', ['*'], 2, 500, 'residential', ['trim'], {
+      role: 'backup',
+      priority: 0,
+    });
+    const retryCheck = remoteBackend(nodes, 'residential').resolve(
+      new URL('https://cdn.example.com/stream.m3u8'),
+      'direct',
+    );
+    const manifestTask = await failIsolated;
+    expect(manifestTask?.url).toBe('https://cdn.example.com/stream.m3u8');
+    nodes.fail(manifestTask!.id, seraError('NETWORK_ERROR'));
+    await expect(retryCheck).rejects.toMatchObject({ code: 'NETWORK_ERROR' });
+
+    expect(await androidWaiting).toBeUndefined();
   });
 });

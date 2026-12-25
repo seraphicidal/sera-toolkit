@@ -118,13 +118,13 @@ describe('POST /api/legal/report', () => {
     expect(check.blocked).toBe(true);
   });
 
-  it('refuses to block protected provider domains', async () => {
+  it('refuses to host-block protected provider domains and falls back to blocking the reported URL', async () => {
     const payload = {
       targetUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
       category: 'malware',
-      explanation: 'False report attempting service denial against YouTube.',
-      notifierName: 'Attacker',
-      notifierEmail: 'attacker@example.org',
+      explanation: 'Malware report targeting a specific URL on a protected host.',
+      notifierName: 'Security Reviewer',
+      notifierEmail: 'reviewer@example.org',
       goodFaithConfirmed: true,
     };
 
@@ -137,10 +137,18 @@ describe('POST /api/legal/report', () => {
 
     expect(response.statusCode).toBe(201);
     const body = response.json() as LegalReportResponse;
-    expect(body.mitigated).toBe(false);
+    expect(body.status).toBe('action_taken');
+    expect(body.mitigated).toBe(true);
 
-    const check = engine.denylist.isBlocked('https://www.youtube.com/watch?v=test');
-    expect(check.blocked).toBe(false);
+    expect(engine.denylist.isBlocked('https://www.youtube.com/watch?v=dQw4w9WgXcQ').blocked).toBe(
+      true,
+    );
+    expect(engine.denylist.isBlocked('https://www.youtube.com/watch?v=test').blocked).toBe(false);
+    expect(
+      engine.denylist
+        .listBlocked()
+        .some((entry) => entry.type === 'host' && entry.target === 'youtube.com'),
+    ).toBe(false);
   });
 
   it('rejects an invalid payload missing goodFaithConfirmed', async () => {

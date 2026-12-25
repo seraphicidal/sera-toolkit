@@ -47,7 +47,9 @@ export function registerLegalRoutes(app: FastifyInstance, engine: SeraEngine): v
         if (report.category === 'malware') {
           try {
             const target = new URL(report.targetUrl);
-            const entry = engine.denylist.blockHost(target.hostname, `Malware report ${reportId}`);
+            const entry =
+              engine.denylist.blockHost(target.hostname, `Malware report ${reportId}`) ??
+              engine.denylist.blockUrl(report.targetUrl, `Malware report ${reportId}`);
             mitigated = Boolean(entry);
           } catch {
             const entry = engine.denylist.blockUrl(report.targetUrl, `Malware report ${reportId}`);

@@ -143,6 +143,16 @@ describe('normalizeUrl', () => {
     expect(normalizeUrl(new URL('https://mega.co.nz/folder/x#key')).hash).toBe('#key');
     expect(normalizeUrl(new URL('https://example.com/v.mp4#t=30')).hash).toBe('');
   });
+
+  it('decodes RFC 3986 unreserved pathname octets without decoding reserved delimiters or double-decoding', () => {
+    expect(
+      normalizeUrl(new URL('https://example.com/%7Euser/%41%62%31%2D%2E%5F%7e/clip%2Emp4'))
+        .pathname,
+    ).toBe('/~user/Ab1-._~/clip.mp4');
+    expect(
+      normalizeUrl(new URL('https://example.com/a%2Fb/c%252Fd/e%2561f/g%3Fh%23i%20j')).pathname,
+    ).toBe('/a%2Fb/c%252Fd/e%2561f/g%3Fh%23i%20j');
+  });
 });
 
 describe('host matching', () => {

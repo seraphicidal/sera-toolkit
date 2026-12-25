@@ -15,6 +15,7 @@ import type {
 import { seraError, SeraError } from '../errors.js';
 import type { Logger } from '../logging.js';
 import type { ResolvedMedia } from '../providers/types.js';
+import { urlExtension } from '../security/url.js';
 import type { ExtractionBackend, NetworkClass } from './router.js';
 
 export type {
@@ -35,6 +36,55 @@ export interface NodeMetadata {
   readonly appVersion?: string;
   readonly ytdlpVersion?: string;
   readonly ffmpegVersion?: string;
+  readonly platform?: string;
+  readonly lan?: boolean;
+}
+
+const LAN_PLATFORMS = new Set(['android', 'ios', 'mobile']);
+const LAN_FEATURE_TAGS = new Set(['lan', 'home-lan', 'android']);
+const MANIFEST_EXTENSIONS = new Set(['m3u8', 'm3u', 'mpd', 'ism', 'isml']);
+const MANIFEST_PATH_PATTERN = /\.(?:m3u8?|mpd|isml?)(?:\/|$)/i;
+
+export function isLanOrAndroidNode(
+  node: Pick<NodeMetadata, 'platform' | 'lan' | 'transport' | 'appVersion'> & {
+    readonly features?: readonly string[];
+  },
+): boolean {
+  const platform = node.platform?.trim().toLowerCase();
+  if (platform && LAN_PLATFORMS.has(platform)) return true;
+  if (node.lan === true) return true;
+  if ((node.features ?? []).some((feature) => LAN_FEATURE_TAGS.has(feature.trim().toLowerCase()))) {
+    return true;
+  }
+  if (
+    !platform &&
+    node.lan !== false &&
+    (node.transport !== undefined || node.appVersion !== undefined)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isManifestUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return true;
+  }
+  const ext = urlExtension(parsed);
+  if (ext && MANIFEST_EXTENSIONS.has(ext.toLowerCase())) return true;
+  let decodedPath = parsed.pathname;
+  try {
+    decodedPath = decodeURIComponent(parsed.pathname);
+  } catch {}
+  return MANIFEST_PATH_PATTERN.test(decodedPath);
+}
+
+export function isUntrustedForLanNode(task: Pick<RemoteTask, 'providerId' | 'url'>): boolean {
+  if (task.providerId.trim().toLowerCase() === 'generic') return true;
+  return isManifestUrl(task.url);
 }
 
 export function nodeSupportsProvider(providers: readonly string[], providerId: string): boolean {
@@ -97,6 +147,8 @@ interface NodeRecord {
   appVersion?: string;
   ytdlpVersion?: string;
   ffmpegVersion?: string;
+  platform?: string;
+  lan?: boolean;
   seen: number;
 }
 
@@ -237,6 +289,8 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
     const appVersion = metadata?.appVersion ?? known?.appVersion;
     const ytdlpVersion = metadata?.ytdlpVersion ?? known?.ytdlpVersion;
     const ffmpegVersion = metadata?.ffmpegVersion ?? known?.ffmpegVersion;
+    const platform = metadata?.platform ?? known?.platform;
+    const lan = metadata?.lan ?? known?.lan;
     const record: NodeRecord = {
       id: nodeId,
       providers: [...providers],
@@ -249,6 +303,8 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
       ...(appVersion ? { appVersion } : {}),
       ...(ytdlpVersion ? { ytdlpVersion } : {}),
       ...(ffmpegVersion ? { ffmpegVersion } : {}),
+      ...(platform ? { platform } : {}),
+      ...(lan !== undefined ? { lan } : {}),
       seen: Date.now(),
     };
     this.nodes.set(nodeId, record);
@@ -256,7 +312,9 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
       known?.features.join() !== record.features.join() ||
       known?.transport !== record.transport ||
       known?.role !== record.role ||
-      known?.priority !== record.priority
+      known?.priority !== record.priority ||
+      known?.platform !== record.platform ||
+      known?.lan !== record.lan
     ) {
       this.logger.info(
         {
@@ -271,6 +329,8 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
           ...(appVersion ? { appVersion } : {}),
           ...(ytdlpVersion ? { ytdlpVersion } : {}),
           ...(ffmpegVersion ? { ffmpegVersion } : {}),
+          ...(platform ? { platform } : {}),
+          ...(lan !== undefined ? { lan } : {}),
         },
         'extraction node connected',
       );
@@ -334,10 +394,34 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
     return false;
   }
 
+  private nodeAllowedForTask(
+    node: NodeRecord,
+    task: Pick<RemoteTask, 'providerId' | 'url'>,
+  ): boolean {
+    return !(isUntrustedForLanNode(task) && isLanOrAndroidNode(node));
+  }
+
+  hasEligibleNode(
+    task: Pick<
+      RemoteTask,
+      'providerId' | 'url' | 'networkClass' | 'avoid' | 'trim' | 'subtitles' | 'items' | 'requires'
+    >,
+  ): boolean {
+    const needed = requiredFeatures(task);
+    return this.live(task.networkClass).some(
+      (node) =>
+        nodeSupportsProvider(node.providers, task.providerId) &&
+        !task.avoid?.includes(node.id) &&
+        this.nodeAllowedForTask(node, task) &&
+        needed.every((feature) => node.features.includes(feature)),
+    );
+  }
+
   private accepts(node: NodeRecord, task: RemoteTask): boolean {
     if (!nodeSupportsProvider(node.providers, task.providerId)) return false;
     if (task.networkClass && task.networkClass !== node.networkClass) return false;
     if (task.avoid?.includes(node.id)) return false;
+    if (!this.nodeAllowedForTask(node, task)) return false;
     if (!requiredFeatures(task).every((feature) => node.features.includes(feature))) return false;
     return this.inFlightFor(node.id) < node.capacity;
   }
@@ -349,6 +433,7 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
         node.role === 'primary' &&
         nodeSupportsProvider(node.providers, task.providerId) &&
         !task.avoid?.includes(node.id) &&
+        this.nodeAllowedForTask(node, task) &&
         needed.every((feature) => node.features.includes(feature)),
     );
   }
@@ -539,7 +624,7 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
 
   acceptFile(taskId: string, file: RemoteFile): boolean {
     const pending = this.pending.get(taskId);
-    if (!pending) return false;
+    if (pending?.task.kind !== 'job') return false;
     this.renew(pending);
     if (pending.claimedBy) {
       const node = this.nodes.get(pending.claimedBy);
@@ -558,7 +643,7 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
 
   completeJob(taskId: string): boolean {
     const pending = this.pending.get(taskId);
-    if (!pending) return false;
+    if (pending?.task.kind !== 'job') return false;
     if (!pending.files.length) {
       pending.settle({
         error: seraError('MEDIA_UNAVAILABLE', { detail: 'remote: node uploaded no files' }),
@@ -643,6 +728,13 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
       signal?: AbortSignal;
     } = {},
   ): Promise<ResolvedMedia> {
+    if (this.nodes.size > 0 && isUntrustedForLanNode(task) && !this.hasEligibleNode(task)) {
+      return Promise.reject(
+        seraError('PROVIDER_UNAVAILABLE', {
+          detail: 'remote: no isolated extraction node available for untrusted source',
+        }),
+      );
+    }
     return this.enqueue(task, options).then((outcome) => {
       if (!outcome.media) {
         throw seraError('PROVIDER_UNAVAILABLE', { detail: 'remote: node returned no media' });
@@ -663,7 +755,9 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
     const required = requiredFeatures(task);
     const nodes = this.live(task.networkClass).filter(
       (node) =>
-        nodeSupportsProvider(node.providers, task.providerId) && !task.avoid?.includes(node.id),
+        nodeSupportsProvider(node.providers, task.providerId) &&
+        !task.avoid?.includes(node.id) &&
+        this.nodeAllowedForTask(node, task),
     );
     if (this.nodes.size > 0 && nodes.length === 0) {
       if (required.includes('instagram-session')) {
@@ -676,7 +770,9 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
       }
       return Promise.reject(
         seraError('PROVIDER_UNAVAILABLE', {
-          detail: 'remote: no healthy extraction node available for this provider',
+          detail: isUntrustedForLanNode(task)
+            ? 'remote: no isolated extraction node available for untrusted source'
+            : 'remote: no healthy extraction node available for this provider',
         }),
       );
     }
@@ -718,6 +814,7 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
       (node) =>
         nodeSupportsProvider(node.providers, task.providerId) &&
         !task.avoid?.includes(node.id) &&
+        this.nodeAllowedForTask(node, task) &&
         needed.every((feature) => node.features.includes(feature)),
     );
   }
@@ -918,6 +1015,7 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
           node.id !== silentNode &&
           !previous.avoid?.includes(node.id) &&
           nodeSupportsProvider(node.providers, previous.providerId) &&
+          this.nodeAllowedForTask(node, previous) &&
           needed.every((feature) => node.features.includes(feature)),
       );
     const avoid = hasAlternativeNode
@@ -957,10 +1055,21 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
 function hasAlternativeNode(
   registry: RemoteExtraction,
   providerId: string,
+  url: string,
   networkClass: NetworkClass | undefined,
   tried: readonly string[],
   required: readonly NodeFeature[] = [],
 ): boolean {
+  if (registry instanceof ExtractionNodeRegistry) {
+    return registry.hasEligibleNode({
+      providerId,
+      url,
+      ...(networkClass ? { networkClass } : {}),
+      avoid: tried,
+      requires: required,
+    });
+  }
+  const untrusted = isUntrustedForLanNode({ providerId, url });
   const statuses = typeof registry.status === 'function' ? registry.status() : [];
   return statuses.some(
     (node) =>
@@ -968,7 +1077,13 @@ function hasAlternativeNode(
       !tried.includes(node.id) &&
       (networkClass === undefined || node.networkClass === networkClass) &&
       nodeSupportsProvider(node.providers, providerId) &&
-      required.every((feature) => (node.features ?? []).includes(feature)),
+      required.every((feature) => (node.features ?? []).includes(feature)) &&
+      (!untrusted ||
+        !isLanOrAndroidNode({
+          ...(node.features ? { features: node.features } : {}),
+          ...(node.transport ? { transport: node.transport } : {}),
+          ...(node.appVersion ? { appVersion: node.appVersion } : {}),
+        })),
   );
 }
 
@@ -1033,7 +1148,7 @@ export function remoteBackend(
             throw error;
           }
           tried.push(claimedBy);
-          if (!hasAlternativeNode(registry, providerId, networkClass, tried)) {
+          if (!hasAlternativeNode(registry, providerId, url.toString(), networkClass, tried)) {
             throw error;
           }
         }
@@ -1085,7 +1200,11 @@ export function sessionBackend(
         } catch (error) {
           if (!claimedBy || isDefinitive(classifyFailure(error))) throw error;
           tried.push(claimedBy);
-          if (!registry.hasFeature(feature, providerId, tried)) throw error;
+          if (
+            !hasAlternativeNode(registry, providerId, url.toString(), undefined, tried, [feature])
+          ) {
+            throw error;
+          }
         }
       }
     },

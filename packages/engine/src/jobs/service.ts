@@ -72,6 +72,7 @@ export class JobService {
     const expectedHash = resolver.resolutionHash(info.u, info.p, info.m);
     const selections: JobSelection[] = [];
     const options = [];
+    const seenSelections = new Set<string>();
 
     for (const optionId of request.optionIds) {
       const option = resolver.verifyOptionId(optionId);
@@ -82,6 +83,14 @@ export class JobService {
           detail: 'option token does not match info token',
         });
       }
+      const selectionKey = JSON.stringify([option.i, option.s ?? null, option.k]);
+      if (seenSelections.has(selectionKey)) {
+        throw seraError('VALIDATION_ERROR', {
+          message: 'Duplicate download selections are not allowed.',
+          detail: `duplicate selection ${String(option.i)}:${option.s ?? ''}:${option.k}`,
+        });
+      }
+      seenSelections.add(selectionKey);
       options.push(option);
       selections.push({
         itemIndex: option.i,
