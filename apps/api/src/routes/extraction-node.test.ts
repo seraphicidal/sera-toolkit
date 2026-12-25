@@ -2267,7 +2267,11 @@ describe('upload quota hardening, task-kind guards, and complete stream synchron
     expect(entriesAfterRename.sort()).toEqual(['first.mp4', 'victim.mp4']);
 
     const oversizedOverwrite = await fetch(
-      `http://127.0.0.1:${String(port)}/internal/extraction/${task.id}/file?name=victim.mp4&mime=video%2Fmp4`,
+      'http://127.0.0.1:' +
+        String(port) +
+        '/internal/extraction/' +
+        task.id +
+        '/file?name=victim.mp4&mime=video%2Fmp4',
       {
         method: 'POST',
         headers: { ...auth, 'content-type': 'application/octet-stream' },
