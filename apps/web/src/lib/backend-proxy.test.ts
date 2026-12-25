@@ -152,10 +152,11 @@ describe('backend-proxy runtime routing', () => {
     const port = (srv.address() as { port: number }).port;
 
     try {
-      process.env.SERA_API_URL = `http://127.0.0.1:${port}/`;
-      expect(getApiOrigin()).toBe(`http://127.0.0.1:${port}`);
+      const apiOrigin = 'http://127.0.0.1:' + String(port);
+      process.env.SERA_API_URL = apiOrigin + '/';
+      expect(getApiOrigin()).toBe(apiOrigin);
 
-      const req = new NextRequest(`http://localhost:3000/api/info?v=1`, {
+      const req = new NextRequest('http://localhost:3000/api/info?v=1', {
         headers: {
           'accept-encoding': 'br, gzip',
           accept: 'application/json',
@@ -240,7 +241,7 @@ describe('backend-proxy runtime routing', () => {
     };
 
     try {
-      process.env.SERA_API_URL = `http://127.0.0.1:${port}`;
+      process.env.SERA_API_URL = 'http://127.0.0.1:' + String(port);
 
       process.env.SERA_WEB_TRUST_PROXY = 'true';
       delete process.env.SERA_WEB_TRUST_CF;
@@ -369,7 +370,7 @@ describe('backend-proxy runtime routing', () => {
     const port = (srv.address() as { port: number }).port;
 
     try {
-      process.env.SERA_API_URL = `http://127.0.0.1:${port}`;
+      process.env.SERA_API_URL = 'http://127.0.0.1:' + String(port);
       const res = await proxyToBackend(
         new NextRequest('http://localhost:3000/api/jobs/abc123/download'),
         '/api/jobs/abc123/download',
