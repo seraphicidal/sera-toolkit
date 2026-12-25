@@ -1,13 +1,25 @@
 import type { SubtitleTrack } from '@sera/contracts/types';
-import type { YtdlpInfo } from '../extract/ytdlp-types.js';
+import type { YtdlpInfo, YtdlpSubtitle } from '../extract/ytdlp-types.js';
+
+const SUBTITLE_LANG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/;
+
+function isRenditionList(value: unknown): value is readonly (YtdlpSubtitle | null | undefined)[] {
+  return Array.isArray(value);
+}
 
 export function subtitleTracks(entry: YtdlpInfo): SubtitleTrack[] {
-  const manual = Object.entries(entry.subtitles ?? {}).filter(([lang]) => lang !== 'live_chat');
-  const automatic = Object.keys(entry.automatic_captions ?? {});
+  const manual = Object.entries(entry.subtitles ?? {}).filter(
+    ([lang]) => lang !== 'live_chat' && SUBTITLE_LANG_PATTERN.test(lang),
+  );
+  const automatic = Object.keys(entry.automatic_captions ?? {}).filter((lang) =>
+    SUBTITLE_LANG_PATTERN.test(lang),
+  );
 
   const tracks: SubtitleTrack[] = manual.map(([lang, renditions]) => ({
     lang,
-    label: renditions.find((r) => r.name)?.name ?? languageName(lang),
+    label:
+      (isRenditionList(renditions) ? renditions.find((r) => r?.name)?.name : undefined) ??
+      languageName(lang),
     auto: false,
   }));
 

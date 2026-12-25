@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
+import { resolvedItemSchema } from '@sera/contracts';
 import type { DownloadOption, Job, MediaInfo } from '@sera/contracts/types';
 import { loadConfig, SeraEngine } from '@sera/engine';
 import { buildServer } from '../apps/api/src/server.js';
@@ -114,6 +115,55 @@ describe('the tracks offered', () => {
   it('offers nothing when there is nothing', () => {
     expect(subtitleTracks({})).toEqual([]);
     expect(languageName('zz-not-a-language')).toBeTypeOf('string');
+  });
+
+  it('drops invalid subtitle language keys so remote resolved items pass schema validation', () => {
+    const tracks = subtitleTracks({
+      subtitles: {
+        en: [{ ext: 'vtt', name: 'English' }],
+        zh_Hans: [{ ext: 'vtt' }],
+        'en.US': [{ ext: 'vtt' }],
+        'en (auto)': [{ ext: 'vtt' }],
+        '-leading': [{ ext: 'vtt' }],
+        'zh/Hans': [{ ext: 'vtt' }],
+        ['a'.repeat(41)]: [{ ext: 'vtt' }],
+      },
+      automatic_captions: {
+        'bad lang-orig': [{ ext: 'vtt' }],
+        'ja-orig': [{ ext: 'vtt' }],
+      },
+    });
+    expect(tracks.map((track) => track.lang)).toEqual(['en', 'zh_Hans', 'ja-orig']);
+    expect(
+      resolvedItemSchema.safeParse({
+        index: 0,
+        kind: 'video',
+        subtitles: tracks,
+        plans: [
+          {
+            kind: 'video',
+            container: 'mp4',
+            label: 'Best',
+            requiresConversion: false,
+            recommended: true,
+            fetch: { via: 'direct', url: 'https://example.com/v.mp4' },
+          },
+        ],
+      }).success,
+    ).toBe(true);
+  });
+
+  it('handles non-array subtitle renditions without throwing', () => {
+    const entry = {
+      subtitles: {
+        en: null,
+        fr: { ext: 'vtt' },
+      },
+    } as unknown as Parameters<typeof subtitleTracks>[0];
+    expect(subtitleTracks(entry)).toEqual([
+      { lang: 'en', label: 'English', auto: false },
+      { lang: 'fr', label: 'French', auto: false },
+    ]);
   });
 });
 
