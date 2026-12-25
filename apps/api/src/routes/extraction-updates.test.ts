@@ -655,4 +655,106 @@ describe('extraction update endpoints', () => {
     expect(manifest.androidNodeApp?.versionName).toBe('1.9.0');
     await expect(updates.currentManifestHash()).resolves.toBe(manifest.manifestHash);
   });
+
+  it('preserves cached latestYtdlpVersion on transient GitHub HTTP errors instead of downgrading', async () => {
+    const ytdlpSha = sha256Hex('ytdlp-latest-bin');
+    let latestCalls = 0;
+    const mockFetch: typeof globalThis.fetch = async (input) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest') {
+        latestCalls += 1;
+        if (latestCalls === 1) {
+          return new Response(JSON.stringify({ tag_name: '2026.12.01' }), { status: 200 });
+        }
+        return new Response('rate limit exceeded', { status: 403 });
+      }
+      if (url === 'https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.01/SHA2-256SUMS') {
+        return new Response(`${ytdlpSha}  yt-dlp\n`, { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const { app, engine, dataDir, updates } = await createUpdatesApp(
+      {},
+      {
+        fetch: mockFetch,
+        enableRemoteLookup: true,
+        ytdlpTrack: 'latest',
+        cacheTtlMs: 60_000,
+      },
+    );
+    cleanups.push(async () => {
+      await app.close();
+      await engine.close();
+      await rm(dataDir, { recursive: true, force: true });
+    });
+
+    const first = await updates.getManifest({ forceRefresh: true });
+    expect(first.ytdlp.version).toBe('2026.12.01');
+
+    const afterError = await updates.getManifest({ forceRefresh: true });
+    expect(latestCalls).toBe(2);
+    expect(afterError.ytdlp.version).toBe('2026.12.01');
+  });
+
+  it('validates ytOverride.potProviderUrl with isPubliclyReachableUrl before serving it', async () => {
+    const { app, engine, dataDir } = await createUpdatesApp({
+      SERA_YOUTUBE_POT_PROVIDER_URL: 'https://base-pot.example.com',
+    });
+    cleanups.push(async () => {
+      await app.close();
+      await engine.close();
+      await rm(dataDir, { recursive: true, force: true });
+    });
+
+    await mkdir(join(dataDir, 'updates'), { recursive: true });
+    for (const privateUrl of [
+      'http://127.0.0.1:4416',
+      'http://192.168.1.10:4416',
+      'http://localhost:4416',
+      'http://potoken.local:4416',
+      'http://potoken:4416',
+    ]) {
+      await writeFile(
+        join(dataDir, 'updates', 'manifest.json'),
+        JSON.stringify({
+          providerConfig: {
+            youtube: {
+              potProviderUrl: privateUrl,
+            },
+          },
+        }),
+      );
+      const res = await app.inject({
+        method: 'GET',
+        url: '/internal/extraction/updates/manifest',
+        headers: { authorization: `Bearer ${NODE_TOKEN}` },
+      });
+      expect(res.statusCode, privateUrl).toBe(200);
+      expect(res.json<NodeUpdateManifest>().providerConfig.youtube.potProviderUrl, privateUrl).toBe(
+        'https://base-pot.example.com',
+      );
+    }
+
+    await writeFile(
+      join(dataDir, 'updates', 'manifest.json'),
+      JSON.stringify({
+        providerConfig: {
+          youtube: {
+            potProviderUrl: 'https://override-pot.example.com',
+          },
+        },
+      }),
+    );
+    const validRes = await app.inject({
+      method: 'GET',
+      url: '/internal/extraction/updates/manifest',
+      headers: { authorization: `Bearer ${NODE_TOKEN}` },
+    });
+    expect(validRes.statusCode).toBe(200);
+    expect(validRes.json<NodeUpdateManifest>().providerConfig.youtube.potProviderUrl).toBe(
+      'https://override-pot.example.com',
+    );
+  });
 });

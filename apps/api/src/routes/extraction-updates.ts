@@ -771,7 +771,9 @@ export function createExtractionUpdatesService(
   const lookupLatestYtdlpVersion = async (repo: string): Promise<string | undefined> => {
     const url = `${githubApiBase}/repos/${repo}/releases/latest`;
     const response = await fetchTextFromUpstream(url, githubHeaders());
-    if (response.status >= 400) return undefined;
+    if (response.status >= 400) {
+      throw new Error(`github latest yt-dlp release returned ${response.status}`);
+    }
     const body = safeJsonParse(response.body) as { tag_name?: unknown } | undefined;
     if (
       typeof body?.tag_name === 'string' &&
@@ -899,7 +901,13 @@ export function createExtractionUpdatesService(
     const ytOverride = overrides.manifest?.providerConfig?.youtube;
     const igOverride = overrides.manifest?.providerConfig?.instagram;
 
-    const potProviderUrl = ytOverride?.potProviderUrl ?? basePot;
+    const overridePot =
+      ytOverride?.potProviderUrl &&
+      isPubliclyReachableUrl(ytOverride.potProviderUrl) &&
+      httpUrlSchema.safeParse(ytOverride.potProviderUrl).success
+        ? ytOverride.potProviderUrl
+        : undefined;
+    const potProviderUrl = overridePot ?? basePot;
     const providerConfig: ProviderHotConfig = {
       youtube: {
         playerClients: ytOverride?.playerClients ?? baseClients,
@@ -1307,11 +1315,21 @@ function isPubliclyReachableUrl(raw: string): boolean {
   try {
     const parsed = new URL(raw);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    const host = parsed.hostname.toLowerCase();
-    if (!host || host === 'localhost' || !host.includes('.')) return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    if (!host) return false;
     if (isIpLiteral(host)) {
       const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
       return isPublicAddress(bare);
+    }
+    if (
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      !host.includes('.')
+    ) {
+      return false;
     }
     return true;
   } catch {
