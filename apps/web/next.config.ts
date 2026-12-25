@@ -19,7 +19,6 @@ const nextConfig: NextConfig = {
       {
         source: '/:path*',
         headers: [
-          { key: 'content-security-policy', value: csp },
           { key: 'referrer-policy', value: 'no-referrer' },
           { key: 'x-content-type-options', value: 'nosniff' },
           { key: 'x-frame-options', value: 'DENY' },
@@ -34,6 +33,10 @@ const nextConfig: NextConfig = {
             value: 'max-age=63072000; includeSubDomains',
           },
         ],
+      },
+      {
+        source: '/((?!api/|health$|ready$).*)',
+        headers: [{ key: 'content-security-policy', value: csp }],
       },
     ]);
   },

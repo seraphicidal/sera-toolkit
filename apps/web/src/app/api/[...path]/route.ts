@@ -1,5 +1,5 @@
 import type { NextRequest } from 'next/server';
-import { proxyToBackend, resolveSafeApiPath } from '@/lib/backend-proxy';
+import { API_ERROR_CSP, proxyToBackend, resolveSafeApiPath } from '../../../lib/backend-proxy';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -12,7 +12,10 @@ async function handle(request: NextRequest, context: RouteContext): Promise<Resp
   const { path } = await context.params;
   const resolved = resolveSafeApiPath(path, request.method);
   if (!resolved.ok) {
-    const headers = resolved.allow ? { allow: resolved.allow.join(', ') } : undefined;
+    const headers: Record<string, string> = {
+      'content-security-policy': API_ERROR_CSP,
+      ...(resolved.allow ? { allow: resolved.allow.join(', ') } : {}),
+    };
     return Response.json(
       {
         error: {
@@ -21,7 +24,7 @@ async function handle(request: NextRequest, context: RouteContext): Promise<Resp
           retryable: false,
         },
       },
-      { status: resolved.status, ...(headers ? { headers } : {}) },
+      { status: resolved.status, headers },
     );
   }
   return proxyToBackend(request, resolved.path);

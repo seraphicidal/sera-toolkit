@@ -21,11 +21,11 @@ describe('the site-wide COOP policy', () => {
     expect(importRules).toEqual([]);
   });
 
-  it('enforces the site-wide security headers, including same-origin COOP', async () => {
+  it('enforces the site-wide security headers, including same-origin COOP, without overriding API CSP', async () => {
     const site = (await rules()).find((r) => r.source === '/:path*')!;
     expect(site).toBeDefined();
+    expect(keys(site)).not.toContain('content-security-policy');
     for (const key of [
-      'content-security-policy',
       'referrer-policy',
       'x-content-type-options',
       'x-frame-options',
@@ -43,19 +43,47 @@ describe('the site-wide COOP policy', () => {
 });
 
 describe('the installable app under the site-wide policy', () => {
+  const PAGE_CSP_SOURCE = '/((?!api/|health$|ready$).*)';
   const directive = (csp: string, name: string) =>
     csp
       .split(';')
       .map((part) => part.trim())
       .find((part) => part.startsWith(`${name} `));
 
-  it('adds no header rule beyond the site rule', async () => {
-    expect((await rules()).map((r) => r.source)).toEqual(['/:path*']);
+  it('adds only the site-wide security rule and the page-scoped CSP rule', async () => {
+    expect((await rules()).map((r) => r.source)).toEqual(['/:path*', PAGE_CSP_SOURCE]);
+  });
+
+  it('excludes /api/*, /health, and /ready from the page CSP rule while covering pages and assets', async () => {
+    const pageRule = (await rules()).find((r) => r.source === PAGE_CSP_SOURCE);
+    expect(pageRule).toBeDefined();
+    expect(keys(pageRule!)).toEqual(['content-security-policy']);
+
+    const matcher = new RegExp(`^${pageRule!.source}$`);
+    for (const pagePath of [
+      '/',
+      '/about',
+      '/share',
+      '/manifest.webmanifest',
+      '/icons/icon-192.png',
+    ]) {
+      expect(matcher.test(pagePath), pagePath).toBe(true);
+    }
+    for (const apiPath of [
+      '/api/info',
+      '/api/jobs/abc123/download',
+      '/api/jobs/abc123/files/clip.mp4',
+      '/api/thumb/tok_123',
+      '/health',
+      '/ready',
+    ]) {
+      expect(matcher.test(apiPath), apiPath).toBe(false);
+    }
   });
 
   it('serves the manifest, icons and /share under the strict policy, with nothing relaxed', async () => {
     const csp = value(
-      (await rules()).find((r) => r.source === '/:path*')!,
+      (await rules()).find((r) => r.source === PAGE_CSP_SOURCE)!,
       'content-security-policy',
     )!;
     expect(directive(csp, 'default-src')).toBe("default-src 'self'");

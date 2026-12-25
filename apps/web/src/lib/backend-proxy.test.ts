@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { NextRequest } from 'next/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { GET as apiRouteGet, POST as apiRoutePost } from '../app/api/[...path]/route';
 import { getApiOrigin, proxyToBackend, resolveSafeApiPath } from './backend-proxy';
 
 describe('resolveSafeApiPath', () => {
@@ -175,15 +176,83 @@ describe('backend-proxy runtime routing', () => {
     }
   });
 
-  it('scrubs internal upstream error details from 502 responses', async () => {
+  it('scrubs internal upstream error details from 502 responses and sets restrictive CSP', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     process.env.SERA_API_URL = 'http://127.0.0.1:1';
     const req = new NextRequest('http://localhost:3000/api/info');
     const res = await proxyToBackend(req, '/api/info');
     expect(res.status).toBe(502);
+    expect(res.headers.get('content-security-policy')).toBe(
+      "default-src 'none'; frame-ancestors 'none'",
+    );
     const body = (await res.json()) as { error: { code: string; hint: string } };
     expect(body.error.code).toBe('PROVIDER_UNAVAILABLE');
     expect(body.error.hint).toBe('Please try again in a moment.');
     expect(body.error.hint).not.toMatch(/127\.0\.0\.1|ECONNREFUSED|fetch failed/i);
+  });
+
+  it('sets restrictive CSP on synthetic 404, 405, and 499 proxy and API route responses', async () => {
+    const badPathRes = await proxyToBackend(
+      new NextRequest('http://localhost:3000/api/info'),
+      '//evil.example/api/info',
+    );
+    expect(badPathRes.status).toBe(404);
+    expect(badPathRes.headers.get('content-security-policy')).toBe(
+      "default-src 'none'; frame-ancestors 'none'",
+    );
+
+    const route404 = await apiRouteGet(new NextRequest('http://localhost:3000/api/admin/reports'), {
+      params: Promise.resolve({ path: ['admin', 'reports'] }),
+    });
+    expect(route404.status).toBe(404);
+    expect(route404.headers.get('content-security-policy')).toBe(
+      "default-src 'none'; frame-ancestors 'none'",
+    );
+
+    const route405 = await apiRoutePost(
+      new NextRequest('http://localhost:3000/api/info', { method: 'POST' }),
+      { params: Promise.resolve({ path: ['info'] }) },
+    );
+    expect(route405.status).toBe(405);
+    expect(route405.headers.get('allow')).toBe('GET, HEAD');
+    expect(route405.headers.get('content-security-policy')).toBe(
+      "default-src 'none'; frame-ancestors 'none'",
+    );
+
+    const controller = new AbortController();
+    controller.abort();
+    const abortedReq = new NextRequest('http://localhost:3000/api/info', {
+      signal: controller.signal,
+    });
+    const abortedRes = await proxyToBackend(abortedReq, '/api/info');
+    expect(abortedRes.status).toBe(499);
+    expect(abortedRes.headers.get('content-security-policy')).toBe(
+      "default-src 'none'; frame-ancestors 'none'",
+    );
+  });
+
+  it('preserves upstream sandbox CSP on proxied download responses', async () => {
+    const srv = createServer((_req, res) => {
+      res.writeHead(200, {
+        'content-type': 'video/mp4',
+        'content-disposition': 'attachment; filename="clip.mp4"',
+        'content-security-policy': "default-src 'none'; sandbox",
+      });
+      res.end('mp4bytes');
+    });
+    await new Promise<void>((done) => srv.listen(0, '127.0.0.1', () => done()));
+    const port = (srv.address() as { port: number }).port;
+
+    try {
+      process.env.SERA_API_URL = `http://127.0.0.1:${port}`;
+      const res = await proxyToBackend(
+        new NextRequest('http://localhost:3000/api/jobs/abc123/download'),
+        '/api/jobs/abc123/download',
+      );
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+    } finally {
+      await new Promise<void>((done) => srv.close(() => done()));
+    }
   });
 });

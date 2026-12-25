@@ -36,6 +36,8 @@ const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
   'upgrade',
 ]);
 
+export const API_ERROR_CSP = "default-src 'none'; frame-ancestors 'none'";
+
 export type SafeApiPathResult =
   | { readonly ok: true; readonly path: string }
   | { readonly ok: false; readonly status: 404 | 405; readonly allow?: readonly string[] };
@@ -141,7 +143,7 @@ export async function proxyToBackend(request: NextRequest, targetPath: string): 
   if (!targetPath.startsWith('/') || targetPath.startsWith('//')) {
     return Response.json(
       { error: { code: 'NOT_FOUND', message: 'Not found.', retryable: false } },
-      { status: 404 },
+      { status: 404, headers: { 'content-security-policy': API_ERROR_CSP } },
     );
   }
   const origin = getApiOrigin();
@@ -150,7 +152,7 @@ export async function proxyToBackend(request: NextRequest, targetPath: string): 
   if (resolved.origin !== originUrl.origin || resolved.pathname !== targetPath) {
     return Response.json(
       { error: { code: 'NOT_FOUND', message: 'Not found.', retryable: false } },
-      { status: 404 },
+      { status: 404, headers: { 'content-security-policy': API_ERROR_CSP } },
     );
   }
 
@@ -174,7 +176,10 @@ export async function proxyToBackend(request: NextRequest, targetPath: string): 
     });
   } catch (error) {
     if (request.signal.aborted) {
-      return new Response(null, { status: 499 });
+      return new Response(null, {
+        status: 499,
+        headers: { 'content-security-policy': API_ERROR_CSP },
+      });
     }
     console.error('[sera-web] upstream proxy error', error);
     return Response.json(
@@ -186,7 +191,7 @@ export async function proxyToBackend(request: NextRequest, targetPath: string): 
           retryable: true,
         },
       },
-      { status: 502 },
+      { status: 502, headers: { 'content-security-policy': API_ERROR_CSP } },
     );
   }
 }
