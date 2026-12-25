@@ -16,6 +16,7 @@ export const WORKER_LOCK_DURATION_MS = 120_000;
 export const WORKER_STALLED_INTERVAL_MS = 60_000;
 
 const WORKER_CLOSE_TIMEOUT_MS = 7_500;
+const RESUBSCRIBE_RETRY_MS = 1_000;
 const RECORD_PREFIX = 'sera:job:';
 const CLIENT_PREFIX = 'sera:client:';
 const UPDATE_CHANNEL = 'sera:job-updates';
@@ -64,10 +65,15 @@ export class RedisJobBackend implements JobBackend {
   private readonly listeners = new Map<string, Set<(record: JobRecord) => void>>();
   private worker: Worker<{ jobId: string }> | undefined;
   private workerConnection: Redis | undefined;
-  private readonly subscribed: Promise<void>;
+  private isSubscribed = false;
+  private closed = false;
+  private subscribeGeneration = 0;
+  private subscribeInFlight: Promise<void> | undefined;
+  private subscribeRetryTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly lockDurationMs: number;
   private readonly stalledIntervalMs: number;
   private readonly closeTimeoutMs: number;
+  private readonly resubscribeRetryMs: number;
 
   constructor(
     redisUrl: string,
@@ -77,11 +83,13 @@ export class RedisJobBackend implements JobBackend {
       readonly lockDurationMs?: number;
       readonly stalledIntervalMs?: number;
       readonly closeTimeoutMs?: number;
+      readonly resubscribeRetryMs?: number;
     } = {},
   ) {
     this.lockDurationMs = options.lockDurationMs ?? WORKER_LOCK_DURATION_MS;
     this.stalledIntervalMs = options.stalledIntervalMs ?? WORKER_STALLED_INTERVAL_MS;
     this.closeTimeoutMs = options.closeTimeoutMs ?? WORKER_CLOSE_TIMEOUT_MS;
+    this.resubscribeRetryMs = options.resubscribeRetryMs ?? RESUBSCRIBE_RETRY_MS;
     this.connection = new Redis(redisUrl, { maxRetriesPerRequest: null });
     this.subscriber = new Redis(redisUrl, { maxRetriesPerRequest: null });
     this.connection.on('error', (error: unknown) => {
@@ -90,19 +98,71 @@ export class RedisJobBackend implements JobBackend {
     this.subscriber.on('error', (error: unknown) => {
       this.logger.warn({ err: error }, 'redis subscriber error');
     });
+    const onDisconnect = (): void => {
+      this.subscribeGeneration += 1;
+      this.isSubscribed = false;
+      this.subscribeInFlight = undefined;
+    };
+    this.subscriber.on('close', onDisconnect);
+    this.subscriber.on('end', onDisconnect);
+    this.subscriber.on('ready', () => {
+      if (this.closed) return;
+      if (!this.subscribeInFlight) {
+        this.isSubscribed = false;
+      }
+      void this.ensureSubscribed().catch(() => undefined);
+    });
     this.queue = new Queue(QUEUE_NAME, { connection: this.connection });
 
-    this.subscribed = this.subscriber.subscribe(UPDATE_CHANNEL).then(
-      () => undefined,
-      (error: unknown) => {
-        this.logger.error({ err: error }, 'failed to subscribe to job updates');
-      },
-    );
+    void this.ensureSubscribed().catch(() => undefined);
     this.subscriber.on('message', (_channel, payload) => {
       const record = parseRedisRecord(payload);
       if (!record) return;
       for (const listener of this.listeners.get(record.id) ?? []) listener(record);
     });
+  }
+
+  private scheduleResubscribe(): void {
+    if (this.closed || this.isSubscribed || this.subscribeRetryTimer) return;
+    this.subscribeRetryTimer = setTimeout(() => {
+      this.subscribeRetryTimer = undefined;
+      if (this.closed || this.isSubscribed) return;
+      void this.ensureSubscribed().catch(() => undefined);
+    }, this.resubscribeRetryMs);
+    this.subscribeRetryTimer.unref();
+  }
+
+  private ensureSubscribed(): Promise<void> {
+    if (this.closed) return Promise.reject(new Error('RedisJobBackend is closed'));
+    if (this.isSubscribed) return Promise.resolve();
+    if (this.subscribeInFlight) return this.subscribeInFlight;
+    if (this.subscribeRetryTimer) {
+      clearTimeout(this.subscribeRetryTimer);
+      this.subscribeRetryTimer = undefined;
+    }
+    const generation = this.subscribeGeneration;
+    const attempt = this.subscriber
+      .subscribe(UPDATE_CHANNEL)
+      .then(() => {
+        if (!this.closed && generation === this.subscribeGeneration) {
+          this.isSubscribed = true;
+        }
+      })
+      .catch((error: unknown) => {
+        if (generation === this.subscribeGeneration) {
+          this.isSubscribed = false;
+        }
+        this.logger.error({ err: error }, 'failed to subscribe to job updates');
+        this.scheduleResubscribe();
+        throw error;
+      })
+      .finally(() => {
+        if (this.subscribeInFlight === attempt) {
+          this.subscribeInFlight = undefined;
+        }
+      });
+    this.subscribeInFlight = attempt;
+    return attempt;
   }
 
   async submit(record: JobRecord): Promise<void> {
@@ -170,7 +230,7 @@ export class RedisJobBackend implements JobBackend {
   }
 
   ready(): Promise<void> {
-    return this.subscribed;
+    return this.ensureSubscribed();
   }
 
   subscribe(id: string, listener: (record: JobRecord) => void): () => void {
@@ -283,6 +343,14 @@ export class RedisJobBackend implements JobBackend {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    this.subscribeGeneration += 1;
+    this.isSubscribed = false;
+    this.subscribeInFlight = undefined;
+    if (this.subscribeRetryTimer) {
+      clearTimeout(this.subscribeRetryTimer);
+      this.subscribeRetryTimer = undefined;
+    }
     await this.closeWorkerBounded();
     await this.queue.close().catch(() => undefined);
     this.subscriber.disconnect();
