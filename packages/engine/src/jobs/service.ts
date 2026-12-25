@@ -33,6 +33,7 @@ export interface JobServiceDependencies {
 }
 
 const PROGRESS_THROTTLE_MS = 250;
+const SHUTDOWN_DRAIN_TIMEOUT_MS = 6_000;
 
 export class JobService {
   private readonly runner: JobRunner;
@@ -396,8 +397,51 @@ export class JobService {
     }
   }
 
-  startWorker(concurrency = this.deps.config.workerConcurrency): WorkerHandle {
-    return this.deps.backend.startWorker((record) => this.execute(record), concurrency);
+  startWorker(
+    concurrency = this.deps.config.workerConcurrency,
+    shutdownTimeoutMs = SHUTDOWN_DRAIN_TIMEOUT_MS,
+  ): WorkerHandle {
+    let shuttingDown = false;
+    let closePromise: Promise<void> | undefined;
+    const backendHandle = this.deps.backend.startWorker(async (record) => {
+      if (shuttingDown) {
+        await this.deps.backend
+          .patch(record.id, {
+            state: 'cancelled',
+            step: 'Cancelled',
+            progress: { percent: 0 },
+            error: seraError('CANCELLED').toJobError(),
+          })
+          .catch(() => undefined);
+        return;
+      }
+      await this.execute(record);
+    }, concurrency);
+
+    return {
+      close: () => {
+        if (closePromise) return closePromise;
+        shuttingDown = true;
+        closePromise = (async () => {
+          const backendClosing = backendHandle.close().catch(() => undefined);
+          const dones: Promise<void>[] = [];
+          for (const active of this.inFlight.values()) {
+            active.controller.abort();
+            dones.push(active.done);
+          }
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            Promise.allSettled([backendClosing, ...dones]),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, shutdownTimeoutMs);
+              timer.unref();
+            }),
+          ]);
+          if (timer) clearTimeout(timer);
+        })();
+        return closePromise;
+      },
+    };
   }
 
   private count(
@@ -554,12 +598,14 @@ export class JobService {
         });
       }
 
-      await backend.patch(record.id, {
-        state: cancelled ? 'cancelled' : 'failed',
-        step: cancelled ? 'Cancelled' : 'Failed',
-        progress: { percent: 0 },
-        error: (cancelled ? seraError('CANCELLED') : seraErr).toJobError(),
-      });
+      await backend
+        .patch(record.id, {
+          state: cancelled ? 'cancelled' : 'failed',
+          step: cancelled ? 'Cancelled' : 'Failed',
+          progress: { percent: 0 },
+          error: (cancelled ? seraError('CANCELLED') : seraErr).toJobError(),
+        })
+        .catch(() => undefined);
       await workspaces.destroy(record.id).catch(() => undefined);
 
       logger.info(

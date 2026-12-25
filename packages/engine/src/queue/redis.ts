@@ -12,7 +12,10 @@ import {
 } from './types.js';
 
 export const QUEUE_NAME = 'sera-jobs';
+export const WORKER_LOCK_DURATION_MS = 120_000;
+export const WORKER_STALLED_INTERVAL_MS = 60_000;
 
+const WORKER_CLOSE_TIMEOUT_MS = 7_500;
 const RECORD_PREFIX = 'sera:job:';
 const CLIENT_PREFIX = 'sera:client:';
 const UPDATE_CHANNEL = 'sera:job-updates';
@@ -62,12 +65,23 @@ export class RedisJobBackend implements JobBackend {
   private worker: Worker<{ jobId: string }> | undefined;
   private workerConnection: Redis | undefined;
   private readonly subscribed: Promise<void>;
+  private readonly lockDurationMs: number;
+  private readonly stalledIntervalMs: number;
+  private readonly closeTimeoutMs: number;
 
   constructor(
     redisUrl: string,
     private readonly logger: Logger,
     private readonly recordTtlSeconds = 24 * 60 * 60,
+    options: {
+      readonly lockDurationMs?: number;
+      readonly stalledIntervalMs?: number;
+      readonly closeTimeoutMs?: number;
+    } = {},
   ) {
+    this.lockDurationMs = options.lockDurationMs ?? WORKER_LOCK_DURATION_MS;
+    this.stalledIntervalMs = options.stalledIntervalMs ?? WORKER_STALLED_INTERVAL_MS;
+    this.closeTimeoutMs = options.closeTimeoutMs ?? WORKER_CLOSE_TIMEOUT_MS;
     this.connection = new Redis(redisUrl, { maxRetriesPerRequest: null });
     this.subscriber = new Redis(redisUrl, { maxRetriesPerRequest: null });
     this.connection.on('error', (error: unknown) => {
@@ -207,7 +221,13 @@ export class RedisJobBackend implements JobBackend {
         }
         await handler(record);
       },
-      { connection: workerConnection, concurrency: Math.max(1, concurrency) },
+      {
+        connection: workerConnection,
+        concurrency: Math.max(1, concurrency),
+        lockDuration: this.lockDurationMs,
+        stalledInterval: this.stalledIntervalMs,
+        maxStalledCount: 1,
+      },
     );
 
     this.worker.on('failed', (job, error) => {
@@ -229,18 +249,41 @@ export class RedisJobBackend implements JobBackend {
     });
 
     return {
-      close: async () => {
-        await this.worker?.close();
-        this.workerConnection?.disconnect();
-        this.workerConnection = undefined;
-      },
+      close: () => this.closeWorkerBounded(),
     };
   }
 
+  private async closeWorkerBounded(): Promise<void> {
+    const worker = this.worker;
+    if (!worker) return;
+    this.worker = undefined;
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        worker.close(false).catch(() => undefined),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, this.closeTimeoutMs);
+          timer.unref();
+        }),
+      ]);
+      if (timedOut) {
+        this.logger.warn('bullmq worker graceful close timed out; forcing close');
+        worker.cancelAllJobs('worker shutting down');
+        await worker.close(true).catch(() => undefined);
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+      this.workerConnection?.disconnect();
+      this.workerConnection = undefined;
+    }
+  }
+
   async close(): Promise<void> {
-    await this.worker?.close().catch(() => undefined);
-    this.workerConnection?.disconnect();
-    this.workerConnection = undefined;
+    await this.closeWorkerBounded();
     await this.queue.close().catch(() => undefined);
     this.subscriber.disconnect();
     this.connection.disconnect();

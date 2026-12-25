@@ -14,6 +14,7 @@ import type { JobRecord } from '../queue/types.js';
 import { seraError } from '../errors.js';
 import type { MediaResolver } from '../resolver.js';
 import type { UsageCounter } from '../usage/counts.js';
+import { run } from '../util/spawn.js';
 import type { JobRunner, ReportFn, JobSpec } from './runner.js';
 
 describe('lowerQualityAlternatives', () => {
@@ -434,6 +435,167 @@ describe('JobService timeout and cancellation', () => {
       expect(order).toEqual(['activity.record:start', 'activity.record:end', 'backend.submit']);
     } finally {
       await engine?.close();
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it('aborts in-flight jobs and terminates spawned child trees when worker handle closes', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sera-srv-shutdown-'));
+    const backend = new MemoryJobBackend(silentLogger());
+    let releaseRunner!: () => void;
+    try {
+      const config = loadConfig({
+        NODE_ENV: 'test',
+        LOG_LEVEL: 'silent',
+        SERA_SECRET: 'srv-shutdown-secret',
+        SERA_DATA_DIR: dir,
+        SERA_JOB_TIMEOUT_SECONDS: '60',
+      });
+      const workspaces = new WorkspaceManager(dir, 3600, silentLogger());
+      let started!: () => void;
+      const jobStarted = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      let signalAborted = false;
+      const [shell, shellArgs] =
+        process.platform === 'win32'
+          ? ['cmd.exe', ['/d', '/c', 'ping -n 30 127.0.0.1 & echo done']]
+          : ['sh', ['-c', 'sleep 30; echo done']];
+
+      const manualAbort = new AbortController();
+      releaseRunner = () => manualAbort.abort();
+
+      const service = new JobService({
+        config,
+        logger: silentLogger(),
+        resolver: {} as unknown as MediaResolver,
+        workspaces,
+        backend,
+        runner: {
+          run: async (_spec: JobSpec, _report: ReportFn, signal?: AbortSignal) => {
+            started();
+            signal?.addEventListener(
+              'abort',
+              () => {
+                signalAborted = true;
+              },
+              { once: true },
+            );
+            const combined = signal
+              ? AbortSignal.any([signal, manualAbort.signal])
+              : manualAbort.signal;
+            await run(shell, { args: shellArgs, timeoutMs: 30_000, signal: combined });
+            throw seraError('INTERNAL');
+          },
+        } as unknown as JobRunner,
+      });
+
+      const worker = service.startWorker(1);
+      const now = new Date().toISOString();
+      const id = '7'.repeat(32);
+      await backend.submit({
+        id,
+        state: 'queued',
+        step: 'Waiting',
+        progress: { percent: 0 },
+        provider: 'youtube',
+        createdAt: now,
+        updatedAt: now,
+        spec: {
+          jobId: id,
+          provider: 'youtube',
+          url: 'https://youtube.com/watch?v=shutdown',
+          selections: [{ itemIndex: 0, planKey: '1080p' }],
+          packaging: 'auto',
+        },
+        clientKey: 'shutdown-client',
+      });
+
+      await jobStarted;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+
+      const closePromise = worker.close();
+      const outcome = await Promise.race([
+        closePromise.then(() => 'closed'),
+        new Promise<string>((resolve) => setTimeout(() => resolve('hung'), 2500)),
+      ]);
+
+      if (outcome === 'hung') {
+        releaseRunner();
+        await closePromise;
+      }
+
+      expect(outcome).toBe('closed');
+      expect(signalAborted).toBe(true);
+      expect((await backend.get(id))?.state).toBe('cancelled');
+    } finally {
+      releaseRunner?.();
+      await backend.close();
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }, 15_000);
+
+  it('bounds worker.close() when an in-flight runner ignores abort signals', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sera-srv-bounded-close-'));
+    const backend = new MemoryJobBackend(silentLogger());
+    let releaseRunner!: () => void;
+    try {
+      const config = loadConfig({
+        NODE_ENV: 'test',
+        LOG_LEVEL: 'silent',
+        SERA_SECRET: 'srv-bounded-close-secret',
+        SERA_DATA_DIR: dir,
+        SERA_JOB_TIMEOUT_SECONDS: '60',
+      });
+      const workspaces = new WorkspaceManager(dir, 3600, silentLogger());
+      let started!: () => void;
+      const jobStarted = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const service = new JobService({
+        config,
+        logger: silentLogger(),
+        resolver: {} as unknown as MediaResolver,
+        workspaces,
+        backend,
+        runner: {
+          run: () => {
+            started();
+            return new Promise((_resolve, reject) => {
+              releaseRunner = () => reject(seraError('CANCELLED'));
+            });
+          },
+        } as unknown as JobRunner,
+      });
+
+      const worker = service.startWorker(1, 80);
+      const now = new Date().toISOString();
+      const id = '8'.repeat(32);
+      await backend.submit({
+        id,
+        state: 'queued',
+        step: 'Waiting',
+        progress: { percent: 0 },
+        provider: 'youtube',
+        createdAt: now,
+        updatedAt: now,
+        spec: {
+          jobId: id,
+          provider: 'youtube',
+          url: 'https://youtube.com/watch?v=stubborn',
+          selections: [{ itemIndex: 0, planKey: '1080p' }],
+          packaging: 'auto',
+        },
+        clientKey: 'bounded-client',
+      });
+
+      await jobStarted;
+      const startedClose = Date.now();
+      await Promise.all([worker.close(), worker.close()]);
+      expect(Date.now() - startedClose).toBeLessThan(1000);
+    } finally {
+      releaseRunner?.();
+      await backend.close();
       await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
   });

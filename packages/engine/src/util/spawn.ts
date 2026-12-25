@@ -61,15 +61,18 @@ function signalTree(child: PipedChild, signal: NodeJS.Signals): void {
   }
 }
 
-function terminate(child: PipedChild): void {
-  if (child.exitCode !== null || child.signalCode !== null) return;
+function terminate(child: PipedChild): NodeJS.Timeout | undefined {
+  if (process.platform === 'win32' && (child.exitCode !== null || child.signalCode !== null)) {
+    return undefined;
+  }
   signalTree(child, 'SIGTERM');
   const timer = setTimeout(() => {
-    if (child.exitCode === null && child.signalCode === null) signalTree(child, 'SIGKILL');
+    signalTree(child, 'SIGKILL');
     child.stdout?.destroy();
     child.stderr?.destroy();
   }, KILL_GRACE_MS);
   timer.unref();
+  return timer;
 }
 
 export async function run(command: string, options: RunOptions): Promise<RunResult> {
@@ -91,12 +94,19 @@ export async function run(command: string, options: RunOptions): Promise<RunResu
   const stderrTail: string[] = [];
 
   let timedOut = false;
+  let terminated = false;
+  let killTimer: NodeJS.Timeout | undefined;
+  const stopChild = (): void => {
+    if (terminated) return;
+    terminated = true;
+    killTimer = terminate(child);
+  };
   const timer = setTimeout(() => {
     timedOut = true;
-    terminate(child);
+    stopChild();
   }, options.timeoutMs);
 
-  const onAbort = () => terminate(child);
+  const onAbort = () => stopChild();
   options.signal?.addEventListener('abort', onAbort, { once: true });
 
   if (options.onStdoutLine) {
@@ -108,7 +118,7 @@ export async function run(command: string, options: RunOptions): Promise<RunResu
       stdoutBytes += chunk.length;
       if (stdoutBytes > maxStdout) {
         overflowed = true;
-        terminate(child);
+        stopChild();
         return;
       }
       stdoutChunks.push(chunk);
@@ -129,6 +139,7 @@ export async function run(command: string, options: RunOptions): Promise<RunResu
   let exitDrainTimer: NodeJS.Timeout | undefined;
   child.once('exit', () => {
     exitDrainTimer = setTimeout(() => {
+      if (terminated) signalTree(child, 'SIGKILL');
       child.stdout?.destroy();
       child.stderr?.destroy();
     }, 500);
@@ -145,6 +156,7 @@ export async function run(command: string, options: RunOptions): Promise<RunResu
     });
   } finally {
     clearTimeout(timer);
+    if (killTimer) clearTimeout(killTimer);
     if (exitDrainTimer) clearTimeout(exitDrainTimer);
     options.signal?.removeEventListener('abort', onAbort);
   }
