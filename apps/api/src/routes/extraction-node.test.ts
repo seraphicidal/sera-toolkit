@@ -2389,3 +2389,173 @@ describe('upload quota hardening, task-kind guards, and complete stream synchron
     expect(await readFile(files[0]!.path)).toEqual(finishedBytes);
   });
 });
+
+describe('AN-17 interim guard against dispatching untrusted sources to Android/LAN nodes', () => {
+  it('keeps legacy Android /claim compatible, blocks generic and manifest URLs from Android/LAN nodes, and preserves /activity auth', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sera-an17-guard-'));
+    const guardEngine = await SeraEngine.create({
+      config: loadConfig({
+        NODE_ENV: 'test',
+        LOG_LEVEL: 'silent',
+        SERA_SECRET: 'an17-guard-secret',
+        SERA_ADMIN_TOKEN: 'super-secret-admin-token',
+        SERA_DATA_DIR: dir,
+        SERA_EXTRACTION_NODE_TOKENS:
+          'legacy-phone:tok-legacy-123456,android-node:tok-android-123456,lan-node:tok-lan-123456,isolated-node:tok-isolated-123456',
+        SERA_EXTRACTION_CLAIM_HOLD_SECONDS: '1',
+        SERA_EXTRACTION_PRIMARY_GRACE_MS: '0',
+      }),
+    });
+    const guardApp = await buildServer(guardEngine);
+    await guardApp.ready();
+
+    try {
+      const legacyHeaders = { authorization: 'Bearer tok-legacy-123456' };
+      const androidHeaders = { authorization: 'Bearer tok-android-123456' };
+      const lanHeaders = { authorization: 'Bearer tok-lan-123456' };
+      const isolatedHeaders = { authorization: 'Bearer tok-isolated-123456' };
+
+      const legacyReg = await guardApp.inject({
+        method: 'POST',
+        url: '/internal/extraction/claim',
+        headers: legacyHeaders,
+        payload: {
+          nodeId: 'legacy-phone',
+          providers: ['*'],
+          capacity: 2,
+          networkClass: 'residential',
+          transport: 'wifi',
+          appVersion: '1.2.0',
+          features: ['trim', 'subtitles', 'items'],
+        },
+      });
+      expect(legacyReg.statusCode).toBe(204);
+
+      const androidReg = await guardApp.inject({
+        method: 'POST',
+        url: '/internal/extraction/claim',
+        headers: androidHeaders,
+        payload: {
+          nodeId: 'android-node',
+          providers: ['*'],
+          capacity: 2,
+          networkClass: 'residential',
+          platform: 'android',
+          features: ['trim'],
+        },
+      });
+      expect(androidReg.statusCode).toBe(204);
+
+      const lanReg = await guardApp.inject({
+        method: 'POST',
+        url: '/internal/extraction/claim',
+        headers: lanHeaders,
+        payload: {
+          nodeId: 'lan-node',
+          providers: ['*'],
+          capacity: 2,
+          networkClass: 'residential',
+          platform: 'linux',
+          networkScope: 'lan',
+          features: ['trim'],
+        },
+      });
+      expect(lanReg.statusCode).toBe(204);
+
+      const activityRes = await guardApp.inject({
+        method: 'GET',
+        url: '/internal/extraction/activity',
+        headers: legacyHeaders,
+      });
+      expect(activityRes.statusCode).toBe(200);
+
+      await expect(
+        guardEngine.extractionNodes.dispatch({
+          kind: 'resolve',
+          url: 'https://attacker.example/page',
+          providerId: 'generic',
+        }),
+      ).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+
+      await expect(
+        guardEngine.extractionNodes.dispatch({
+          kind: 'resolve',
+          url: 'https://attacker.example/live/playlist.m3u8',
+          providerId: 'direct',
+        }),
+      ).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+
+      await expect(
+        guardEngine.extractionNodes.dispatchJob({
+          kind: 'job',
+          url: 'https://attacker.example/dash/stream.mpd',
+          providerId: 'direct',
+          planKeys: ['video/mp4/best'],
+        }),
+      ).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+
+      const ytTaskPromise = guardEngine.extractionNodes.dispatch({
+        kind: 'resolve',
+        url: remoteMedia.url,
+        providerId: 'youtube',
+      });
+      const legacyYtClaim = await guardApp.inject({
+        method: 'POST',
+        url: '/internal/extraction/claim',
+        headers: legacyHeaders,
+        payload: {
+          nodeId: 'legacy-phone',
+          providers: ['*'],
+          capacity: 2,
+          networkClass: 'residential',
+          transport: 'wifi',
+          appVersion: '1.2.0',
+          features: ['trim', 'subtitles', 'items'],
+        },
+      });
+      expect(legacyYtClaim.statusCode).toBe(200);
+      const ytTask = legacyYtClaim.json<{ id: string; providerId: string }>();
+      expect(ytTask.providerId).toBe('youtube');
+      expect(guardEngine.extractionNodes.completeResolve(ytTask.id, remoteMedia)).toBe(true);
+      await expect(ytTaskPromise).resolves.toMatchObject({ title: remoteMedia.title });
+
+      const isolatedClaimPromise = guardApp.inject({
+        method: 'POST',
+        url: '/internal/extraction/claim',
+        headers: isolatedHeaders,
+        payload: {
+          nodeId: 'isolated-node',
+          providers: ['*'],
+          capacity: 2,
+          networkClass: 'residential',
+          platform: 'linux',
+          networkScope: 'isolated',
+          features: ['trim'],
+        },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      const genericMedia: ResolvedMedia = {
+        ...remoteMedia,
+        provider: 'generic',
+        url: 'https://blog.example.com/video-article',
+      };
+      const genericDispatch = guardEngine.extractionNodes.dispatch({
+        kind: 'resolve',
+        url: genericMedia.url,
+        providerId: 'generic',
+      });
+
+      const isolatedClaimed = await isolatedClaimPromise;
+      expect(isolatedClaimed.statusCode).toBe(200);
+      const genericTask = isolatedClaimed.json<{ id: string; providerId: string }>();
+      expect(genericTask.providerId).toBe('generic');
+      expect(guardEngine.extractionNodes.completeResolve(genericTask.id, genericMedia)).toBe(true);
+      await expect(genericDispatch).resolves.toMatchObject({ provider: 'generic' });
+    } finally {
+      await guardApp.close();
+      await guardEngine.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

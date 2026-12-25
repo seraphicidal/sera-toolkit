@@ -109,6 +109,12 @@ const activityQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(100),
 });
 
+const nodeClaimSchema = claimSchema.extend({
+  platform: z.string().trim().min(1).max(32).optional(),
+  lan: z.boolean().optional(),
+  networkScope: z.enum(['lan', 'isolated', 'public']).optional(),
+});
+
 const RESOLVED_BODY_LIMIT = 4 * 1024 * 1024;
 const UPLOAD_LEASE_RENEW_INTERVAL_MS = 5_000;
 
@@ -366,7 +372,7 @@ export function registerExtractionNodeRoutes(
       const auth = authenticateNode(request, reply);
       if (!auth) return reply;
 
-      const parsed = claimSchema.safeParse(request.body);
+      const parsed = nodeClaimSchema.safeParse(request.body);
       if (!parsed.success) {
         throw seraError('VALIDATION_ERROR', {
           message: 'Malformed claim.',
@@ -386,11 +392,22 @@ export function registerExtractionNodeRoutes(
         appVersion,
         ytdlpVersion,
         ffmpegVersion,
+        platform,
+        lan,
+        networkScope,
       } = parsed.data;
       if (!auth.isLegacy && auth.nodeId !== nodeId) {
         void reply.status(403).send(apiError('FORBIDDEN', 'Forbidden.'));
         return reply;
       }
+
+      const effectiveLan =
+        lan ??
+        (networkScope === 'lan'
+          ? true
+          : networkScope === 'isolated' || networkScope === 'public'
+            ? false
+            : undefined);
 
       const wasHealthy = extractionNodes.isNodeHealthy(nodeId);
       const claimPromise = extractionNodes.claim(
@@ -407,6 +424,8 @@ export function registerExtractionNodeRoutes(
           ...(appVersion ? { appVersion } : {}),
           ...(ytdlpVersion ? { ytdlpVersion } : {}),
           ...(ffmpegVersion ? { ffmpegVersion } : {}),
+          ...(platform ? { platform } : {}),
+          ...(effectiveLan !== undefined ? { lan: effectiveLan } : {}),
         },
         request.signal,
       );
