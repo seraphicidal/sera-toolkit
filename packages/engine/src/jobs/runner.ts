@@ -663,6 +663,8 @@ export class JobRunner {
         dispatcher: this.deps.resolver.dispatcher,
         maxBytes: config.maxFilesizeBytes,
         timeoutMs: config.jobTimeoutSeconds * 1000,
+        allowPrivateAddresses: config.allowPrivateAddresses,
+        ...(plan.fetch.headers ? { headers: plan.fetch.headers } : {}),
         allowUrl: (url: URL) =>
           !this.deps.resolver.isBlocked(url) &&
           !hostMatchesAny(url.hostname, config.blockedHosts) &&
@@ -753,6 +755,7 @@ export class JobRunner {
         maxFilesizeBytes: config.maxFilesizeBytes,
         ...(proxy ? { proxy } : {}),
         ...(fetchPlan.useExtractors ? { useExtractors: fetchPlan.useExtractors } : {}),
+        ...(fetchPlan.headers ? { headers: fetchPlan.headers } : {}),
         ...(infoPath ? { loadInfoJsonPath: infoPath } : {}),
         ...(fetchPlan.merge ? { mergeContainer: fetchPlan.merge } : {}),
         ...(fetchPlan.remux ? { remuxContainer: fetchPlan.remux } : {}),
@@ -826,7 +829,7 @@ export class JobRunner {
       await runDownload(undefined, sections, downloadSignal, formatSelector);
     };
 
-    const sameHeightFallback = sameHeightFallbackSelector(plan);
+    const sameHeightFallback = sameHeightFallbackSelector(plan) ?? genericFallbackSelector(plan);
 
     const download = async (
       sections?: { start: number; end?: number; forceKeyframes: boolean },
@@ -1029,6 +1032,7 @@ export class JobRunner {
       config,
     );
     const useExtractors = ytdlpFetch?.via === 'ytdlp' ? ytdlpFetch.useExtractors : undefined;
+    const headers = ytdlpFetch?.via === 'ytdlp' ? ytdlpFetch.headers : undefined;
     const upstreamProxy = config.proxyFor(args.resolved.provider);
     const proxy = this.deps.resolver.egressProxy
       ? await this.deps.resolver.egressProxy(target, upstreamProxy)
@@ -1045,6 +1049,7 @@ export class JobRunner {
       ...(usePlaylistItem ? { playlistItem: args.item.index + 1 } : {}),
       ...(effectiveExtractorArgs.length ? { extractorArgs: effectiveExtractorArgs } : {}),
       ...(useExtractors ? { useExtractors } : {}),
+      ...(headers ? { headers } : {}),
       ...(proxy ? { proxy } : {}),
       ...(args.signal ? { signal: args.signal } : {}),
     });
@@ -1602,6 +1607,15 @@ const FORMAT_FALLBACK_ANSWERS = new Set([
   'CDN_DOWNLOAD_FAILURE',
   'SOURCE_ERROR',
 ]);
+
+function genericFallbackSelector(plan: DownloadPlan): string | undefined {
+  if (plan.fetch.via !== 'ytdlp') return undefined;
+  const selector = plan.fetch.selector.trim();
+  if (/\b(?:best|worst)(?:video|audio)?\b/i.test(selector)) return undefined;
+  if (plan.kind === 'audio') return 'bestaudio/best';
+  if (plan.kind === 'video') return 'bestvideo+bestaudio/best';
+  return undefined;
+}
 
 function sameHeightFallbackSelector(plan: DownloadPlan): string | undefined {
   if (plan.kind !== 'video' || !plan.height || plan.fetch.via !== 'ytdlp') return undefined;

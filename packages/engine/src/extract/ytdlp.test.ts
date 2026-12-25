@@ -1,7 +1,26 @@
+import { createServer } from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { HINTS, MESSAGES } from '../errors.js';
-import { assertNotDrmProtected, classifyYtdlpFailure, ytdlpNoProxy } from './ytdlp.js';
-import { num, str } from './ytdlp-types.js';
+import { loadConfig } from '../config.js';
+import { seraError, HINTS, MESSAGES } from '../errors.js';
+import { silentLogger } from '../logging.js';
+import { GenericProvider } from '../providers/generic.js';
+import {
+  sanitizeFetchHeaders,
+  toRequestHeaders,
+  type FetchHeaders,
+  type ProviderContext,
+  type ResolvedMedia,
+} from '../providers/types.js';
+import { YtdlpProvider } from '../providers/ytdlp-base.js';
+import { MediaResolver } from '../resolver.js';
+import { EgressGuard } from '../security/egress.js';
+import { createSafeDispatcher } from '../security/http.js';
+import { downloadDirect } from './direct-download.js';
+import { assertNotDrmProtected, classifyYtdlpFailure, headerArgs, ytdlpNoProxy } from './ytdlp.js';
+import { num, str, type YtdlpInfo } from './ytdlp-types.js';
 
 describe('classifyYtdlpFailure', () => {
   const cases: [string, string][] = [
@@ -158,5 +177,488 @@ describe('field coercion', () => {
     });
     expect(noProxy).toBeDefined();
     expect(noProxy!.split(',')).toContain('potoken');
+  });
+});
+
+describe('HTTP header sanitization and yt-dlp header flags', () => {
+  it('propagates valid referer, origin, and userAgent flags cleanly', () => {
+    const args = headerArgs({
+      referer: 'https://video.example/watch/1#frag',
+      origin: 'https://video.example/ignored/path',
+      userAgent: 'Mozilla/5.0 Chrome/131.0',
+    });
+    expect(args).toEqual([
+      '--referer',
+      'https://video.example/watch/1',
+      '--add-header',
+      'Origin:https://video.example',
+      '--user-agent',
+      'Mozilla/5.0 Chrome/131.0',
+    ]);
+  });
+
+  it('drops CRLF injection, unsafe schemes, private IPs, and disallowed headers', () => {
+    const sanitized = sanitizeFetchHeaders(
+      {
+        referer: 'https://ok.example/page\r\nX-Evil: 1',
+        origin: 'http://127.0.0.1:8080',
+        userAgent: '-malicious\r\nInjected: yes',
+        cookie: 'session=secret',
+        authorization: 'Bearer leak',
+      },
+      { allowPrivateAddresses: false, blockedHosts: ['blocked.example'] },
+    );
+    expect(sanitized).toBeUndefined();
+
+    const blocked = sanitizeFetchHeaders(
+      {
+        referer: 'https://blocked.example/watch',
+        origin: 'file:///etc/passwd',
+        userAgent: 'SafeAgent/1.0',
+      },
+      { allowPrivateAddresses: false, blockedHosts: ['blocked.example'] },
+    );
+    expect(blocked).toEqual({ userAgent: 'SafeAgent/1.0' });
+    expect(toRequestHeaders(blocked)).toEqual({ 'user-agent': 'SafeAgent/1.0' });
+  });
+
+  it('forwards sanitized referer, origin, and user-agent in downloadDirect', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sera-direct-hdr-'));
+    let seenHeaders: Record<string, string | string[] | undefined> = {};
+    const server = createServer((req, res) => {
+      seenHeaders = req.headers;
+      if (req.headers.referer !== `http://127.0.0.1:${String(port)}/watch`) {
+        res.writeHead(403).end('missing referer');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'video/mp4' }).end(Buffer.from('00000018ftypmp42'));
+    });
+    await new Promise<void>((done) => server.listen(0, '127.0.0.1', () => done()));
+    const port = (server.address() as { port: number }).port;
+    const dispatcher = createSafeDispatcher({ allowPrivateAddresses: true });
+
+    try {
+      const result = await downloadDirect({
+        url: `http://127.0.0.1:${String(port)}/video.mp4`,
+        destination: join(dir, 'video.mp4'),
+        dispatcher,
+        maxBytes: 1024 * 1024,
+        timeoutMs: 5000,
+        allowPrivateAddresses: true,
+        headers: {
+          referer: `http://127.0.0.1:${String(port)}/watch`,
+          origin: `http://127.0.0.1:${String(port)}`,
+          userAgent: 'SeraTestAgent/2.0',
+        },
+      });
+      expect(result.bytes).toBeGreaterThan(0);
+      expect(seenHeaders.referer).toBe(`http://127.0.0.1:${String(port)}/watch`);
+      expect(seenHeaders.origin).toBe(`http://127.0.0.1:${String(port)}`);
+      expect(seenHeaders['user-agent']).toBe('SeraTestAgent/2.0');
+    } finally {
+      await new Promise<void>((done) => server.close(() => done()));
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('remuxes non-standard video containers and builds fallback plans for unusual HLS format ids', async () => {
+    const cfg = loadConfig({ NODE_ENV: 'test', LOG_LEVEL: 'silent' });
+    class TestProvider extends YtdlpProvider {
+      readonly id = 'test';
+      readonly label = 'Test';
+      readonly hosts = ['example.com'];
+      protected override requestHeaders(): FetchHeaders {
+        return { referer: 'https://example.com/page' };
+      }
+    }
+
+    const flvInfo: YtdlpInfo = {
+      id: 'flv1',
+      title: 'FLV Clip',
+      ext: 'flv',
+      formats: [
+        {
+          format_id: 'flv-480',
+          ext: 'flv',
+          protocol: 'https',
+          vcodec: 'avc1.4d401e',
+          acodec: 'mp4a.40.2',
+          width: 854,
+          height: 480,
+          tbr: 900,
+        },
+      ],
+    };
+
+    const weirdHlsInfo: YtdlpInfo = {
+      id: 'hls1',
+      title: 'Weird HLS',
+      ext: 'mp4',
+      formats: [
+        {
+          format_id: 'hls-1080 (en)',
+          ext: 'ts',
+          protocol: 'm3u8_native',
+          url: 'https://cdn.example.com/1080.m3u8',
+        },
+      ],
+    };
+
+    const makeCtx = (info: YtdlpInfo): ProviderContext => ({
+      config: cfg,
+      logger: silentLogger(),
+      probe: () => Promise.resolve(info),
+      fetchText: () => Promise.reject(new Error('unused')),
+      head: () => Promise.reject(new Error('unused')),
+    });
+
+    const flvMedia = await new TestProvider().resolve(
+      new URL('https://example.com/v1'),
+      makeCtx(flvInfo),
+    );
+    const flvPlan = flvMedia.items[0]!.plans.find((p) => p.kind === 'video')!;
+    expect(flvPlan.fetch).toMatchObject({
+      via: 'ytdlp',
+      selector: 'flv-480',
+      remux: 'mp4',
+      headers: { referer: 'https://example.com/page' },
+    });
+
+    const hlsMedia = await new TestProvider().resolve(
+      new URL('https://example.com/v2'),
+      makeCtx(weirdHlsInfo),
+    );
+    const hlsPlan = hlsMedia.items[0]!.plans.find((p) => p.kind === 'video')!;
+    expect(hlsPlan.fetch).toMatchObject({
+      via: 'ytdlp',
+      selector: 'bestvideo+bestaudio/best',
+      merge: 'mp4',
+      headers: { referer: 'https://example.com/page' },
+    });
+  });
+});
+
+describe('GenericProvider universal extraction waterfall', () => {
+  const baseCfg = loadConfig({ NODE_ENV: 'test', LOG_LEVEL: 'silent' });
+  const provider = new GenericProvider();
+
+  it('never lets og:image short-circuit yt-dlp video resolution', async () => {
+    let probed = false;
+    const context: ProviderContext = {
+      config: baseCfg,
+      logger: silentLogger(),
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: 'User-agent: *\nAllow: /', url: target.toString() });
+        }
+        return Promise.resolve({
+          body: '<html><head><title>Watch</title><meta property="og:image" content="/poster.jpg"></head><body></body></html>',
+          url: target.toString(),
+        });
+      },
+      probe: () => {
+        probed = true;
+        return Promise.resolve({
+          id: 'vid1',
+          title: 'Real Video',
+          ext: 'mp4',
+          formats: [
+            {
+              format_id: '720',
+              ext: 'mp4',
+              protocol: 'https',
+              vcodec: 'avc1.4d401f',
+              acodec: 'mp4a.40.2',
+              width: 1280,
+              height: 720,
+            },
+          ],
+        });
+      },
+      head: () => Promise.reject(new Error('unused')),
+    };
+
+    const media = await provider.resolve(new URL('https://site.example/watch/1'), context);
+    expect(probed).toBe(true);
+    expect(media.items[0]?.kind).toBe('video');
+    expect(media.items[0]?.plans.some((p) => p.label === '720p')).toBe(true);
+  });
+
+  it('falls back to og:image only when no playable video exists in any tier', async () => {
+    const context: ProviderContext = {
+      config: baseCfg,
+      logger: silentLogger(),
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: '', url: target.toString() });
+        }
+        return Promise.resolve({
+          body: '<html><head><title>Photo</title><meta property="og:image" content="https://site.example/photo.jpg"></head></html>',
+          url: target.toString(),
+        });
+      },
+      probe: () => Promise.reject(seraError('UNSUPPORTED_SOURCE', { detail: 'no video' })),
+      head: () => Promise.reject(new Error('unused')),
+    };
+
+    const media = await provider.resolve(new URL('https://site.example/photo'), context);
+    expect(media.items[0]?.kind).toBe('image');
+    expect(media.items[0]?.plans[0]?.fetch).toMatchObject({
+      via: 'direct',
+      url: 'https://site.example/photo.jpg',
+    });
+  });
+
+  it('inspects direct HLS manifests into multi-quality plans and refuses DRM manifests', async () => {
+    const hlsMaster = [
+      '#EXTM3U',
+      '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",URI="en.m3u8"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2"',
+      '1080.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"',
+      '720.m3u8',
+    ].join('\n');
+
+    const hlsContext: ProviderContext = {
+      config: baseCfg,
+      logger: silentLogger(),
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: '', url: target.toString() });
+        }
+        if (target.pathname.endsWith('master.m3u8')) {
+          return Promise.resolve({ body: hlsMaster, url: target.toString() });
+        }
+        return Promise.resolve({
+          body: '#EXTM3U\n#EXTINF:10.0,\nseg0.ts\n#EXT-X-ENDLIST\n',
+          url: target.toString(),
+        });
+      },
+      probe: () => Promise.reject(new Error('unused')),
+      head: () => Promise.reject(new Error('unused')),
+    };
+
+    const media = await provider.resolve(
+      new URL('https://cdn.example/video/master.m3u8'),
+      hlsContext,
+    );
+    const videoLabels = media.items[0]!.plans.filter((p) => p.kind === 'video').map((p) => p.label);
+    expect(videoLabels).toEqual(['1080p', '720p']);
+    expect(media.items[0]!.plans.some((p) => p.kind === 'audio' && p.container === 'mp3')).toBe(
+      true,
+    );
+    expect(media.items[0]!.subtitles).toEqual([{ lang: 'en', label: 'English', auto: false }]);
+
+    const drmContext: ProviderContext = {
+      ...hlsContext,
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: '', url: target.toString() });
+        }
+        return Promise.resolve({
+          body: '#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://fairplay.key"\n#EXTINF:4.0,\nseg.ts\n',
+          url: target.toString(),
+        });
+      },
+    };
+    await expect(
+      provider.resolve(new URL('https://cdn.example/video/drm.m3u8'), drmContext),
+    ).rejects.toMatchObject({ code: 'DRM_PROTECTED' });
+  });
+
+  it('delegates embedded built-in provider iframes and rewraps target onto generic', async () => {
+    let delegatedUrl: string | undefined;
+    const context: ProviderContext = {
+      config: baseCfg,
+      logger: silentLogger(),
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: '', url: target.toString() });
+        }
+        return Promise.resolve({
+          body: '<html><head><title>Blog</title><meta property="og:image" content="/thumb.jpg"></head><body><iframe src="https://www.youtube.com/embed/dQw4w9WgXcQ"></iframe></body></html>',
+          url: target.toString(),
+        });
+      },
+      resolveEmbedded: (target) => {
+        delegatedUrl = target.toString();
+        const delegated: ResolvedMedia = {
+          provider: 'youtube',
+          providerLabel: 'YouTube',
+          url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+          type: 'single',
+          title: 'Embedded YT',
+          items: [
+            {
+              index: 0,
+              kind: 'video',
+              plans: [
+                {
+                  kind: 'video',
+                  container: 'mp4',
+                  label: '1080p',
+                  height: 1080,
+                  requiresConversion: false,
+                  recommended: true,
+                  fetch: { via: 'ytdlp', selector: '137+140', merge: 'mp4' },
+                },
+              ],
+            },
+          ],
+        };
+        return Promise.resolve(delegated);
+      },
+      probe: () => Promise.reject(new Error('unused')),
+      head: () => Promise.reject(new Error('unused')),
+    };
+
+    const media = await provider.resolve(new URL('https://blog.example/post/1'), context);
+    expect(delegatedUrl).toContain('youtube.com');
+    expect(media.provider).toBe('generic');
+    expect(media.url).toBe('https://blog.example/post/1');
+    expect(media.items[0]?.plans[0]?.fetch).toMatchObject({
+      via: 'ytdlp',
+      selector: '137+140',
+      target: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    });
+  });
+
+  it('uses browser sniffer tier on JS SPAs and refuses DRM observed in browser', async () => {
+    const sniffCfg = loadConfig({
+      NODE_ENV: 'test',
+      LOG_LEVEL: 'silent',
+      SERA_BROWSER_SNIFF: 'true',
+    });
+    const makeSpaContext = (
+      sniffResult: Awaited<ReturnType<NonNullable<ProviderContext['sniffPage']>>>,
+    ): ProviderContext => ({
+      config: sniffCfg,
+      logger: silentLogger(),
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: '', url: target.toString() });
+        }
+        return Promise.resolve({
+          body: '<html><head><title>SPA</title><meta property="og:image" content="/poster.jpg"></head><body><div id="root"></div></body></html>',
+          url: target.toString(),
+        });
+      },
+      probe: () => Promise.reject(seraError('UNSUPPORTED_SOURCE', { detail: 'spa' })),
+      head: () => Promise.reject(new Error('unused')),
+      sniffPage: () => Promise.resolve(sniffResult),
+    });
+
+    const media = await provider.resolve(
+      new URL('https://spa.example/watch'),
+      makeSpaContext({
+        title: 'Rendered SPA Video',
+        drmProtected: false,
+        media: [
+          {
+            url: 'https://cdn.spa.example/stream/clip.mp4',
+            kind: 'video',
+            format: 'progressive',
+            mimeType: 'video/mp4',
+            headers: {
+              referer: 'https://spa.example/watch',
+              origin: 'https://spa.example',
+              userAgent: 'Chromium/131',
+            },
+            source: 'network',
+          },
+        ],
+        embeds: [],
+      }),
+    );
+    expect(media.title).toBe('Rendered SPA Video');
+    expect(media.metadata?.discoveredFrom).toBe('browser-sniffer');
+    expect(media.items[0]?.plans[0]?.fetch).toEqual({
+      via: 'direct',
+      url: 'https://cdn.spa.example/stream/clip.mp4',
+      headers: {
+        referer: 'https://spa.example/watch',
+        origin: 'https://spa.example',
+        userAgent: 'Chromium/131',
+      },
+    });
+
+    await expect(
+      provider.resolve(
+        new URL('https://spa.example/drm'),
+        makeSpaContext({
+          drmProtected: true,
+          media: [],
+          embeds: [],
+        }),
+      ),
+    ).rejects.toMatchObject({ code: 'DRM_PROTECTED' });
+  });
+
+  it('sanitizes remote node fetch headers in MediaResolver.validateRemoteMedia', async () => {
+    const resolver = new MediaResolver({
+      config: baseCfg,
+      logger: silentLogger(),
+      egress: new EgressGuard({
+        resolve: () => Promise.resolve([{ address: '93.184.216.34', family: 4 }]),
+      }),
+      probe: () => Promise.reject(new Error('force remote')),
+      remoteBackends: () => [
+        {
+          id: 'residential',
+          kind: 'remote',
+          networkClass: 'residential',
+          providers: ['generic'],
+          isHealthy: () => true,
+          resolve: () =>
+            Promise.resolve({
+              provider: 'generic',
+              providerLabel: 'Web page',
+              url: 'https://remote.example/video',
+              type: 'single',
+              title: 'Remote',
+              items: [
+                {
+                  index: 0,
+                  kind: 'video',
+                  plans: [
+                    {
+                      kind: 'video',
+                      container: 'mp4',
+                      label: 'Original',
+                      requiresConversion: false,
+                      recommended: true,
+                      fetch: {
+                        via: 'direct',
+                        url: 'https://cdn.remote.example/v.mp4',
+                        headers: {
+                          referer: 'https://remote.example/video',
+                          origin: 'http://127.0.0.1:9999',
+                          userAgent: 'Bad\r\nX-Injected: 1',
+                        },
+                      },
+                    },
+                  ],
+                },
+              ],
+            }),
+        },
+      ],
+    });
+
+    try {
+      const resolved = await resolver.resolveCanonical(
+        new URL('https://remote.example/video'),
+        'generic',
+      );
+      expect(resolved.items[0]?.plans[0]?.fetch).toEqual({
+        via: 'direct',
+        url: 'https://cdn.remote.example/v.mp4',
+        headers: {
+          referer: 'https://remote.example/video',
+        },
+      });
+    } finally {
+      await resolver.close();
+    }
   });
 });

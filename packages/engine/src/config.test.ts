@@ -75,3 +75,51 @@ describe('production secret and worker token hardening', () => {
     expect(custom.extractionNodes.primaryGraceMs).toBe(1_500);
   });
 });
+
+describe('browser sniffer configuration', () => {
+  it('defaults disabled in test mode and enabled in development/production', () => {
+    const testCfg = loadConfig(base);
+    expect(testCfg.browserSniff.enabled).toBe(false);
+    expect(testCfg.browserSniff.executablePath).toBe('');
+    expect(testCfg.browserSniff.timeoutSeconds).toBe(15);
+    expect(testCfg.browserSniff.timeoutMs).toBe(15_000);
+    expect(testCfg.browserSniff.maxConcurrent).toBe(2);
+    expect(testCfg.browserSniff.noSandbox).toBe(false);
+
+    const devCfg = loadConfig({ NODE_ENV: 'development', LOG_LEVEL: 'silent' });
+    expect(devCfg.browserSniff.enabled).toBe(true);
+
+    const prodCfg = loadConfig({ NODE_ENV: 'production', SERA_SECRET: 'b'.repeat(32) });
+    expect(prodCfg.browserSniff.enabled).toBe(true);
+  });
+
+  it('honors explicit overrides and validates bounds', () => {
+    const enabledInTest = loadConfig({
+      ...base,
+      SERA_BROWSER_SNIFF: 'true',
+      SERA_BROWSER_PATH: '/usr/bin/chromium',
+      SERA_BROWSER_TIMEOUT_SECONDS: '20',
+      SERA_BROWSER_MAX_CONCURRENT: '4',
+      SERA_BROWSER_NO_SANDBOX: '1',
+    });
+    expect(enabledInTest.browserSniff).toEqual({
+      enabled: true,
+      executablePath: '/usr/bin/chromium',
+      timeoutSeconds: 20,
+      timeoutMs: 20_000,
+      maxConcurrent: 4,
+      noSandbox: true,
+    });
+
+    const disabledInDev = loadConfig({
+      NODE_ENV: 'development',
+      SERA_BROWSER_SNIFF: 'false',
+    });
+    expect(disabledInDev.browserSniff.enabled).toBe(false);
+
+    expect(() => loadConfig({ ...base, SERA_BROWSER_TIMEOUT_SECONDS: '1' })).toThrow(ConfigError);
+    expect(() => loadConfig({ ...base, SERA_BROWSER_TIMEOUT_SECONDS: '120' })).toThrow(ConfigError);
+    expect(() => loadConfig({ ...base, SERA_BROWSER_MAX_CONCURRENT: '0' })).toThrow(ConfigError);
+    expect(() => loadConfig({ ...base, SERA_BROWSER_MAX_CONCURRENT: '16' })).toThrow(ConfigError);
+  });
+});

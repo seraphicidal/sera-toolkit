@@ -12,6 +12,7 @@ import {
   nodeSupportsProvider,
   parseUserUrl,
   type ProviderRegistry,
+  sanitizeFetchHeaders,
   SeraError,
   seraError,
   type WorkspaceManager,
@@ -175,22 +176,37 @@ const UPLOAD_TIMEOUT_MS = 10 * 60_000;
 const MAX_UPLOAD_ATTEMPTS = 3;
 const UPLOAD_RETRY_BASE_MS = 1_000;
 
-function sanitizeResolvedForWire(media: ResolvedMedia): ResolvedMedia {
+function sanitizeResolvedForWire(media: ResolvedMedia, config: EngineConfig): ResolvedMedia {
+  const headerOptions = {
+    allowPrivateAddresses: config.allowPrivateAddresses,
+    blockedHosts: config.blockedHosts,
+  };
   return {
     ...media,
     items: media.items.map((item) => ({
       ...item,
       plans: item.plans.map((plan) => {
-        if (plan.fetch.via !== 'ytdlp' || !plan.fetch.extractorArgs?.length) return plan;
-        const safeArgs = plan.fetch.extractorArgs.filter(
-          (arg) => safeExtractorArgSchema.safeParse(arg).success,
-        );
-        const { extractorArgs: _dropped, ...restFetch } = plan.fetch;
+        const safeHeaders = sanitizeFetchHeaders(plan.fetch.headers, headerOptions);
+        if (plan.fetch.via === 'direct') {
+          const { headers: _droppedHeaders, ...restDirect } = plan.fetch;
+          return {
+            ...plan,
+            fetch: {
+              ...restDirect,
+              ...(safeHeaders ? { headers: safeHeaders } : {}),
+            },
+          };
+        }
+        const safeArgs = plan.fetch.extractorArgs?.length
+          ? plan.fetch.extractorArgs.filter((arg) => safeExtractorArgSchema.safeParse(arg).success)
+          : [];
+        const { extractorArgs: _droppedArgs, headers: _droppedHeaders, ...restFetch } = plan.fetch;
         return {
           ...plan,
           fetch: {
             ...restFetch,
             ...(safeArgs.length ? { extractorArgs: safeArgs } : {}),
+            ...(safeHeaders ? { headers: safeHeaders } : {}),
           },
         };
       }),
@@ -429,7 +445,7 @@ export class ExtractionNode {
         const media = await this.resolver.resolveCanonical(url, task.providerId, abort.signal);
         await this.report(
           `/internal/extraction/${task.id}/resolved`,
-          { media: sanitizeResolvedForWire(media) },
+          { media: sanitizeResolvedForWire(media, this.config) },
           abort.signal,
         );
         this.logger.info(

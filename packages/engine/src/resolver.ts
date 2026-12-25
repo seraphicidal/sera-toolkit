@@ -6,6 +6,7 @@ import type { DownloadOption, ImportRequest, MediaInfo, MediaItem } from '@sera/
 import type { Dispatcher } from 'undici';
 import type { EngineConfig } from './config.js';
 import { seraError, SeraError } from './errors.js';
+import { sniffPageMedia, type BrowserLauncher } from './extract/browser.js';
 import { classifyFailure } from './extract/failure.js';
 import { dumpInfo, version as ytdlpVersion } from './extract/ytdlp.js';
 import {
@@ -16,6 +17,7 @@ import {
 } from './extract/router.js';
 import type { YtdlpInfo } from './extract/ytdlp-types.js';
 import { createLogger, logSafeUrl, type Logger } from './logging.js';
+import { buildManifestItem } from './providers/generic.js';
 import { normalizeForProvider, ProviderRegistry } from './providers/index.js';
 import {
   assertCdnHosts,
@@ -33,7 +35,9 @@ import {
   type MediaHostPolicy,
 } from './providers/instagram-media.js';
 import {
+  sanitizeFetchHeaders,
   type DownloadPlan,
+  type FetchHeaders,
   type ProviderContext,
   type ResolvedItem,
   type ResolvedMedia,
@@ -47,6 +51,7 @@ import {
   normalizeUrl,
   parseUserUrl,
   stripWww,
+  urlExtension,
   validateProviderUrl,
 } from './security/url.js';
 import { TtlCache } from './util/cache.js';
@@ -109,10 +114,12 @@ export interface ResolverDependencies {
       proxy?: string;
       useExtractors?: string;
       maxEntries?: number;
+      headers?: FetchHeaders;
     },
   ) => Promise<YtdlpInfo>;
   readonly egress?: EgressGuard;
   readonly denylist?: Denylist;
+  readonly browserLauncher?: BrowserLauncher;
 }
 
 const RESOLVE_CACHE_MAX_BYTES = 24 * 1024 * 1024;
@@ -137,6 +144,7 @@ export class MediaResolver {
   readonly denylist: Denylist;
 
   private readonly probeImpl: NonNullable<ResolverDependencies['probe']>;
+  private readonly browserLauncher: BrowserLauncher | undefined;
   private readonly cache = new TtlCache<ExtractionOutcome>(200, 5 * 60_000, {
     maxBytes: RESOLVE_CACHE_MAX_BYTES,
     sizeOf: estimateOutcomeBytes,
@@ -145,6 +153,7 @@ export class MediaResolver {
 
   constructor(deps: ResolverDependencies) {
     this.config = deps.config;
+    this.browserLauncher = deps.browserLauncher;
     this.importHosts = deps.importHosts ?? INSTAGRAM_MEDIA_HOSTS;
     this.logger =
       deps.logger ??
@@ -209,6 +218,7 @@ export class MediaResolver {
           ...(options.extractorArgs?.length ? { extractorArgs: options.extractorArgs } : {}),
           ...(options.useExtractors ? { useExtractors: options.useExtractors } : {}),
           ...(options.maxEntries !== undefined ? { maxEntries: options.maxEntries } : {}),
+          ...(options.headers ? { headers: options.headers } : {}),
           ...(proxy ? { proxy } : {}),
           ...(options.signal ? { signal: options.signal } : {}),
         });
@@ -673,17 +683,39 @@ export class MediaResolver {
         : undefined;
       const plans: DownloadPlan[] = [];
       for (const plan of item.plans) {
+        const safeHeaders = sanitizeFetchHeaders(plan.fetch.headers, urlCheckOptions);
         if (plan.fetch.via === 'direct') {
           const validDirect = validateProviderUrl(plan.fetch.url, urlCheckOptions);
           if (!validDirect) continue;
-          plans.push({ ...plan, fetch: { via: 'direct', url: validDirect } });
+          plans.push({
+            ...plan,
+            fetch: {
+              via: 'direct',
+              url: validDirect,
+              ...(safeHeaders ? { headers: safeHeaders } : {}),
+            },
+          });
         } else {
+          const { headers: _droppedHeaders, ...restYtdlp } = plan.fetch;
           if (plan.fetch.target !== undefined) {
             const validTarget = validateProviderUrl(plan.fetch.target, urlCheckOptions);
             if (!validTarget) continue;
-            plans.push({ ...plan, fetch: { ...plan.fetch, target: validTarget } });
+            plans.push({
+              ...plan,
+              fetch: {
+                ...restYtdlp,
+                target: validTarget,
+                ...(safeHeaders ? { headers: safeHeaders } : {}),
+              },
+            });
           } else {
-            plans.push(plan);
+            plans.push({
+              ...plan,
+              fetch: {
+                ...restYtdlp,
+                ...(safeHeaders ? { headers: safeHeaders } : {}),
+              },
+            });
           }
         }
       }
@@ -737,10 +769,46 @@ export class MediaResolver {
         return info;
       },
     };
-    const media = await provider.resolve(
-      canonical,
-      options.allowDegraded ? { ...context, allowDegraded: true } : context,
-    );
+    const effectiveContext = options.allowDegraded ? { ...context, allowDegraded: true } : context;
+    const media = await provider.resolve(canonical, effectiveContext);
+    if (providerId === 'direct') {
+      const ext = urlExtension(canonical);
+      const contentType =
+        typeof media.metadata?.contentType === 'string'
+          ? media.metadata.contentType.toLowerCase()
+          : '';
+      if (
+        ext === 'm3u8' ||
+        ext === 'mpd' ||
+        contentType.includes('mpegurl') ||
+        contentType.includes('dash+xml')
+      ) {
+        const firstPlan = media.items[0]?.plans[0];
+        const targetUrl =
+          firstPlan?.fetch.via === 'ytdlp' && firstPlan.fetch.target
+            ? firstPlan.fetch.target
+            : canonical.toString();
+        const { item, inspection } = await buildManifestItem(targetUrl, effectiveContext, 0, {
+          ...(ext ? { fallbackExtension: ext } : {}),
+          rethrowUnsupported: true,
+        });
+        const enriched: ResolvedMedia = {
+          ...media,
+          ...(inspection?.duration !== undefined ? { duration: inspection.duration } : {}),
+          items: [
+            {
+              ...item,
+              ...(media.items[0]?.title ? { title: media.items[0].title } : {}),
+            },
+          ],
+          metadata: {
+            ...media.metadata,
+            manifestKind: inspection?.kind ?? (ext === 'mpd' ? 'dash' : 'hls'),
+          },
+        };
+        return rawInfoJson ? { media: enriched, rawInfoJson } : enriched;
+      }
+    }
     return rawInfoJson ? { media, rawInfoJson } : media;
   }
 
@@ -765,6 +833,46 @@ export class MediaResolver {
       allowUrl,
       egressProxy: (target, upstreamProxy) => this.egressProxy(target, upstreamProxy),
       dispatcher: this.dispatcher,
+      resolveEmbedded: async (embeddedUrl) => {
+        const checked = allowUrl(embeddedUrl);
+        if (!this.config.allowPrivateAddresses) {
+          await this.egress.assertPublicDestination(checked);
+        }
+        const detected = this.registry.detect(checked);
+        if (!detected || detected.id === 'generic' || detected.id === 'direct') {
+          return undefined;
+        }
+        const normalized = normalizeUrl(normalizeForProvider(detected, checked));
+        if (this.isBlocked(normalized)) {
+          throw seraError('UNSUPPORTED_SOURCE', { detail: 'Host or URL is blocked' });
+        }
+        if (!this.config.allowPrivateAddresses && normalized.hostname !== checked.hostname) {
+          await this.egress.assertPublicDestination(normalized);
+        }
+        const outcome = await this.route(normalized, detected.id, signal);
+        return outcome.media;
+      },
+      sniffPage: async (targetUrl) => {
+        if (!this.config.browserSniff.enabled) {
+          return { drmProtected: false, media: [], embeds: [], unavailableReason: 'disabled' };
+        }
+        const upstream = this.config.proxyFor('generic');
+        const proxyUrl = await this.egressProxy(targetUrl, upstream);
+        return sniffPageMedia(targetUrl, {
+          proxyUrl,
+          enabled: this.config.browserSniff.enabled,
+          ...(this.config.browserSniff.executablePath
+            ? { executablePath: this.config.browserSniff.executablePath }
+            : {}),
+          timeoutMs: this.config.browserSniff.timeoutMs,
+          maxConcurrent: this.config.browserSniff.maxConcurrent,
+          noSandbox: this.config.browserSniff.noSandbox,
+          allowPrivateAddresses: this.config.allowPrivateAddresses,
+          allowUrl,
+          ...(this.browserLauncher ? { launcher: this.browserLauncher } : {}),
+          ...(signal ? { signal } : {}),
+        });
+      },
       probe: (url, options) => this.probeImpl(url, { ...options, ...(signal ? { signal } : {}) }),
       fetchText: async (url, maxBytes, options) => {
         const response = await safeFetch(url, {

@@ -1,6 +1,7 @@
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { seraError, SeraError } from '../errors.js';
+import { sanitizeFetchHeaders, type FetchHeaders } from '../providers/types.js';
 import { confineToHttp } from '../security/egress.js';
 import { scrubCredentials } from '../security/url.js';
 import { run } from '../util/spawn.js';
@@ -18,6 +19,7 @@ export interface YtdlpOptions {
   readonly signal?: AbortSignal;
   readonly extractorArgs?: readonly string[];
   readonly useExtractors?: string;
+  readonly headers?: FetchHeaders;
 }
 
 export interface DownloadRequest extends YtdlpOptions {
@@ -128,6 +130,16 @@ function ytdlpEnv(options: YtdlpOptions): NodeJS.ProcessEnv | undefined {
   return value ? { NO_PROXY: value, no_proxy: value } : undefined;
 }
 
+export function headerArgs(headers: FetchHeaders | undefined): string[] {
+  const safe = sanitizeFetchHeaders(headers, { allowPrivateAddresses: true });
+  if (!safe) return [];
+  const args: string[] = [];
+  if (safe.referer) args.push('--referer', safe.referer);
+  if (safe.origin) args.push('--add-header', `Origin:${safe.origin}`);
+  if (safe.userAgent) args.push('--user-agent', safe.userAgent);
+  return args;
+}
+
 function baseArgs(options: YtdlpOptions): string[] {
   const args = [
     '--ignore-config',
@@ -149,6 +161,7 @@ function baseArgs(options: YtdlpOptions): string[] {
   for (const extractorArg of options.extractorArgs ?? []) {
     args.push('--extractor-args', extractorArg);
   }
+  args.push(...headerArgs(options.headers));
   const useExtractors = options.useExtractors ?? 'default,-generic';
   args.push('--use-extractors', useExtractors);
   return args;
