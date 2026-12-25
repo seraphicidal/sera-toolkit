@@ -265,21 +265,23 @@ export class JobService {
     return updated ? toPublicJob(updated) : undefined;
   }
 
-  private async abortAndWait(id: string): Promise<boolean> {
+  private async abortAndWait(
+    id: string,
+  ): Promise<{ readonly settled: boolean; readonly updated: JobRecord | undefined }> {
     const active = this.inFlight.get(id);
     active?.controller.abort();
-    await this.deps.backend.patch(id, {
+    const updated = await this.deps.backend.patch(id, {
       state: 'cancelled',
       step: 'Cancelled',
       error: seraError('CANCELLED').toJobError(),
     });
-    if (this.deps.activity) {
+    if (this.deps.activity && updated?.state === 'cancelled') {
       void this.deps.activity.patch(id, {
         status: 'cancelled',
         updatedAt: Date.now(),
       });
     }
-    if (!active) return true;
+    if (!active) return { settled: true, updated };
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([
@@ -297,7 +299,7 @@ export class JobService {
         void this.deps.workspaces.destroy(id).catch(() => undefined);
       });
     }
-    return settled;
+    return { settled, updated };
   }
 
   async cancel(id: string, clientKey?: string | readonly string[]): Promise<boolean> {
@@ -310,7 +312,8 @@ export class JobService {
       return false;
     }
 
-    const settled = await this.abortAndWait(id);
+    const { settled, updated } = await this.abortAndWait(id);
+    if (updated?.state === 'ready') return false;
     if (settled) {
       await this.deps.workspaces.destroy(id);
     }
@@ -327,7 +330,18 @@ export class JobService {
       isTerminalJobState(record.state);
     let settled = true;
     if (!isTerminalJobState(record.state)) {
-      settled = await this.abortAndWait(id);
+      const result = await this.abortAndWait(id);
+      settled = result.settled;
+      if (result.updated?.state === 'ready') {
+        await this.deps.backend.patch(id, {
+          state: 'expired',
+          step: 'Expired',
+        });
+        if (settled) {
+          await this.deps.workspaces.destroy(id);
+        }
+        return true;
+      }
     } else if (record.state === 'ready') {
       await this.deps.backend.patch(id, {
         state: 'expired',

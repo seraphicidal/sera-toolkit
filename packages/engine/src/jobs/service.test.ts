@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../config.js';
@@ -10,7 +10,7 @@ import { MemoryJobBackend } from '../queue/memory.js';
 import { WorkspaceManager } from '../storage/workspace.js';
 import { lowerQualityAlternatives } from './runner.js';
 import type { DownloadPlan, ResolvedItem } from '../providers/types.js';
-import type { JobRecord } from '../queue/types.js';
+import type { JobBackend, JobRecord } from '../queue/types.js';
 import { seraError } from '../errors.js';
 import type { MediaResolver } from '../resolver.js';
 import type { UsageCounter } from '../usage/counts.js';
@@ -596,6 +596,99 @@ describe('JobService timeout and cancellation', () => {
     } finally {
       releaseRunner?.();
       await backend.close();
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it('expires and destroys a job that transitions to ready during Redis-mode delete', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sera-srv-delete-race-'));
+    try {
+      const config = loadConfig({
+        NODE_ENV: 'test',
+        LOG_LEVEL: 'silent',
+        SERA_SECRET: 'srv-delete-race-secret',
+        SERA_DATA_DIR: dir,
+      });
+      const workspaces = new WorkspaceManager(dir, 3600, silentLogger());
+      const now = new Date().toISOString();
+      const id = '9'.repeat(32);
+      let current: JobRecord = {
+        id,
+        state: 'finalizing',
+        step: 'Finalizing',
+        progress: { percent: 95 },
+        provider: 'youtube',
+        createdAt: now,
+        updatedAt: now,
+        spec: {
+          jobId: id,
+          provider: 'youtube',
+          url: 'https://youtube.com/watch?v=race',
+          selections: [{ itemIndex: 0, planKey: '1080p' }],
+          packaging: 'auto',
+        },
+        clientKey: 'client-redis-race',
+      };
+      let firstGet = true;
+      const patchStates: (JobRecord['state'] | undefined)[] = [];
+      const redisLikeBackend: JobBackend = {
+        driver: 'redis',
+        submit: async () => undefined,
+        get: async (lookupId) => {
+          if (lookupId !== id) return undefined;
+          const snapshot = current;
+          if (firstGet) {
+            firstGet = false;
+            current = {
+              ...current,
+              state: 'ready',
+              step: 'Ready',
+              progress: { percent: 100 },
+            };
+          }
+          return snapshot;
+        },
+        patch: async (lookupId, patch) => {
+          if (lookupId !== id) return undefined;
+          patchStates.push(patch.state);
+          if (patch.state === 'expired' && current.state !== 'ready') return current;
+          const allowingExpiration = current.state === 'ready' && patch.state === 'expired';
+          if (
+            (current.state === 'ready' ||
+              current.state === 'failed' ||
+              current.state === 'cancelled' ||
+              current.state === 'expired') &&
+            !allowingExpiration
+          ) {
+            return current;
+          }
+          current = { ...current, ...patch, updatedAt: new Date().toISOString() };
+          return current;
+        },
+        subscribe: () => () => undefined,
+        waitingCount: async () => 0,
+        activeCountFor: async () => 0,
+        startWorker: () => ({ close: async () => undefined }),
+        close: async () => undefined,
+      };
+
+      const service = new JobService({
+        config,
+        logger: silentLogger(),
+        resolver: {} as unknown as MediaResolver,
+        workspaces,
+        backend: redisLikeBackend,
+      });
+
+      const ws = await workspaces.create(id);
+      await writeFile(ws.outputPath('video.mp4'), Buffer.from('media'));
+
+      const deleted = await service.delete(id, 'client-redis-race');
+      expect(deleted).toBe(true);
+      expect(patchStates).toEqual(['cancelled', 'expired']);
+      expect(current.state).toBe('expired');
+      await expect(stat(join(dir, id))).rejects.toThrow();
+    } finally {
       await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
   });
