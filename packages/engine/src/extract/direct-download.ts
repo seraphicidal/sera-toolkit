@@ -4,6 +4,7 @@ import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import type { Dispatcher } from 'undici';
 import { seraError, SeraError } from '../errors.js';
+import { sanitizeFetchHeaders, toRequestHeaders, type FetchHeaders } from '../providers/types.js';
 import { discard, header, safeOpen } from '../security/http.js';
 
 export interface DirectDownloadRequest {
@@ -14,6 +15,8 @@ export interface DirectDownloadRequest {
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
   readonly allowUrl?: (url: URL) => boolean;
+  readonly allowPrivateAddresses?: boolean;
+  readonly headers?: FetchHeaders;
   readonly onProgress?: (progress: {
     bytesDownloaded: number;
     bytesTotal?: number;
@@ -33,10 +36,29 @@ const PROGRESS_INTERVAL_MS = 250;
 export async function downloadDirect(
   request: DirectDownloadRequest,
 ): Promise<DirectDownloadResult> {
+  const safeHeaders = sanitizeFetchHeaders(request.headers, {
+    allowPrivateAddresses: request.allowPrivateAddresses ?? true,
+    ...(request.allowUrl
+      ? {
+          allowUrl: (candidate: string | URL) => {
+            const parsed = typeof candidate === 'string' ? new URL(candidate) : candidate;
+            if (!request.allowUrl!(parsed)) {
+              throw seraError('BLOCKED_ADDRESS', { detail: 'header url is not allowed' });
+            }
+            return parsed;
+          },
+        }
+      : {}),
+  });
+  const requestHeaders = toRequestHeaders(safeHeaders);
   const opened = await safeOpen(new URL(request.url), {
     dispatcher: request.dispatcher,
     timeoutMs: request.timeoutMs,
     ...(request.allowUrl ? { allowUrl: request.allowUrl } : {}),
+    ...(request.allowPrivateAddresses !== undefined
+      ? { allowPrivateAddresses: request.allowPrivateAddresses }
+      : {}),
+    ...(requestHeaders ? { headers: requestHeaders } : {}),
     ...(request.signal ? { signal: request.signal } : {}),
   });
 

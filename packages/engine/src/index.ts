@@ -18,9 +18,12 @@ export {
   extractGoogleDriveConfirmUrl,
   extractMediaFireDirectUrl,
   planKey,
+  sanitizeFetchHeaders,
+  toRequestHeaders,
   type MediaProvider,
   type ProviderContext,
   type DownloadPlan,
+  type FetchHeaders,
   type FetchPlan,
   type ResolvedItem,
   type ResolvedMedia,
@@ -134,6 +137,7 @@ export {
 export {
   dumpInfo,
   download,
+  headerArgs,
   classifyYtdlpFailure,
   assertNotDrmProtected,
   version as ytdlpVersion,
@@ -145,7 +149,55 @@ export {
   type GalleryDlOptions,
 } from './extract/gallerydl.js';
 export { downloadDirect } from './extract/direct-download.js';
-export { discoverMedia, type PageMedia, type DiscoveredMedia } from './extract/html.js';
+export {
+  findBrowserExecutable,
+  buildChromiumArgs,
+  sniffPageMedia,
+  type BrowserLauncher,
+  type BrowserLaunchRequest,
+  type BrowserMediaFormat,
+  type BrowserRequestHeaders,
+  type BrowserSession,
+  type BrowserSniffedEmbed,
+  type BrowserSniffedMedia,
+  type BrowserSniffOptions,
+  type BrowserSniffResult,
+  type BuildChromiumArgsOptions,
+  type CdpClient,
+  type FindBrowserOptions,
+} from './extract/browser.js';
+export {
+  discoverMedia,
+  type PageMedia,
+  type DiscoveredMedia,
+  type DiscoveredMediaSource,
+  type DiscoveredEmbed,
+  type DiscoveredEmbedSource,
+  type DiscoveredHeaders,
+} from './extract/html.js';
+export {
+  classifyEmbedUrl,
+  parseOembedJson,
+  resolveEmbeddedMedia,
+  type DelegatedEmbed,
+  type EmbedClassification,
+  type EmbedFetchText,
+  type ParsedOembed,
+  type ResolvedEmbedMedia,
+  type ResolveEmbedsOptions,
+} from './extract/embeds.js';
+export {
+  parseHlsManifest,
+  parseDashManifest,
+  inspectManifest,
+  type InspectManifestOptions,
+  type ManifestAudioTrack,
+  type ManifestFetchText,
+  type ManifestInspection,
+  type ManifestKind,
+  type ManifestSubtitleTrack,
+  type ManifestVariant,
+} from './extract/manifests.js';
 export type { YtdlpInfo, YtdlpFormat } from './extract/ytdlp-types.js';
 
 export { kindOf } from './normalize/plans.js';

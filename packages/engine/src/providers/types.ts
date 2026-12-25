@@ -11,7 +11,88 @@ import type { Dispatcher } from 'undici';
 import type { EngineConfig } from '../config.js';
 import type { Logger } from '../logging.js';
 import type { OpenResponse } from '../security/http.js';
+import { validateProviderUrl, type ProviderUrlValidationOptions } from '../security/url.js';
+import type { BrowserSniffResult } from '../extract/browser.js';
 import type { YtdlpInfo } from '../extract/ytdlp-types.js';
+
+export interface FetchHeaders {
+  readonly referer?: string;
+  readonly origin?: string;
+  readonly userAgent?: string;
+}
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const PRINTABLE_ASCII_RE = /^[\x20-\x7e]{1,512}$/;
+
+export function sanitizeFetchHeaders(
+  raw: unknown,
+  options: ProviderUrlValidationOptions = {},
+): FetchHeaders | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const candidate = raw as Record<string, unknown>;
+
+  let referer: string | undefined;
+  if (typeof candidate.referer === 'string') {
+    const trimmed = candidate.referer.trim();
+    if (trimmed && trimmed.length <= 2048 && !CONTROL_CHAR_RE.test(trimmed)) {
+      const valid = validateProviderUrl(trimmed, options);
+      if (valid) {
+        try {
+          const parsed = new URL(valid);
+          parsed.hash = '';
+          referer = parsed.toString();
+        } catch {}
+      }
+    }
+  }
+
+  let origin: string | undefined;
+  if (typeof candidate.origin === 'string') {
+    const trimmed = candidate.origin.trim();
+    if (trimmed && trimmed.length <= 512 && !CONTROL_CHAR_RE.test(trimmed)) {
+      const valid = validateProviderUrl(trimmed, options);
+      if (valid) {
+        try {
+          const parsed = new URL(valid);
+          if (parsed.origin && parsed.origin !== 'null') {
+            origin = parsed.origin;
+          }
+        } catch {}
+      }
+    }
+  }
+
+  let userAgent: string | undefined;
+  if (typeof candidate.userAgent === 'string') {
+    const trimmed = candidate.userAgent.trim();
+    if (
+      trimmed &&
+      PRINTABLE_ASCII_RE.test(trimmed) &&
+      !CONTROL_CHAR_RE.test(trimmed) &&
+      !trimmed.startsWith('-')
+    ) {
+      userAgent = trimmed;
+    }
+  }
+
+  if (!referer && !origin && !userAgent) return undefined;
+  return {
+    ...(referer ? { referer } : {}),
+    ...(origin ? { origin } : {}),
+    ...(userAgent ? { userAgent } : {}),
+  };
+}
+
+export function toRequestHeaders(
+  headers: FetchHeaders | undefined,
+): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  const out: Record<string, string> = {};
+  if (headers.referer) out.referer = headers.referer;
+  if (headers.origin) out.origin = headers.origin;
+  if (headers.userAgent) out['user-agent'] = headers.userAgent;
+  return Object.keys(out).length ? out : undefined;
+}
 
 export interface MediaProvider {
   readonly id: string;
@@ -47,6 +128,7 @@ export interface ProviderContext {
       readonly proxy?: string;
       readonly useExtractors?: string;
       readonly maxEntries?: number;
+      readonly headers?: FetchHeaders;
     },
   ) => Promise<YtdlpInfo>;
   readonly fetchText: (
@@ -73,6 +155,11 @@ export interface ProviderContext {
   readonly allowUrl?: (url: string | URL) => URL;
   readonly egressProxy?: (target: URL | string, upstreamProxy?: string) => Promise<string>;
   readonly dispatcher?: Dispatcher;
+  readonly resolveEmbedded?: (
+    url: URL,
+    options?: { readonly referer?: string },
+  ) => Promise<ResolvedMedia | undefined>;
+  readonly sniffPage?: (url: URL) => Promise<BrowserSniffResult>;
 }
 
 export type FetchPlan =
@@ -85,10 +172,12 @@ export type FetchPlan =
       readonly extractorArgs?: readonly string[];
       readonly target?: string;
       readonly useExtractors?: string;
+      readonly headers?: FetchHeaders;
     }
   | {
       readonly via: 'direct';
       readonly url: string;
+      readonly headers?: FetchHeaders;
     };
 
 export interface DownloadPlan {

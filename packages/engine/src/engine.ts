@@ -9,6 +9,7 @@ import type {
 import type { Dispatcher } from 'undici';
 import { ConfigError, loadConfig, VERSION, type EngineConfig } from './config.js';
 import { ffmpegVersion } from './convert/ffmpeg.js';
+import type { BrowserLauncher } from './extract/browser.js';
 import {
   ExtractionNodeRegistry,
   isWildcardProviders,
@@ -44,6 +45,7 @@ export interface EngineOptions {
   readonly activity?: TaskActivityStore;
   readonly geoIp?: GeoIpResolver;
   readonly denylist?: Denylist;
+  readonly browserLauncher?: BrowserLauncher;
 }
 
 export class SeraEngine {
@@ -167,6 +169,7 @@ export class SeraEngine {
       ...(options.dispatcher ? { dispatcher: options.dispatcher } : {}),
       ...(options.probe ? { probe: options.probe } : {}),
       ...(options.importHosts ? { importHosts: options.importHosts } : {}),
+      ...(options.browserLauncher ? { browserLauncher: options.browserLauncher } : {}),
     });
     const workspaces = new WorkspaceManager(config.dataDir, config.retentionSeconds, logger);
     const backend = options.backend ?? (await createBackend(config, logger));

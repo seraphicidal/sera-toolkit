@@ -1,11 +1,18 @@
-import type { MediaInfoType, ProviderCapabilities } from '@sera/contracts/types';
+import type { MediaInfoType, MediaKind, ProviderCapabilities } from '@sera/contracts/types';
 import { subtitleTracks } from './subtitles.js';
 import { declare } from './capabilities.js';
 import { seraError } from '../errors.js';
 import { assertNotDrmProtected } from '../extract/ytdlp.js';
 import type { YtdlpInfo, YtdlpThumbnail } from '../extract/ytdlp-types.js';
 import { num, str } from '../extract/ytdlp-types.js';
-import { entryFormats, normalizeContainer, toUsableFormats } from '../normalize/formats.js';
+import {
+  AUDIO_EXTENSIONS,
+  entryFormats,
+  IMAGE_EXTENSIONS,
+  normalizeContainer,
+  toUsableFormats,
+  type UsableFormat,
+} from '../normalize/formats.js';
 import {
   buildAlternateContainerPlans,
   buildAudioPlans,
@@ -22,13 +29,15 @@ import {
   validateProviderUrl,
   type ProviderUrlValidationOptions,
 } from '../security/url.js';
-import { truncate } from '../util/format.js';
-import type {
-  DownloadPlan,
-  MediaProvider,
-  ProviderContext,
-  ResolvedItem,
-  ResolvedMedia,
+import { truncate, qualityLabel } from '../util/format.js';
+import {
+  sanitizeFetchHeaders,
+  type DownloadPlan,
+  type FetchHeaders,
+  type MediaProvider,
+  type ProviderContext,
+  type ResolvedItem,
+  type ResolvedMedia,
 } from './types.js';
 
 export abstract class YtdlpProvider implements MediaProvider {
@@ -60,6 +69,10 @@ export abstract class YtdlpProvider implements MediaProvider {
   }
 
   protected useExtractors(_url: URL, _context: ProviderContext): string | undefined {
+    return undefined;
+  }
+
+  protected requestHeaders(_url: URL, _context: ProviderContext): FetchHeaders | undefined {
     return undefined;
   }
 
@@ -98,21 +111,36 @@ export abstract class YtdlpProvider implements MediaProvider {
       : outcome.media;
   }
 
-  protected async runExtractor(url: URL, context: ProviderContext): Promise<ResolvedMedia> {
+  protected async runExtractor(
+    url: URL,
+    context: ProviderContext,
+    headers?: FetchHeaders,
+  ): Promise<ResolvedMedia> {
     const proxy = context.config.proxyFor(this.id);
     const useExtractors = this.useExtractors(url, context);
+    const effectiveHeaders = sanitizeFetchHeaders(headers ?? this.requestHeaders(url, context), {
+      allowPrivateAddresses: context.config.allowPrivateAddresses,
+      blockedHosts: context.config.blockedHosts,
+      ...(context.allowUrl ? { allowUrl: context.allowUrl } : {}),
+    });
     const info = await context.probe(url.toString(), {
       playlist: this.wantsPlaylist(url),
       extractorArgs: this.probeExtractorArgs(url, context),
       timeoutMs: context.config.resolveTimeoutMsFor(this.id),
       maxEntries: context.config.maxItemsPerJob,
       ...(useExtractors ? { useExtractors } : {}),
+      ...(effectiveHeaders ? { headers: effectiveHeaders } : {}),
       ...(proxy ? { proxy } : {}),
     });
-    return this.toResolvedMedia(info, url, context);
+    return this.toResolvedMedia(info, url, context, effectiveHeaders);
   }
 
-  protected toResolvedMedia(info: YtdlpInfo, url: URL, context: ProviderContext): ResolvedMedia {
+  protected toResolvedMedia(
+    info: YtdlpInfo,
+    url: URL,
+    context: ProviderContext,
+    headers?: FetchHeaders,
+  ): ResolvedMedia {
     assertNotDrmProtected(info);
     const planOptions: PlanBuildOptions = {
       maxFilesizeBytes: context.config.maxFilesizeBytes,
@@ -134,7 +162,11 @@ export abstract class YtdlpProvider implements MediaProvider {
 
     const args = this.extractorArgs(url, context);
     const useExtractorsVal = this.useExtractors(url, context);
-    if (args.length || useExtractorsVal) {
+    const effectiveHeaders = sanitizeFetchHeaders(
+      headers ?? this.requestHeaders(url, context),
+      urlValidation,
+    );
+    if (args.length || useExtractorsVal || effectiveHeaders) {
       for (const [index, item] of items.entries()) {
         items[index] = {
           ...item,
@@ -146,9 +178,18 @@ export abstract class YtdlpProvider implements MediaProvider {
                     ...plan.fetch,
                     ...(args.length ? { extractorArgs: args } : {}),
                     ...(useExtractorsVal ? { useExtractors: useExtractorsVal } : {}),
+                    ...(effectiveHeaders ? { headers: effectiveHeaders } : {}),
                   },
                 }
-              : plan,
+              : effectiveHeaders
+                ? {
+                    ...plan,
+                    fetch: {
+                      ...plan.fetch,
+                      headers: effectiveHeaders,
+                    },
+                  }
+                : plan,
           ),
         };
       }
@@ -213,7 +254,9 @@ export abstract class YtdlpProvider implements MediaProvider {
       const videoPlans = buildVideoPlans(formats, duration, planOptions);
       plans.push(...buildGifPlans(true, videoPlans, duration, planOptions));
     } else if (kind === 'video') {
-      const videoPlans = buildVideoPlans(formats, duration, planOptions);
+      const videoPlans = buildVideoPlans(formats, duration, planOptions).map((plan) =>
+        remuxNonStandardVideo(plan, formats),
+      );
       plans.push(...videoPlans);
       plans.push(...buildAlternateContainerPlans(videoPlans[0]));
       plans.push(...buildAudioPlans(formats, duration, planOptions));
@@ -226,7 +269,13 @@ export abstract class YtdlpProvider implements MediaProvider {
       plans.push(...buildAudioPlans(formats, duration, planOptions));
     }
 
+    if (!plans.length) {
+      plans.push(...buildFallbackPlans(entry, kind, urlValidation));
+    }
+
     if (!plans.length) return undefined;
+
+    const effectiveKind = kind === 'unknown' ? (plans[0]?.kind ?? 'video') : kind;
 
     const width = num(entry.width) ?? plans.find((p) => p.width)?.width;
     const height = num(entry.height) ?? plans.find((p) => p.height)?.height;
@@ -236,7 +285,8 @@ export abstract class YtdlpProvider implements MediaProvider {
       : plans[0]?.container;
     const thumbnailUrl = validateProviderUrl(pickThumbnail(entry), urlValidation);
     const thumbnailFallbackUrl = validateProviderUrl(str(entry.thumbnail), urlValidation);
-    const subtitles = kind === 'video' || kind === 'audio' ? subtitleTracks(entry) : [];
+    const subtitles =
+      effectiveKind === 'video' || effectiveKind === 'audio' ? subtitleTracks(entry) : [];
     const title = str(entry.title);
     const filesize = num(entry.filesize) ?? num(entry.filesize_approx);
     const sourceId = str(entry.id);
@@ -256,7 +306,7 @@ export abstract class YtdlpProvider implements MediaProvider {
     return {
       ...(sourceId ? { sourceId } : {}),
       index: resolvedIndex,
-      kind,
+      kind: effectiveKind,
       ...(title ? { title } : {}),
       ...(thumbnailUrl ? { thumbnailUrl } : {}),
       ...(thumbnailFallbackUrl && thumbnailFallbackUrl !== thumbnailUrl
@@ -283,6 +333,157 @@ export abstract class YtdlpProvider implements MediaProvider {
     } catch {}
     return decoded.replace(/[-_]+/g, ' ');
   }
+}
+
+const STANDARD_VIDEO_EXTS = new Set(['mp4', 'webm', 'mov']);
+const SUPPORTED_FALLBACK_PROTOCOLS = new Set([
+  'https',
+  'http',
+  'm3u8',
+  'm3u8_native',
+  'http_dash_segments',
+]);
+const FALLBACK_VIDEO_EXTS = new Set([
+  'mp4',
+  'm4v',
+  'mov',
+  'webm',
+  'mkv',
+  'avi',
+  'flv',
+  'ts',
+  'mpeg',
+  'mpg',
+  '3gp',
+  'm3u8',
+  'mpd',
+  'unknown_video',
+]);
+
+function remuxNonStandardVideo(plan: DownloadPlan, formats: readonly UsableFormat[]): DownloadPlan {
+  if (plan.kind !== 'video' || plan.fetch.via !== 'ytdlp') return plan;
+  const fetch = plan.fetch;
+  if (fetch.merge || fetch.remux) return plan;
+  const matched = formats.find((format) => format.id === fetch.selector);
+  if (!matched) return plan;
+  const ext = matched.ext.toLowerCase();
+  if (!ext || STANDARD_VIDEO_EXTS.has(ext)) return plan;
+  return {
+    ...plan,
+    fetch: {
+      ...fetch,
+      remux: plan.container,
+    },
+  };
+}
+
+function buildFallbackPlans(
+  entry: YtdlpInfo,
+  kind: MediaKind,
+  urlValidation: ProviderUrlValidationOptions,
+): DownloadPlan[] {
+  const rawFormats = (entry.formats ?? []).filter((format) => {
+    const ext = (str(format.ext) ?? '').toLowerCase();
+    const protocol = (str(format.protocol) ?? 'https').toLowerCase();
+    const note = (str(format.format_note) ?? '').toLowerCase();
+    if (ext === 'mhtml' || protocol === 'mhtml' || note.includes('storyboard')) return false;
+    if (IMAGE_EXTENSIONS.has(ext) && !str(format.vcodec) && !str(format.acodec)) return false;
+    return (
+      SUPPORTED_FALLBACK_PROTOCOLS.has(protocol) &&
+      Boolean(str(format.format_id) ?? str(format.url))
+    );
+  });
+
+  const validDirectUrl = validateProviderUrl(str(entry.url), urlValidation);
+  const rawExt = (str(entry.ext) ?? '').toLowerCase();
+  const hasPlayableEntryUrl =
+    Boolean(validDirectUrl) &&
+    (kind === 'video' ||
+      kind === 'audio' ||
+      FALLBACK_VIDEO_EXTS.has(rawExt) ||
+      AUDIO_EXTENSIONS.has(rawExt));
+
+  if (!rawFormats.length && !hasPlayableEntryUrl) return [];
+
+  const allAudioOnly =
+    kind === 'audio' ||
+    (rawFormats.length > 0 &&
+      rawFormats.every((format) => {
+        const vcodec = typeof format.vcodec === 'string' ? format.vcodec.trim().toLowerCase() : '';
+        const ext = (str(format.ext) ?? '').toLowerCase();
+        return vcodec === 'none' || AUDIO_EXTENSIONS.has(ext);
+      })) ||
+    (!rawFormats.length && AUDIO_EXTENSIONS.has(rawExt));
+
+  if (allAudioOnly) {
+    return [
+      {
+        kind: 'audio',
+        container: 'mp3',
+        label: 'MP3',
+        detail: '320 kbps · extracted',
+        audioBitrateKbps: 320,
+        requiresConversion: true,
+        recommended: true,
+        fetch: {
+          via: 'ytdlp',
+          selector: 'bestaudio/best',
+          audio: { format: 'mp3', quality: '320K' },
+        },
+      },
+      {
+        kind: 'audio',
+        container: 'm4a',
+        label: 'M4A',
+        detail: '256 kbps · extracted',
+        audioBitrateKbps: 256,
+        requiresConversion: true,
+        recommended: false,
+        fetch: {
+          via: 'ytdlp',
+          selector: 'bestaudio[acodec^=mp4a]/bestaudio/best',
+          audio: { format: 'm4a', quality: '256K' },
+        },
+      },
+    ];
+  }
+
+  const width = num(entry.width);
+  const height = num(entry.height);
+  const needsRemux = Boolean(rawExt && !STANDARD_VIDEO_EXTS.has(rawExt));
+
+  return [
+    {
+      kind: 'video',
+      container: 'mp4',
+      label: qualityLabel(height, width),
+      detail: 'MP4',
+      ...(width ? { width } : {}),
+      ...(height ? { height } : {}),
+      requiresConversion: false,
+      recommended: true,
+      fetch: {
+        via: 'ytdlp',
+        selector: 'bestvideo+bestaudio/best',
+        merge: 'mp4',
+        ...(needsRemux ? { remux: 'mp4' } : {}),
+      },
+    },
+    {
+      kind: 'audio',
+      container: 'mp3',
+      label: 'MP3',
+      detail: '320 kbps · extracted',
+      audioBitrateKbps: 320,
+      requiresConversion: true,
+      recommended: true,
+      fetch: {
+        via: 'ytdlp',
+        selector: 'bestaudio/best',
+        audio: { format: 'mp3', quality: '320K' },
+      },
+    },
+  ];
 }
 
 export function collectEntries(info: YtdlpInfo): YtdlpInfo[] {

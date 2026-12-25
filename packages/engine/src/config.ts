@@ -25,6 +25,17 @@ const trustedEdgeValue = z
   })
   .pipe(z.enum(['none', 'cloudflare', 'vercel']));
 
+const optionalBooleanish = z
+  .union([z.boolean(), z.string()])
+  .optional()
+  .transform((v): boolean | undefined => {
+    if (v === undefined) return undefined;
+    if (typeof v === 'boolean') return v;
+    const trimmed = v.trim().toLowerCase();
+    if (!trimmed) return undefined;
+    return ['1', 'true', 'yes', 'on'].includes(trimmed);
+  });
+
 const trustProxyValue = z
   .union([z.boolean(), z.number(), z.string()])
   .default(false)
@@ -131,6 +142,12 @@ const envSchema = z.object({
   SERA_FFMPEG_PATH: z.string().default(''),
   SERA_FFPROBE_PATH: z.string().default(''),
 
+  SERA_BROWSER_SNIFF: optionalBooleanish,
+  SERA_BROWSER_PATH: z.string().default(''),
+  SERA_BROWSER_TIMEOUT_SECONDS: z.coerce.number().int().min(3).max(60).default(15),
+  SERA_BROWSER_MAX_CONCURRENT: z.coerce.number().int().min(1).max(8).default(2),
+  SERA_BROWSER_NO_SANDBOX: booleanish.default(false),
+
   SERA_EXTRA_ALLOWED_HOSTS: csv,
   SERA_BLOCKED_HOSTS: csv,
   SERA_ENABLED_PROVIDERS: csv,
@@ -223,6 +240,15 @@ export interface EngineConfig {
   readonly ytdlpPath: string;
   readonly ffmpegPath: string;
   readonly ffprobePath: string;
+
+  readonly browserSniff: {
+    readonly enabled: boolean;
+    readonly executablePath: string;
+    readonly timeoutSeconds: number;
+    readonly timeoutMs: number;
+    readonly maxConcurrent: number;
+    readonly noSandbox: boolean;
+  };
 
   readonly extraAllowedHosts: readonly string[];
   readonly blockedHosts: readonly string[];
@@ -419,6 +445,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): EngineConfig {
     ytdlpPath: locateTool('yt-dlp', e.SERA_YTDLP_PATH),
     ffmpegPath: locateTool('ffmpeg', e.SERA_FFMPEG_PATH),
     ffprobePath: locateTool('ffprobe', e.SERA_FFPROBE_PATH),
+
+    browserSniff: {
+      enabled: e.SERA_BROWSER_SNIFF ?? false,
+      executablePath: e.SERA_BROWSER_PATH.trim(),
+      timeoutSeconds: e.SERA_BROWSER_TIMEOUT_SECONDS,
+      timeoutMs: e.SERA_BROWSER_TIMEOUT_SECONDS * 1000,
+      maxConcurrent: e.SERA_BROWSER_MAX_CONCURRENT,
+      noSandbox: e.SERA_BROWSER_NO_SANDBOX,
+    },
 
     extraAllowedHosts: e.SERA_EXTRA_ALLOWED_HOSTS,
     blockedHosts: e.SERA_BLOCKED_HOSTS,
