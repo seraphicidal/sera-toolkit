@@ -43,9 +43,10 @@ export interface BrowserSniffResult {
 }
 
 export interface CdpClient {
+  readonly pageSessionId?: string;
   send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
-  on(event: string, listener: (params: Record<string, unknown>) => void): void;
-  off(event: string, listener: (params: Record<string, unknown>) => void): void;
+  on(event: string, listener: (params: Record<string, unknown>, sessionId?: string) => void): void;
+  off(event: string, listener: (params: Record<string, unknown>, sessionId?: string) => void): void;
   close(): Promise<void>;
 }
 
@@ -1240,7 +1241,7 @@ async function terminateBrowserProcess(child: PipedChild): Promise<void> {
   child.stderr.destroy();
 }
 
-function waitForDevToolsWsUrl(
+export function waitForDevToolsWsUrl(
   child: PipedChild,
   timeoutMs: number,
   signal?: AbortSignal,
@@ -1254,6 +1255,7 @@ function waitForDevToolsWsUrl(
       settled = true;
       clearTimeout(timer);
       child.stderr.off('data', onStderr);
+      child.stderr.resume();
       child.off('error', onError);
       child.off('exit', onExit);
       signal?.removeEventListener('abort', onAbort);
@@ -1264,7 +1266,7 @@ function waitForDevToolsWsUrl(
     const onStderr = (chunk: Buffer) => {
       stderrBuffer = `${stderrBuffer}${chunk.toString('utf8')}`.slice(-8_192);
       const match =
-        /DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[^\s]+)/i.exec(
+        /DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[^\s]+)[\r\n]/i.exec(
           stderrBuffer,
         );
       if (match?.[1]) {
@@ -1474,7 +1476,12 @@ class WebSocketCdpConnection {
   }
 }
 
-async function launchChromiumSession(request: BrowserLaunchRequest): Promise<BrowserSession> {
+export async function launchChromiumSession(
+  request: BrowserLaunchRequest,
+): Promise<BrowserSession> {
+  if (request.signal?.aborted) {
+    throw seraError('CANCELLED');
+  }
   const child = spawn(request.executablePath, [...request.args], {
     shell: false,
     windowsHide: true,
@@ -1485,22 +1492,24 @@ async function launchChromiumSession(request: BrowserLaunchRequest): Promise<Bro
 
   let connection: WebSocketCdpConnection | undefined;
   let browserContextId: string | undefined;
-  let closed = false;
+  let closingPromise: Promise<void> | undefined;
 
-  const closeSession = async (): Promise<void> => {
-    if (closed) return;
-    closed = true;
-    if (connection) {
-      if (browserContextId) {
-        await connection
-          .send('Target.disposeBrowserContext', { browserContextId }, undefined, 1_000)
-          .catch(() => undefined);
+  const closeSession = (): Promise<void> => {
+    if (closingPromise) return closingPromise;
+    closingPromise = (async () => {
+      if (connection) {
+        if (browserContextId) {
+          await connection
+            .send('Target.disposeBrowserContext', { browserContextId }, undefined, 1_000)
+            .catch(() => undefined);
+        }
+        await connection.send('Browser.close', {}, undefined, 1_500).catch(() => undefined);
+        connection.close();
       }
-      await connection.send('Browser.close', {}, undefined, 1_500).catch(() => undefined);
-      connection.close();
-    }
-    await waitForExit(child, 500);
-    await terminateBrowserProcess(child);
+      await waitForExit(child, 500);
+      await terminateBrowserProcess(child);
+    })();
+    return closingPromise;
   };
 
   const onLaunchAbort = () => {
@@ -1513,6 +1522,10 @@ async function launchChromiumSession(request: BrowserLaunchRequest): Promise<Bro
     const remaining = () => Math.max(50, startDeadline - Date.now());
     const wsUrl = await waitForDevToolsWsUrl(child, remaining(), request.signal);
     connection = await WebSocketCdpConnection.connect(wsUrl, remaining(), request.signal);
+    if (closingPromise !== undefined) {
+      connection.close();
+      throw seraError('CANCELLED');
+    }
 
     try {
       const ctxRes = await connection.send(
@@ -1551,7 +1564,7 @@ async function launchChromiumSession(request: BrowserLaunchRequest): Promise<Bro
 
     const activeSessions = new Set<string>([pageSessionId]);
     const listenerWrappers = new Map<
-      (params: Record<string, unknown>) => void,
+      (params: Record<string, unknown>, sessionId?: string) => void,
       Map<string, (params: Record<string, unknown>, sessionId?: string) => void>
     >();
 
@@ -1588,6 +1601,7 @@ async function launchChromiumSession(request: BrowserLaunchRequest): Promise<Bro
 
     const conn = connection;
     const cdp: CdpClient = {
+      pageSessionId,
       send: (method, params) => conn.send(method, params, pageSessionId),
       on: (event, listener) => {
         let byEvent = listenerWrappers.get(listener);
@@ -1597,7 +1611,7 @@ async function launchChromiumSession(request: BrowserLaunchRequest): Promise<Bro
         }
         const wrapped = (params: Record<string, unknown>, sessionId?: string) => {
           if (sessionId === undefined || activeSessions.has(sessionId)) {
-            listener(params);
+            listener(params, sessionId);
           }
         };
         byEvent.set(event, wrapped);
@@ -1617,50 +1631,103 @@ async function launchChromiumSession(request: BrowserLaunchRequest): Promise<Bro
     return { cdp, close: closeSession };
   } catch (error) {
     request.signal?.removeEventListener('abort', onLaunchAbort);
+    if (closingPromise !== undefined && connection) {
+      connection.close();
+    }
     await closeSession();
     if (request.signal?.aborted) throw seraError('CANCELLED');
     throw error;
   }
 }
 
-async function raceWithTimeout<T>(
+interface AbortableSleep {
+  readonly promise: Promise<void>;
+  readonly cancel: () => void;
+}
+
+export async function raceWithTimeout<T>(
   promise: Promise<T>,
   ms: number,
   signal?: AbortSignal,
 ): Promise<{ readonly timedOut: false; readonly value: T } | { readonly timedOut: true }> {
+  if (signal?.aborted) {
+    void promise.catch(() => undefined);
+    throw seraError('CANCELLED');
+  }
   const safePromise = promise.then(
     (value) => ({ ok: true as const, value }),
     (error: unknown) => ({ ok: false as const, error }),
   );
-  const timerPromise = sleepAbortable(ms, signal).then(() => ({ timedOut: true as const }));
-  const outcome = await Promise.race([
-    safePromise.then((res) => ({ timedOut: false as const, res })),
-    timerPromise,
-  ]);
-  if (outcome.timedOut) {
-    return { timedOut: true };
+  const sleep = sleepAbortable(ms, signal);
+  const timerPromise = sleep.promise.then(() => ({ timedOut: true as const }));
+  try {
+    const outcome = await Promise.race([
+      safePromise.then((res) => ({ timedOut: false as const, res })),
+      timerPromise,
+    ]);
+    if (outcome.timedOut) {
+      return { timedOut: true };
+    }
+    if (!outcome.res.ok) {
+      throw outcome.res.error;
+    }
+    return { timedOut: false, value: outcome.res.value };
+  } finally {
+    sleep.cancel();
   }
-  if (!outcome.res.ok) {
-    throw outcome.res.error;
-  }
-  return { timedOut: false, value: outcome.res.value };
 }
 
-function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  if (signal?.aborted) return Promise.reject(seraError('CANCELLED'));
-  return new Promise<void>((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
+function sleepAbortable(ms: number, signal?: AbortSignal): AbortableSleep {
+  if (signal?.aborted) {
+    const promise = Promise.reject(seraError('CANCELLED'));
+    return {
+      promise,
+      cancel: () => {
+        void promise.catch(() => undefined);
+      },
+    };
+  }
+  if (ms <= 0) {
+    return { promise: Promise.resolve(), cancel: () => undefined };
+  }
+  let settled = false;
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
+  let resolveSleep: (() => void) | undefined;
+  const promise = new Promise<void>((resolve, reject) => {
+    resolveSleep = resolve;
+    onAbort = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
       reject(seraError('CANCELLED'));
     };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (onAbort) signal?.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
     timer.unref();
     signal?.addEventListener('abort', onAbort, { once: true });
   });
+  const cancel = () => {
+    if (settled) return;
+    settled = true;
+    if (timer !== undefined) clearTimeout(timer);
+    if (onAbort) signal?.removeEventListener('abort', onAbort);
+    resolveSleep?.();
+  };
+  return { promise, cancel };
+}
+
+async function delayAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  const sleep = sleepAbortable(ms, signal);
+  try {
+    await sleep.promise;
+  } finally {
+    sleep.cancel();
+  }
 }
 
 function parseDomSnapshot(value: unknown): DomSnapshot {
@@ -1846,18 +1913,47 @@ export async function sniffPageMedia(
     });
 
     const launcher = options.launcher ?? launchChromiumSession;
-    const launchPromise = launcher({
-      executablePath,
-      args,
-      userDataDir,
-      timeoutMs: remainingMs(),
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
-    const launchOutcome = await raceWithTimeout(launchPromise, remainingMs(), options.signal);
+    const launchAbort = new AbortController();
+    const onOuterLaunchAbort = () => launchAbort.abort();
+    if (options.signal?.aborted) {
+      launchAbort.abort();
+    } else {
+      options.signal?.addEventListener('abort', onOuterLaunchAbort, { once: true });
+    }
+
+    let launchPromise: Promise<BrowserSession> | undefined;
+    let launchOutcome:
+      { readonly timedOut: false; readonly value: BrowserSession } | { readonly timedOut: true };
+    try {
+      launchPromise = launcher({
+        executablePath,
+        args,
+        userDataDir,
+        timeoutMs: remainingMs(),
+        signal: launchAbort.signal,
+      });
+      launchOutcome = await raceWithTimeout(launchPromise, remainingMs(), options.signal);
+    } catch (error) {
+      launchAbort.abort();
+      if (launchPromise) {
+        const cleanup = launchPromise.then(
+          (lateSession) => lateSession.close().catch(() => undefined),
+          () => undefined,
+        );
+        await raceWithTimeout(cleanup, KILL_GRACE_MS + 1_000).catch(() => undefined);
+      }
+      throw error;
+    } finally {
+      options.signal?.removeEventListener('abort', onOuterLaunchAbort);
+    }
+
     if (launchOutcome.timedOut) {
-      void launchPromise
-        .then((lateSession) => lateSession.close().catch(() => undefined))
-        .catch(() => undefined);
+      launchAbort.abort();
+      const cleanup = launchPromise.then(
+        (lateSession) => lateSession.close().catch(() => undefined),
+        () => undefined,
+      );
+      await raceWithTimeout(cleanup, KILL_GRACE_MS + 1_000).catch(() => undefined);
       throw seraError('TIMEOUT', { detail: `browser: launch exceeded ${timeoutMs}ms` });
     }
     session = launchOutcome.value;
@@ -1868,6 +1964,8 @@ export async function sniffPageMedia(
     const trackedRequests = new Map<string, TrackedRequest>();
     const requestToCandidateUrl = new Map<string, string>();
     const candidates = new Map<string, CandidateRecord>();
+    const requestKey = (requestId: string, sessionId?: string): string =>
+      `${sessionId ?? cdp.pageSessionId ?? ''}:${requestId}`;
     let order = 0;
     const nextOrder = () => {
       order += 1;
@@ -1901,12 +1999,13 @@ export async function sniffPageMedia(
       return false;
     };
 
-    const onRequestWillBeSent = (params: Record<string, unknown>) => {
+    const onRequestWillBeSent = (params: Record<string, unknown>, sessionId?: string) => {
       const requestId = asString(params.requestId);
       const req = isRecord(params.request) ? params.request : undefined;
       const reqUrl = req ? asString(req.url) : undefined;
       if (!requestId || !reqUrl) return;
 
+      const key = requestKey(requestId, sessionId);
       const method = asString(req?.method) ?? 'GET';
       const resourceType = asString(params.type);
       const headers = extractRequestHeaders(req?.headers, urlPolicy);
@@ -1916,8 +2015,8 @@ export async function sniffPageMedia(
         if (oldest !== undefined) trackedRequests.delete(oldest);
       }
 
-      const previous = trackedRequests.get(requestId);
-      trackedRequests.set(requestId, {
+      const previous = trackedRequests.get(key);
+      trackedRequests.set(key, {
         url: reqUrl,
         method,
         ...(resourceType ? { resourceType } : {}),
@@ -1935,19 +2034,20 @@ export async function sniffPageMedia(
       } catch {}
     };
 
-    const onRequestWillBeSentExtraInfo = (params: Record<string, unknown>) => {
+    const onRequestWillBeSentExtraInfo = (params: Record<string, unknown>, sessionId?: string) => {
       const requestId = asString(params.requestId);
       if (!requestId) return;
       const extraHeaders = extractRequestHeaders(params.headers, urlPolicy);
       if (!extraHeaders) return;
-      const tracked = trackedRequests.get(requestId);
+      const key = requestKey(requestId, sessionId);
+      const tracked = trackedRequests.get(key);
       if (tracked) {
         tracked.headers = {
           ...(tracked.headers ?? {}),
           ...extraHeaders,
         };
       }
-      const candidateUrl = requestToCandidateUrl.get(requestId);
+      const candidateUrl = requestToCandidateUrl.get(key);
       if (candidateUrl) {
         const candidate = candidates.get(candidateUrl);
         if (candidate) {
@@ -1959,14 +2059,15 @@ export async function sniffPageMedia(
       }
     };
 
-    const onResponseReceived = (params: Record<string, unknown>) => {
+    const onResponseReceived = (params: Record<string, unknown>, sessionId?: string) => {
       const requestId = asString(params.requestId);
       const response = isRecord(params.response) ? params.response : undefined;
       const resUrl = response ? asString(response.url) : undefined;
       if (!resUrl) return;
 
+      const key = requestId ? requestKey(requestId, sessionId) : undefined;
       const status = asNumber(response?.status);
-      const tracked = requestId ? trackedRequests.get(requestId) : undefined;
+      const tracked = key ? trackedRequests.get(key) : undefined;
       const responseType = asString(params.type) ?? tracked?.resourceType;
       const headerContentType = lookupResponseHeader(response?.headers, 'content-type');
       const mimeType = headerContentType ?? asString(response?.mimeType);
@@ -2008,15 +2109,15 @@ export async function sniffPageMedia(
         },
         nextOrder,
       );
-      if (requestId) requestToCandidateUrl.set(requestId, safeUrl);
+      if (key) requestToCandidateUrl.set(key, safeUrl);
       if (hasHighConfidenceMedia()) notifyMedia();
     };
 
-    const onLoadingFinished = (params: Record<string, unknown>) => {
+    const onLoadingFinished = (params: Record<string, unknown>, sessionId?: string) => {
       const requestId = asString(params.requestId);
       const encodedDataLength = asNumber(params.encodedDataLength);
       if (!requestId || encodedDataLength === undefined || encodedDataLength <= 0) return;
-      const candidateUrl = requestToCandidateUrl.get(requestId);
+      const candidateUrl = requestToCandidateUrl.get(requestKey(requestId, sessionId));
       if (!candidateUrl) return;
       const candidate = candidates.get(candidateUrl);
       if (!candidate) return;
@@ -2031,7 +2132,8 @@ export async function sniffPageMedia(
       }
     };
 
-    const onLoadEvent = () => {
+    const onLoadEvent = (_params: Record<string, unknown>, sessionId?: string) => {
+      if (cdp.pageSessionId && sessionId !== cdp.pageSessionId) return;
       loadFired = true;
       if (resolveLoadWaiter) {
         const fn = resolveLoadWaiter;
@@ -2040,7 +2142,8 @@ export async function sniffPageMedia(
       }
     };
 
-    const onDomContentEvent = () => {
+    const onDomContentEvent = (_params: Record<string, unknown>, sessionId?: string) => {
+      if (cdp.pageSessionId && sessionId !== cdp.pageSessionId) return;
       domLoaded = true;
     };
 
@@ -2090,13 +2193,18 @@ export async function sniffPageMedia(
           Math.max(400, Math.floor(timeoutMs * 0.4)),
         );
         if (loadWaitMs > 0) {
-          await Promise.race([
-            new Promise<void>((resolve) => {
-              resolveLoadWaiter = resolve;
-            }),
-            sleepAbortable(loadWaitMs, options.signal),
-          ]);
-          resolveLoadWaiter = undefined;
+          const sleep = sleepAbortable(loadWaitMs, options.signal);
+          try {
+            await Promise.race([
+              new Promise<void>((resolve) => {
+                resolveLoadWaiter = resolve;
+              }),
+              sleep.promise,
+            ]);
+          } finally {
+            resolveLoadWaiter = undefined;
+            sleep.cancel();
+          }
         }
       }
 
@@ -2104,20 +2212,25 @@ export async function sniffPageMedia(
 
       if (!navError && remainingMs() > 200) {
         if (hasHighConfidenceMedia()) {
-          await sleepAbortable(
+          await delayAbortable(
             Math.min(MEDIA_FOUND_GRACE_MS, settleMs, remainingMs()),
             options.signal,
           );
         } else {
           const initialWait = Math.min(Math.floor(settleMs * 0.35), remainingMs());
           if (initialWait > 0) {
-            await Promise.race([
-              new Promise<void>((resolve) => {
-                resolveMediaWaiter = resolve;
-              }),
-              sleepAbortable(initialWait, options.signal),
-            ]);
-            resolveMediaWaiter = undefined;
+            const sleep = sleepAbortable(initialWait, options.signal);
+            try {
+              await Promise.race([
+                new Promise<void>((resolve) => {
+                  resolveMediaWaiter = resolve;
+                }),
+                sleep.promise,
+              ]);
+            } finally {
+              resolveMediaWaiter = undefined;
+              sleep.cancel();
+            }
           }
 
           if (!hasHighConfidenceMedia() && !drmDetected && remainingMs() > 300) {
@@ -2130,18 +2243,23 @@ export async function sniffPageMedia(
 
             const restWait = Math.min(Math.ceil(settleMs * 0.65), remainingMs());
             if (restWait > 0) {
-              await Promise.race([
-                new Promise<void>((resolve) => {
-                  resolveMediaWaiter = resolve;
-                }),
-                sleepAbortable(restWait, options.signal),
-              ]);
-              resolveMediaWaiter = undefined;
+              const sleep = sleepAbortable(restWait, options.signal);
+              try {
+                await Promise.race([
+                  new Promise<void>((resolve) => {
+                    resolveMediaWaiter = resolve;
+                  }),
+                  sleep.promise,
+                ]);
+              } finally {
+                resolveMediaWaiter = undefined;
+                sleep.cancel();
+              }
             }
           }
 
           if (hasHighConfidenceMedia() && remainingMs() > 50) {
-            await sleepAbortable(Math.min(MEDIA_FOUND_GRACE_MS, remainingMs()), options.signal);
+            await delayAbortable(Math.min(MEDIA_FOUND_GRACE_MS, remainingMs()), options.signal);
           }
         }
       }
