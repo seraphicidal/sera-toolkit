@@ -661,4 +661,360 @@ describe('GenericProvider universal extraction waterfall', () => {
       await resolver.close();
     }
   });
+
+  it('falls back past non-fatal yt-dlp errors to HTML, browser sniffer, and static image tiers while rethrowing fatal errors', async () => {
+    for (const code of [
+      'PROVIDER_UNAVAILABLE',
+      'SOURCE_BLOCKED',
+      'NETWORK_ERROR',
+      'UNSUPPORTED_SOURCE',
+      'MEDIA_UNAVAILABLE',
+    ] as const) {
+      const ytdlpHostContext: ProviderContext = {
+        config: baseCfg,
+        logger: silentLogger(),
+        fetchText: (target) => {
+          if (target.pathname === '/robots.txt') {
+            return Promise.resolve({ body: '', url: target.toString() });
+          }
+          return Promise.resolve({
+            body: '<html><head><title>Streamable Clip</title></head><body><video src="https://cdn.streamable.example/fallback.mp4"></video></body></html>',
+            url: target.toString(),
+          });
+        },
+        probe: () => Promise.reject(seraError(code, { detail: `simulated ${code}` })),
+        head: () => Promise.reject(new Error('unused')),
+      };
+      const resolved = await provider.resolve(
+        new URL('https://streamable.com/abc123'),
+        ytdlpHostContext,
+      );
+      expect(resolved.items[0]?.plans[0]?.fetch).toMatchObject({
+        via: 'direct',
+        url: 'https://cdn.streamable.example/fallback.mp4',
+      });
+    }
+
+    const sniffCfg = loadConfig({
+      NODE_ENV: 'test',
+      LOG_LEVEL: 'silent',
+      SERA_BROWSER_SNIFF: 'true',
+    });
+    const browserFallbackContext: ProviderContext = {
+      config: sniffCfg,
+      logger: silentLogger(),
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: '', url: target.toString() });
+        }
+        return Promise.resolve({
+          body: '<html><head><title>SPA</title></head><body><div id="app"></div></body></html>',
+          url: target.toString(),
+        });
+      },
+      probe: () => Promise.reject(seraError('SOURCE_BLOCKED', { detail: 'bot challenge' })),
+      head: () => Promise.reject(new Error('unused')),
+      sniffPage: () =>
+        Promise.resolve({
+          title: 'Sniffed After yt-dlp Block',
+          drmProtected: false,
+          media: [
+            {
+              url: 'https://cdn.spa.example/video.mp4',
+              kind: 'video',
+              format: 'progressive',
+              mimeType: 'video/mp4',
+              source: 'network',
+            },
+          ],
+          embeds: [],
+        }),
+    };
+    const sniffResolved = await provider.resolve(
+      new URL('https://generic-spa.example/watch'),
+      browserFallbackContext,
+    );
+    expect(sniffResolved.metadata?.discoveredFrom).toBe('browser-sniffer');
+
+    for (const fatal of ['CANCELLED', 'BLOCKED_ADDRESS', 'TIMEOUT'] as const) {
+      const fatalContext: ProviderContext = {
+        config: baseCfg,
+        logger: silentLogger(),
+        fetchText: (target) => {
+          if (target.pathname === '/robots.txt') {
+            return Promise.resolve({ body: '', url: target.toString() });
+          }
+          return Promise.resolve({
+            body: '<html><head><meta property="og:image" content="https://site.example/img.jpg"></head></html>',
+            url: target.toString(),
+          });
+        },
+        probe: () => Promise.reject(seraError(fatal, { detail: `fatal ${fatal}` })),
+        head: () => Promise.reject(new Error('unused')),
+      };
+      await expect(
+        provider.resolve(new URL('https://site.example/fatal'), fatalContext),
+      ).rejects.toMatchObject({ code: fatal });
+    }
+
+    const drmFallbackContext: ProviderContext = {
+      config: baseCfg,
+      logger: silentLogger(),
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: '', url: target.toString() });
+        }
+        return Promise.resolve({
+          body: '<html><head><meta property="og:image" content="https://site.example/poster.jpg"></head><body></body></html>',
+          url: target.toString(),
+        });
+      },
+      probe: () => Promise.reject(seraError('DRM_PROTECTED', { detail: 'widevine' })),
+      head: () => Promise.reject(new Error('unused')),
+    };
+    await expect(
+      provider.resolve(new URL('https://site.example/ytdlp-drm'), drmFallbackContext),
+    ).rejects.toMatchObject({ code: 'DRM_PROTECTED' });
+  });
+
+  it('marks live HLS master playlists with isLive true so LIVE_IN_PROGRESS is enforced', async () => {
+    const context: ProviderContext = {
+      config: baseCfg,
+      logger: silentLogger(),
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: '', url: target.toString() });
+        }
+        if (target.pathname.endsWith('master.m3u8')) {
+          return Promise.resolve({
+            body: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\nlive720.m3u8\n',
+            url: target.toString(),
+          });
+        }
+        return Promise.resolve({
+          body: '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg1.ts\n',
+          url: target.toString(),
+        });
+      },
+      probe: () => Promise.reject(new Error('unused')),
+      head: () => Promise.reject(new Error('unused')),
+    };
+
+    const media = await provider.resolve(
+      new URL('https://live.example/stream/master.m3u8'),
+      context,
+    );
+    expect(media.items[0]?.isLive).toBe(true);
+  });
+
+  it('keeps static HTML DRM hint strictly as a final fallback after yt-dlp and browser sniffing', async () => {
+    const staticDrmHtml = [
+      '<html><head><title>Player Page</title><meta property="og:image" content="https://site.example/poster.jpg"></head>',
+      '<body><script>navigator.requestMediaKeySystemAccess("com.widevine.alpha", []);</script></body></html>',
+    ].join('');
+
+    let ytdlpCalled = false;
+    const ytdlpWinsContext: ProviderContext = {
+      config: baseCfg,
+      logger: silentLogger(),
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: '', url: target.toString() });
+        }
+        return Promise.resolve({ body: staticDrmHtml, url: target.toString() });
+      },
+      probe: () => {
+        ytdlpCalled = true;
+        return Promise.resolve({
+          id: 'pub-1',
+          title: 'Public Video Despite EME Script',
+          ext: 'mp4',
+          formats: [
+            {
+              format_id: '720',
+              ext: 'mp4',
+              protocol: 'https',
+              vcodec: 'avc1.4d401f',
+              acodec: 'mp4a.40.2',
+              width: 1280,
+              height: 720,
+            },
+          ],
+        });
+      },
+      head: () => Promise.reject(new Error('unused')),
+    };
+
+    const ytdlpResolved = await provider.resolve(
+      new URL('https://site.example/public-with-eme'),
+      ytdlpWinsContext,
+    );
+    expect(ytdlpCalled).toBe(true);
+    expect(ytdlpResolved.items[0]?.kind).toBe('video');
+
+    const sniffCfg = loadConfig({
+      NODE_ENV: 'test',
+      LOG_LEVEL: 'silent',
+      SERA_BROWSER_SNIFF: 'true',
+    });
+    let sniffCalled = false;
+    const browserWinsContext: ProviderContext = {
+      config: sniffCfg,
+      logger: silentLogger(),
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: '', url: target.toString() });
+        }
+        return Promise.resolve({ body: staticDrmHtml, url: target.toString() });
+      },
+      probe: () => Promise.reject(seraError('UNSUPPORTED_SOURCE', { detail: 'no extractor' })),
+      head: () => Promise.reject(new Error('unused')),
+      sniffPage: () => {
+        sniffCalled = true;
+        return Promise.resolve({
+          title: 'Clear Browser Stream',
+          drmProtected: false,
+          media: [
+            {
+              url: 'https://cdn.site.example/clear.mp4',
+              kind: 'video',
+              format: 'progressive',
+              mimeType: 'video/mp4',
+              source: 'network',
+            },
+          ],
+          embeds: [],
+        });
+      },
+    };
+
+    const browserResolved = await provider.resolve(
+      new URL('https://site.example/spa-with-eme'),
+      browserWinsContext,
+    );
+    expect(sniffCalled).toBe(true);
+    expect(browserResolved.metadata?.discoveredFrom).toBe('browser-sniffer');
+
+    const nothingFoundContext: ProviderContext = {
+      config: sniffCfg,
+      logger: silentLogger(),
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: '', url: target.toString() });
+        }
+        return Promise.resolve({ body: staticDrmHtml, url: target.toString() });
+      },
+      probe: () => Promise.reject(seraError('UNSUPPORTED_SOURCE', { detail: 'no extractor' })),
+      head: () => Promise.reject(new Error('unused')),
+      sniffPage: () => Promise.resolve({ drmProtected: false, media: [], embeds: [] }),
+    };
+
+    await expect(
+      provider.resolve(new URL('https://site.example/true-static-drm'), nothingFoundContext),
+    ).rejects.toMatchObject({ code: 'DRM_PROTECTED' });
+  });
+
+  it('marks delegated multi-item collections with isCollectionTarget so playlist items stay addressable', async () => {
+    const context: ProviderContext = {
+      config: baseCfg,
+      logger: silentLogger(),
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: '', url: target.toString() });
+        }
+        return Promise.resolve({
+          body: '<html><body><iframe src="https://www.youtube.com/embed/videoseries?list=PL99"></iframe></body></html>',
+          url: target.toString(),
+        });
+      },
+      resolveEmbedded: () =>
+        Promise.resolve({
+          provider: 'youtube',
+          providerLabel: 'YouTube',
+          url: 'https://www.youtube.com/playlist?list=PL99',
+          type: 'collection',
+          title: 'Embedded Playlist',
+          items: [
+            {
+              index: 0,
+              kind: 'video',
+              plans: [
+                {
+                  kind: 'video',
+                  container: 'mp4',
+                  label: '720p',
+                  height: 720,
+                  requiresConversion: false,
+                  recommended: true,
+                  fetch: { via: 'ytdlp', selector: '22' },
+                },
+              ],
+            },
+            {
+              index: 1,
+              kind: 'video',
+              plans: [
+                {
+                  kind: 'video',
+                  container: 'mp4',
+                  label: '720p',
+                  height: 720,
+                  requiresConversion: false,
+                  recommended: true,
+                  fetch: { via: 'ytdlp', selector: '22' },
+                },
+              ],
+            },
+          ],
+        }),
+      probe: () => Promise.reject(new Error('unused')),
+      head: () => Promise.reject(new Error('unused')),
+    };
+
+    const media = await provider.resolve(new URL('https://blog.example/playlist-embed'), context);
+    expect(media.metadata?.isCollectionTarget).toBe(true);
+    expect(media.items[1]?.plans[0]?.fetch).toMatchObject({
+      via: 'ytdlp',
+      target: 'https://www.youtube.com/playlist?list=PL99',
+    });
+  });
+
+  it('validates candidate URLs with validateProviderUrl when context.allowUrl is omitted', async () => {
+    const strictCfg = loadConfig({
+      NODE_ENV: 'test',
+      LOG_LEVEL: 'silent',
+      SERA_ALLOW_PRIVATE_ADDRESSES: 'false',
+      SERA_BLOCKED_HOSTS: 'banned-media.example',
+    });
+
+    const context: ProviderContext = {
+      config: strictCfg,
+      logger: silentLogger(),
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: '', url: target.toString() });
+        }
+        return Promise.resolve({
+          body: [
+            '<html><head><meta property="og:image" content="http://169.254.169.254/latest.jpg"></head><body>',
+            '<video src="http://127.0.0.1/internal.mp4"></video>',
+            '<video src="https://banned-media.example/nope.mp4"></video>',
+            '<video src="https://public-cdn.example/good.mp4"></video>',
+            '</body></html>',
+          ].join(''),
+          url: target.toString(),
+        });
+      },
+      probe: () => Promise.reject(seraError('UNSUPPORTED_SOURCE', { detail: 'no' })),
+      head: () => Promise.reject(new Error('unused')),
+    };
+
+    const media = await provider.resolve(new URL('https://public-site.example/page'), context);
+    expect(media.items).toHaveLength(1);
+    expect(media.items[0]?.plans[0]?.fetch).toMatchObject({
+      via: 'direct',
+      url: 'https://public-cdn.example/good.mp4',
+    });
+    expect(media.thumbnailUrl).toBeUndefined();
+  });
 });

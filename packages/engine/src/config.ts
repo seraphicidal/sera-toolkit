@@ -36,6 +36,27 @@ const optionalBooleanish = z
     return ['1', 'true', 'yes', 'on'].includes(trimmed);
   });
 
+const optionalNodeRole = z
+  .string()
+  .optional()
+  .transform((v): string | undefined => {
+    const normalized = v?.trim().toLowerCase() ?? '';
+    return normalized === '' ? undefined : normalized;
+  })
+  .pipe(z.enum(['primary', 'backup']).optional());
+
+const optionalNodePriority = z
+  .union([z.number(), z.string()])
+  .optional()
+  .transform((v): number | undefined => {
+    if (v === undefined) return undefined;
+    if (typeof v === 'number') return v;
+    const trimmed = v.trim();
+    if (trimmed === '') return undefined;
+    return Number(trimmed);
+  })
+  .pipe(z.number().int().min(-1000).max(1000).optional());
+
 const trustProxyValue = z
   .union([z.boolean(), z.number(), z.string()])
   .default(false)
@@ -69,7 +90,7 @@ const csv = z
       .filter(Boolean),
   );
 
-const envSchema = z.object({
+export const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   LOG_LEVEL: z.enum(['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'silent']).default('info'),
 
@@ -113,9 +134,9 @@ const envSchema = z.object({
   SERA_EXTRACTION_CLAIM_HOLD_SECONDS: seconds.default(25),
   SERA_EXTRACTION_PRIMARY_GRACE_MS: z.coerce.number().int().min(0).max(60_000).default(5_000),
   SERA_EXTRACTION_PREFER_NODES: booleanish.default(true),
-  SERA_EXTRACTION_NODE_ROLE: z.enum(['primary', 'backup']).optional(),
-  SERA_NODE_ROLE: z.enum(['primary', 'backup']).optional(),
-  SERA_NODE_PRIORITY: z.coerce.number().int().min(-1000).max(1000).optional(),
+  SERA_EXTRACTION_NODE_ROLE: optionalNodeRole,
+  SERA_NODE_ROLE: optionalNodeRole,
+  SERA_NODE_PRIORITY: optionalNodePriority,
   SERA_EXTRACTION_NODE_PROVIDERS: z.string().default(''),
   SERA_NETWORK_CLASS: z.enum(['datacenter', 'residential', 'unknown']).default('unknown'),
   SERA_API_URL: z.string().default(''),

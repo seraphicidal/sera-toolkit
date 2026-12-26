@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ConfigError, loadConfig } from './config.js';
+import { ConfigError, envSchema, loadConfig } from './config.js';
 
 const base = { NODE_ENV: 'test', LOG_LEVEL: 'silent' };
 
@@ -141,5 +141,33 @@ describe('browser sniffer configuration', () => {
     expect(() => loadConfig({ ...base, SERA_BROWSER_TIMEOUT_SECONDS: '120' })).toThrow(ConfigError);
     expect(() => loadConfig({ ...base, SERA_BROWSER_MAX_CONCURRENT: '0' })).toThrow(ConfigError);
     expect(() => loadConfig({ ...base, SERA_BROWSER_MAX_CONCURRENT: '16' })).toThrow(ConfigError);
+  });
+
+  it('trims, lowercases, and maps empty strings to undefined for node role and priority env vars', () => {
+    const emptyParsed = envSchema.parse({
+      ...base,
+      SERA_NODE_ROLE: '',
+      SERA_EXTRACTION_NODE_ROLE: '   ',
+      SERA_NODE_PRIORITY: '  ',
+    });
+    expect(emptyParsed.SERA_NODE_ROLE).toBeUndefined();
+    expect(emptyParsed.SERA_EXTRACTION_NODE_ROLE).toBeUndefined();
+    expect(emptyParsed.SERA_NODE_PRIORITY).toBeUndefined();
+
+    const trimmedParsed = envSchema.parse({
+      ...base,
+      SERA_NODE_ROLE: ' BACKUP ',
+      SERA_EXTRACTION_NODE_ROLE: ' Primary ',
+      SERA_NODE_PRIORITY: ' -42 ',
+    });
+    expect(trimmedParsed.SERA_NODE_ROLE).toBe('backup');
+    expect(trimmedParsed.SERA_EXTRACTION_NODE_ROLE).toBe('primary');
+    expect(trimmedParsed.SERA_NODE_PRIORITY).toBe(-42);
+
+    expect(() => loadConfig({ ...base, SERA_NODE_ROLE: '', SERA_NODE_PRIORITY: '' })).not.toThrow();
+    expect(() => loadConfig({ ...base, SERA_NODE_ROLE: 'invalid' })).toThrow(ConfigError);
+    expect(() => loadConfig({ ...base, SERA_EXTRACTION_NODE_ROLE: 'worker' })).toThrow(ConfigError);
+    expect(() => loadConfig({ ...base, SERA_NODE_PRIORITY: 'abc' })).toThrow(ConfigError);
+    expect(() => loadConfig({ ...base, SERA_NODE_PRIORITY: '1001' })).toThrow(ConfigError);
   });
 });

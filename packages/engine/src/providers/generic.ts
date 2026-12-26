@@ -27,6 +27,7 @@ import {
   MEDIA_EXTENSIONS,
   parseUserUrl,
   urlExtension,
+  validateProviderUrl,
   type ProviderUrlValidationOptions,
 } from '../security/url.js';
 import { codecLabel, formatBytes, qualityLabel, truncate } from '../util/format.js';
@@ -117,11 +118,16 @@ export class GenericProvider implements MediaProvider {
       };
     }
 
+    let sawDrm = false;
     let triedDirectYtdlp = false;
     const urlClassification = classifyEmbedUrl(url);
     if (urlClassification.kind === 'ytdlp-host') {
       triedDirectYtdlp = true;
-      const fastResolved = await this.tryYtdlp(url, context);
+      const fastResolved = await this.tryYtdlp(url, context, {
+        onDrm: () => {
+          sawDrm = true;
+        },
+      });
       if (fastResolved) return sameOriginUrl(fastResolved, url);
     }
 
@@ -155,7 +161,7 @@ export class GenericProvider implements MediaProvider {
       }
     }
 
-    let sawDrm = Boolean(page?.drmProtected);
+    let sawStaticDrmHint = Boolean(page?.drmProtected);
     const pageRefererHeaders: FetchHeaders = { referer: finalUrl.toString() };
     const pageMeta: PageMetadataHints = {
       ...(page?.title ? { title: page.title } : {}),
@@ -189,6 +195,7 @@ export class GenericProvider implements MediaProvider {
         pageMeta,
       );
       if (embedded.sawDrm) sawDrm = true;
+      if (embedded.sawStaticDrm) sawStaticDrmHint = true;
       if (embedded.media) return embedded.media;
     }
 
@@ -205,7 +212,11 @@ export class GenericProvider implements MediaProvider {
     }
 
     if (!triedDirectYtdlp) {
-      const ytdlpResolved = await this.tryYtdlp(url, context);
+      const ytdlpResolved = await this.tryYtdlp(url, context, {
+        onDrm: () => {
+          sawDrm = true;
+        },
+      });
       if (ytdlpResolved) return sameOriginUrl(ytdlpResolved, url);
     }
 
@@ -213,7 +224,7 @@ export class GenericProvider implements MediaProvider {
     if (sniffOutcome.sawDrm) sawDrm = true;
     if (sniffOutcome.media) return sniffOutcome.media;
 
-    if (sawDrm) {
+    if (sawDrm || sawStaticDrmHint) {
       throw seraError('DRM_PROTECTED', {
         detail: `generic: DRM protected media on ${url.hostname}`,
       });
@@ -264,30 +275,44 @@ export class GenericProvider implements MediaProvider {
     const parsed = parseUserUrl(resolvedUrl, {
       allowPrivateAddresses: context.config.allowPrivateAddresses,
     });
-    if (hostMatchesAny(parsed.url.hostname, context.config.blockedHosts)) {
+    const finalUrl = parsed.url;
+    if (hostMatchesAny(finalUrl.hostname, context.config.blockedHosts)) {
       throw seraError('BLOCKED_ADDRESS', {
-        detail: `redirect to blocked host ${parsed.url.hostname}`,
+        detail: `redirect to blocked host ${finalUrl.hostname}`,
       });
     }
-    return { page: discoverMedia(response.body, parsed.url), finalUrl: parsed.url };
+    if (
+      finalUrl.origin !== url.origin ||
+      finalUrl.pathname !== url.pathname ||
+      finalUrl.search !== url.search
+    ) {
+      await assertRobotsAllows(finalUrl, context);
+    }
+    return { page: discoverMedia(response.body, finalUrl), finalUrl };
   }
 
   private async tryYtdlp(
     url: URL,
     context: ProviderContext,
-    headers?: FetchHeaders,
+    options: { readonly headers?: FetchHeaders; readonly onDrm?: () => void } = {},
   ): Promise<ResolvedMedia | undefined> {
     try {
-      return headers
-        ? await this.delegate.resolveWith(url, context, headers)
+      return options.headers
+        ? await this.delegate.resolveWith(url, context, options.headers)
         : await this.delegate.resolve(url, context);
     } catch (delegateError) {
-      if (
-        delegateError instanceof SeraError &&
-        delegateError.code !== 'UNSUPPORTED_SOURCE' &&
-        delegateError.code !== 'MEDIA_UNAVAILABLE'
-      ) {
-        throw delegateError;
+      if (delegateError instanceof SeraError) {
+        if (delegateError.code === 'DRM_PROTECTED') {
+          options.onDrm?.();
+          return undefined;
+        }
+        if (
+          delegateError.code === 'CANCELLED' ||
+          delegateError.code === 'BLOCKED_ADDRESS' ||
+          delegateError.code === 'TIMEOUT'
+        ) {
+          throw delegateError;
+        }
       }
       return undefined;
     }
@@ -299,8 +324,13 @@ export class GenericProvider implements MediaProvider {
     originalUrl: URL,
     context: ProviderContext,
     baseMeta: PageMetadataHints,
-  ): Promise<{ readonly media?: ResolvedMedia; readonly sawDrm: boolean }> {
+  ): Promise<{
+    readonly media?: ResolvedMedia;
+    readonly sawDrm: boolean;
+    readonly sawStaticDrm: boolean;
+  }> {
     let sawDrm = false;
+    let sawStaticDrm = false;
     let resolvedEmbeds;
     try {
       resolvedEmbeds = await resolveEmbeddedMedia(embeds, parentUrl, {
@@ -321,10 +351,10 @@ export class GenericProvider implements MediaProvider {
       ) {
         throw error;
       }
-      return { sawDrm };
+      return { sawDrm, sawStaticDrm };
     }
 
-    if (resolvedEmbeds.drmProtected) sawDrm = true;
+    if (resolvedEmbeds.drmProtected) sawStaticDrm = true;
 
     const mergedMeta: PageMetadataHints = {
       title: resolvedEmbeds.title ?? baseMeta.title,
@@ -349,6 +379,7 @@ export class GenericProvider implements MediaProvider {
             ...(built.duration !== undefined ? { duration: built.duration } : {}),
           }),
           sawDrm,
+          sawStaticDrm,
         };
       }
     }
@@ -361,10 +392,10 @@ export class GenericProvider implements MediaProvider {
         mergedMeta,
       );
       if (delegated.sawDrm) sawDrm = true;
-      if (delegated.media) return { media: delegated.media, sawDrm };
+      if (delegated.media) return { media: delegated.media, sawDrm, sawStaticDrm };
     }
 
-    return { sawDrm };
+    return { sawDrm, sawStaticDrm };
   }
 
   private async tryResolveDelegatedEmbeds(
@@ -577,7 +608,7 @@ export class GenericProvider implements MediaProvider {
         context,
         sniffMeta,
       );
-      if (embedded.sawDrm) sawDrm = true;
+      if (embedded.sawDrm || embedded.sawStaticDrm) sawDrm = true;
       if (embedded.media) return { media: embedded.media, sawDrm };
     }
 
@@ -592,11 +623,17 @@ export class GenericProvider implements MediaProvider {
     context: ProviderContext,
     fallbackHeaders?: FetchHeaders,
   ): ResolvedMedia {
+    let inheritedCollectionTarget = false;
+    const isMultiItemCollection =
+      embedded.items.length > 1 || embedded.items.some((item) => item.index > 0);
     const items: ResolvedItem[] = embedded.items.map((item) => ({
       ...item,
       plans: item.plans.map((plan) => {
         if (plan.fetch.via === 'ytdlp') {
           const headers = plan.fetch.headers ?? fallbackHeaders;
+          if (!plan.fetch.target && isMultiItemCollection) {
+            inheritedCollectionTarget = true;
+          }
           return {
             ...plan,
             fetch: {
@@ -643,6 +680,7 @@ export class GenericProvider implements MediaProvider {
         ...embedded.metadata,
         discoveredFrom: 'embed',
         embeddedProvider,
+        ...(inheritedCollectionTarget ? { isCollectionTarget: true } : {}),
       },
     };
   }
@@ -1225,6 +1263,9 @@ function getRobotsCache(
 }
 
 export async function assertRobotsAllows(url: URL, context: ProviderContext): Promise<void> {
+  if (context.signal?.aborted) {
+    throw seraError('CANCELLED');
+  }
   const allowPrivateAddresses = context.config.allowPrivateAddresses;
   parseUserUrl(url.toString(), { allowPrivateAddresses });
   if (hostMatchesAny(url.hostname, context.config.blockedHosts)) {
@@ -1244,14 +1285,28 @@ export async function assertRobotsAllows(url: URL, context: ProviderContext): Pr
     try {
       response = await context.fetchText(robotsUrl, 512 * 1024);
     } catch (error) {
-      if (error instanceof SeraError && error.code === 'BLOCKED_ADDRESS') {
+      if (
+        error instanceof SeraError &&
+        (error.code === 'BLOCKED_ADDRESS' || error.code === 'CANCELLED')
+      ) {
         throw error;
       }
-      if (originCache.size >= ROBOTS_CACHE_MAX_ORIGINS) {
-        const oldest = originCache.keys().next().value;
-        if (oldest !== undefined) originCache.delete(oldest);
+      if (context.signal?.aborted) {
+        throw seraError('CANCELLED', { cause: error });
       }
-      originCache.set(url.origin, { rules: null, expiresAt: now + ROBOTS_CACHE_TTL_MS });
+      const isMissingRobots =
+        error instanceof SeraError
+          ? error.code === 'MEDIA_UNAVAILABLE' ||
+            error.code === 'NOT_FOUND' ||
+            (error.code === 'NETWORK_ERROR' && /\b(?:404|410)\b/.test(error.detail ?? ''))
+          : error instanceof Error && /\b(?:404|410)\b/.test(error.message);
+      if (isMissingRobots) {
+        if (originCache.size >= ROBOTS_CACHE_MAX_ORIGINS) {
+          const oldest = originCache.keys().next().value;
+          if (oldest !== undefined) originCache.delete(oldest);
+        }
+        originCache.set(url.origin, { rules: null, expiresAt: now + ROBOTS_CACHE_TTL_MS });
+      }
       return;
     }
 
@@ -1289,11 +1344,7 @@ function validateCandidateUrl(
   context: ProviderContext,
 ): string | undefined {
   if (!rawUrl) return undefined;
-  try {
-    return context.allowUrl ? context.allowUrl(rawUrl).toString() : rawUrl;
-  } catch {
-    return undefined;
-  }
+  return validateProviderUrl(rawUrl, urlValidationOptions(context));
 }
 
 function safeExtension(rawUrl: string): string {

@@ -387,4 +387,78 @@ describe('discoverMedia', () => {
       { url: 'https://example.com/audio/pod.mp3', kind: 'audio' },
     ]);
   });
+
+  it('routes og:video URLs lacking both media MIME and media/manifest extension to embeds', () => {
+    const extensionlessNoType = page(
+      '<meta property="og:video" content="https://player.example.com/embed/999" />',
+    );
+    expect(extensionlessNoType.media).toEqual([]);
+    expect(extensionlessNoType.embeds).toMatchObject([
+      { url: 'https://player.example.com/embed/999', source: 'og:video' },
+    ]);
+
+    const htmlExtNoType = page(
+      '<meta property="og:video" content="https://player.example.com/watch/frame.html" />',
+    );
+    expect(htmlExtNoType.media).toEqual([]);
+    expect(htmlExtNoType.embeds).toMatchObject([
+      { url: 'https://player.example.com/watch/frame.html', source: 'og:video' },
+    ]);
+
+    const extensionlessWithMediaMime = page(
+      [
+        '<meta property="og:video" content="https://cdn.example.com/stream/12345" />',
+        '<meta property="og:video:type" content="video/mp4" />',
+      ].join(''),
+    );
+    expect(extensionlessWithMediaMime.media).toMatchObject([
+      { url: 'https://cdn.example.com/stream/12345', source: 'og:video', mimeType: 'video/mp4' },
+    ]);
+    expect(extensionlessWithMediaMime.embeds).toEqual([]);
+
+    const extensionlessWithManifestMime = page(
+      [
+        '<meta property="og:video" content="https://cdn.example.com/hls/playlist" />',
+        '<meta property="og:video:type" content="application/vnd.apple.mpegurl" />',
+      ].join(''),
+    );
+    expect(extensionlessWithManifestMime.media).toMatchObject([
+      { url: 'https://cdn.example.com/hls/playlist', source: 'og:video' },
+    ]);
+    expect(extensionlessWithManifestMime.embeds).toEqual([]);
+
+    const manifestExtNoType = page(
+      '<meta property="og:video" content="https://cdn.example.com/hls/master.m3u8" />',
+    );
+    expect(manifestExtNoType.media).toMatchObject([
+      { url: 'https://cdn.example.com/hls/master.m3u8', source: 'og:video' },
+    ]);
+    expect(manifestExtNoType.embeds).toEqual([]);
+  });
+
+  it('narrows static DRM detection away from HTML prose, feature checks, and content licenses', () => {
+    const codeDocs = page(
+      '<title>EME Docs</title>',
+      '<article><pre><code>navigator.requestMediaKeySystemAccess("com.widevine.alpha", []);</code></pre><p>skd://example</p></article>',
+    );
+    expect(codeDocs.drmProtected).toBeUndefined();
+
+    const capabilityCheck = page(
+      '',
+      '<script>const hasEme = typeof navigator.requestMediaKeySystemAccess === "function"; const KEY_SYSTEMS = ["com.widevine.alpha", "com.apple.fps"];</script>',
+    );
+    expect(capabilityCheck.drmProtected).toBeUndefined();
+
+    const contentLicense = page(
+      '',
+      '<script>const pageMeta = { licenseUrl: "https://creativecommons.org/licenses/by/4.0/" };</script>',
+    );
+    expect(contentLicense.drmProtected).toBeUndefined();
+
+    const shakaServerMap = page(
+      '',
+      '<script>player.configure({ drm: { servers: { "com.widevine.alpha": "https://drm.example.com/wv" } } });</script>',
+    );
+    expect(shakaServerMap.drmProtected).toBe(true);
+  });
 });

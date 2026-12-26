@@ -389,4 +389,35 @@ describe('inspectManifest', () => {
       }),
     ).rejects.toMatchObject({ code: 'BLOCKED_ADDRESS' });
   });
+
+  it('propagates isLive from inspected HLS variant playlists on master manifests', async () => {
+    const fetchText = vi.fn(async (url: URL) => {
+      if (url.pathname.endsWith('master.m3u8')) {
+        return {
+          url: url.toString(),
+          body: [
+            '#EXTM3U',
+            '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720',
+            'live_720p.m3u8',
+          ].join('\n'),
+        };
+      }
+      return {
+        url: url.toString(),
+        body: [
+          '#EXTM3U',
+          '#EXT-X-TARGETDURATION:4',
+          '#EXT-X-MEDIA-SEQUENCE:100',
+          '#EXTINF:4.0,',
+          'seg100.ts',
+          '#EXTINF:4.0,',
+          'seg101.ts',
+        ].join('\n'),
+      };
+    });
+
+    const result = await inspectManifest('https://cdn.example.com/live/master.m3u8', fetchText);
+    expect(result.isMaster).toBe(true);
+    expect(result.isLive).toBe(true);
+  });
 });

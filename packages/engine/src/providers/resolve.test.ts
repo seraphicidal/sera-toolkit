@@ -888,4 +888,107 @@ describe('extractor tuning reaches the download', () => {
       assertRobotsAllows(new URL('https://public-site.example/video'), ssrfContext),
     ).rejects.toMatchObject({ code: 'BLOCKED_ADDRESS' });
   });
+
+  it('rethrows CANCELLED in assertRobotsAllows and never caches transient errors or timeouts', async () => {
+    const freshConfig = loadConfig({
+      NODE_ENV: 'test',
+      SERA_SECRET: 'robots-transient-secret',
+      SERA_DATA_DIR: '.data/test',
+    });
+
+    const cancelledContext: ProviderContext = {
+      ...contextFor(youtubeInfo),
+      config: freshConfig,
+      fetchText: () => Promise.reject(new SeraError('CANCELLED', 'aborted')),
+    };
+    await expect(
+      assertRobotsAllows(new URL('https://cancel-robots.example/watch'), cancelledContext),
+    ).rejects.toMatchObject({ code: 'CANCELLED' });
+
+    let attempts = 0;
+    const flakyContext: ProviderContext = {
+      ...contextFor(youtubeInfo),
+      config: freshConfig,
+      fetchText: (target) => {
+        attempts += 1;
+        if (attempts === 1) {
+          return Promise.reject(new SeraError('TIMEOUT', 'robots timed out'));
+        }
+        if (attempts === 2) {
+          return Promise.reject(
+            new SeraError('NETWORK_ERROR', 'upstream down', { detail: 'GET 503' }),
+          );
+        }
+        return Promise.resolve({
+          body: 'User-agent: *\nDisallow: /private\n',
+          url: target.toString(),
+        });
+      },
+    };
+    await assertRobotsAllows(new URL('https://flaky-robots.example/private/1'), flakyContext);
+    await assertRobotsAllows(new URL('https://flaky-robots.example/private/1'), flakyContext);
+    await expect(
+      assertRobotsAllows(new URL('https://flaky-robots.example/private/1'), flakyContext),
+    ).rejects.toMatchObject({ code: 'UNSUPPORTED_SOURCE' });
+    expect(attempts).toBe(3);
+  });
+
+  it('re-checks robots.txt when GenericProvider page fetch redirects to a disallowed origin or path', async () => {
+    const redirectConfig = loadConfig({
+      NODE_ENV: 'test',
+      SERA_SECRET: 'robots-redirect-secret',
+      SERA_DATA_DIR: '.data/test',
+    });
+
+    const pathRedirectContext: ProviderContext = {
+      ...contextFor(youtubeInfo),
+      config: redirectConfig,
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({
+            body: 'User-agent: *\nDisallow: /secret\n',
+            url: target.toString(),
+          });
+        }
+        return Promise.resolve({
+          body: '<html><body><video src="https://cdn.example/clip.mp4"></video></body></html>',
+          url: 'https://redirect-host.example/secret/video',
+        });
+      },
+      probe: () => Promise.reject(new SeraError('UNSUPPORTED_SOURCE', 'no')),
+    };
+    await expect(
+      new GenericProvider().resolve(
+        new URL('https://redirect-host.example/public'),
+        pathRedirectContext,
+      ),
+    ).rejects.toMatchObject({
+      code: 'UNSUPPORTED_SOURCE',
+      detail: 'robots.txt disallows /secret/video',
+    });
+
+    const crossOriginContext: ProviderContext = {
+      ...contextFor(youtubeInfo),
+      config: redirectConfig,
+      fetchText: (target) => {
+        if (target.hostname === 'origin-a.example' && target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: 'User-agent: *\nAllow: /\n', url: target.toString() });
+        }
+        if (target.hostname === 'origin-b.example' && target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: 'User-agent: *\nDisallow: /\n', url: target.toString() });
+        }
+        return Promise.resolve({
+          body: '<html><body><video src="https://cdn.example/clip.mp4"></video></body></html>',
+          url: 'https://origin-b.example/watch/1',
+        });
+      },
+      probe: () => Promise.reject(new SeraError('UNSUPPORTED_SOURCE', 'no')),
+    };
+    await expect(
+      new GenericProvider().resolve(new URL('https://origin-a.example/go'), crossOriginContext),
+    ).rejects.toMatchObject({
+      code: 'UNSUPPORTED_SOURCE',
+      detail: 'robots.txt disallows /watch/1',
+    });
+  });
 });

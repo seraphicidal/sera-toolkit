@@ -460,4 +460,47 @@ describe('resolveEmbeddedMedia', () => {
     expect(fetchText).toHaveBeenCalledTimes(2);
     expect(ssrfChecked.media.map((m) => m.url)).toEqual(['https://cdn.example.com/ok.mp4']);
   });
+
+  it('re-checks robots.txt when an embed redirects to another origin or path', async () => {
+    const checked: string[] = [];
+    const checkRobots = vi.fn(async (url: URL) => {
+      checked.push(url.toString());
+      if (url.hostname === 'blocked-after-redirect.example' || url.pathname === '/private/frame') {
+        throw seraError('ROBOTS_DISALLOWED');
+      }
+    });
+
+    const fetchText = vi.fn(async (url: URL) => {
+      if (url.toString() === 'https://entry.example/go-cross') {
+        return {
+          url: 'https://blocked-after-redirect.example/player',
+          body: '<video src="https://cdn.example/secret-cross.mp4"></video>',
+        };
+      }
+      if (url.toString() === 'https://entry.example/go-path') {
+        return {
+          url: 'https://entry.example/private/frame',
+          body: '<video src="https://cdn.example/secret-path.mp4"></video>',
+        };
+      }
+      return { url: url.toString(), body: '' };
+    });
+
+    const result = await resolveEmbeddedMedia(
+      [
+        { url: 'https://entry.example/go-cross', source: 'iframe' },
+        { url: 'https://entry.example/go-path', source: 'iframe' },
+      ],
+      pageUrl,
+      { fetchText, checkRobots },
+    );
+
+    expect(result.media).toEqual([]);
+    expect(checked).toEqual([
+      'https://entry.example/go-cross',
+      'https://blocked-after-redirect.example/player',
+      'https://entry.example/go-path',
+      'https://entry.example/private/frame',
+    ]);
+  });
 });

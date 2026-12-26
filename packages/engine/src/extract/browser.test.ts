@@ -1,14 +1,22 @@
+import { spawn } from 'node:child_process';
+import { getEventListeners } from 'node:events';
 import { existsSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { SeraError } from '../errors.js';
 import { EgressGuard } from '../security/egress.js';
 import { isPublicAddress } from '../security/ip.js';
 import {
   buildChromiumArgs,
   findBrowserExecutable,
+  launchChromiumSession,
+  raceWithTimeout,
   sniffPageMedia,
+  waitForDevToolsWsUrl,
   type BrowserLauncher,
   type BrowserLaunchRequest,
   type CdpClient,
@@ -17,7 +25,7 @@ import {
 interface MockCdpHarness {
   readonly cdp: CdpClient;
   readonly commands: { readonly method: string; readonly params?: Record<string, unknown> }[];
-  emit(event: string, params: Record<string, unknown>): void;
+  emit(event: string, params: Record<string, unknown>, sessionId?: string): void;
   closed: boolean;
 }
 
@@ -27,19 +35,24 @@ function createMockCdp(
     params: Record<string, unknown> | undefined,
     harness: MockCdpHarness,
   ) => Promise<Record<string, unknown>> | Record<string, unknown>,
+  options: { readonly pageSessionId?: string } = {},
 ): MockCdpHarness {
-  const listeners = new Map<string, Set<(params: Record<string, unknown>) => void>>();
+  const listeners = new Map<
+    string,
+    Set<(params: Record<string, unknown>, sessionId?: string) => void>
+  >();
   const commands: { readonly method: string; readonly params?: Record<string, unknown> }[] = [];
 
   const harness: MockCdpHarness = {
     commands,
     closed: false,
-    emit(event, params) {
+    emit(event, params, sessionId) {
       const set = listeners.get(event);
       if (!set) return;
-      for (const listener of [...set]) listener(params);
+      for (const listener of [...set]) listener(params, sessionId);
     },
     cdp: {
+      ...(options.pageSessionId ? { pageSessionId: options.pageSessionId } : {}),
       async send(method, params) {
         commands.push({ method, ...(params ? { params } : {}) });
         return await handler(method, params, harness);
@@ -1011,6 +1024,386 @@ describe('sniffPageMedia abort, timeout, and concurrency hygiene', () => {
     expect(results).toHaveLength(4);
     expect(peak).toBe(2);
     expect(active).toBe(0);
+  });
+
+  it('detaches abort listeners and emits no unhandledRejection when signal aborts after raceWithTimeout and sniffPageMedia resolve', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const raceController = new AbortController();
+      const raceRes = await raceWithTimeout(Promise.resolve('done'), 10_000, raceController.signal);
+      expect(raceRes).toEqual({ timedOut: false, value: 'done' });
+      expect(getEventListeners(raceController.signal, 'abort')).toHaveLength(0);
+      raceController.abort();
+
+      const sniffController = new AbortController();
+      const launcher: BrowserLauncher = async () => {
+        const harness = createMockCdp((method, _params, h) => {
+          if (method === 'Page.navigate') {
+            queueMicrotask(() => {
+              h.emit('Network.requestWillBeSent', {
+                requestId: 'req-1',
+                type: 'Fetch',
+                request: { url: 'https://cdn.example.com/hls/master.m3u8', method: 'GET' },
+              });
+              h.emit('Network.responseReceived', {
+                requestId: 'req-1',
+                type: 'Fetch',
+                response: {
+                  url: 'https://cdn.example.com/hls/master.m3u8',
+                  status: 200,
+                  mimeType: 'application/vnd.apple.mpegurl',
+                },
+              });
+              h.emit('Page.loadEventFired', {});
+            });
+            return { frameId: 'f1' };
+          }
+          return { result: { value: { drmObserved: false, media: [], embeds: [] } } };
+        });
+        return { cdp: harness.cdp, close: () => harness.cdp.close() };
+      };
+
+      const sniffRes = await sniffPageMedia(new URL('https://example.com/e1'), {
+        proxyUrl: 'http://127.0.0.1:43210',
+        timeoutMs: 10_000,
+        settleMs: 50,
+        signal: sniffController.signal,
+        launcher,
+      });
+      expect(sniffRes.media).toHaveLength(1);
+      expect(getEventListeners(sniffController.signal, 'abort')).toHaveLength(0);
+      sniffController.abort();
+
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('drains noisy Chromium stderr after waitForDevToolsWsUrl settles without pipe deadlock', async () => {
+    const script = [
+      'process.stderr.write("DevTools listening on ws://127.0.0.1:41234/devtools/browser/noisy-uuid\\n");',
+      'const block = "E".repeat(16384) + "\\n";',
+      'let count = 0;',
+      'function writeMore() {',
+      '  while (count < 64) {',
+      '    count += 1;',
+      '    if (!process.stderr.write(block)) {',
+      '      process.stderr.once("drain", writeMore);',
+      '      return;',
+      '    }',
+      '  }',
+      '  process.exit(0);',
+      '}',
+      'setTimeout(writeMore, 20);',
+    ].join('\n');
+
+    const child = spawn(process.execPath, ['-e', script], {
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const stderrEvents: string[] = [];
+    const origOff = child.stderr.off.bind(child.stderr);
+    const origResume = child.stderr.resume.bind(child.stderr);
+    vi.spyOn(child.stderr, 'off').mockImplementation((event, listener) => {
+      if (event === 'data') stderrEvents.push('off-data');
+      return origOff(event, listener);
+    });
+    vi.spyOn(child.stderr, 'resume').mockImplementation(() => {
+      stderrEvents.push('resume');
+      return origResume();
+    });
+    try {
+      const wsUrl = await waitForDevToolsWsUrl(child, 5_000);
+      expect(wsUrl).toBe('ws://127.0.0.1:41234/devtools/browser/noisy-uuid');
+      const offIdx = stderrEvents.indexOf('off-data');
+      expect(offIdx).toBeGreaterThanOrEqual(0);
+      expect(stderrEvents.slice(offIdx + 1)).toContain('resume');
+
+      const exited = await new Promise<number | null | 'deadlocked'>((resolve) => {
+        if (child.exitCode !== null) {
+          resolve(child.exitCode);
+          return;
+        }
+        const timer = setTimeout(() => {
+          child.off('exit', onExit);
+          resolve('deadlocked');
+        }, 2_000);
+        const onExit = (code: number | null) => {
+          clearTimeout(timer);
+          resolve(code);
+        };
+        child.once('exit', onExit);
+      });
+      expect(exited).toBe(0);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }
+  });
+
+  it('waits for trailing newline on split DevTools stderr chunks', async () => {
+    const script = [
+      'process.stderr.write("DevTools listening on ws://127.0.0.1:41235/devtools/browser/abc-123");',
+      'setTimeout(() => {',
+      '  process.stderr.write("-def-456\\r\\n");',
+      '  setTimeout(() => process.exit(0), 30);',
+      '}, 40);',
+    ].join('\n');
+
+    const child = spawn(process.execPath, ['-e', script], {
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      const wsUrl = await waitForDevToolsWsUrl(child, 5_000);
+      expect(wsUrl).toBe('ws://127.0.0.1:41235/devtools/browser/abc-123-def-456');
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }
+  });
+
+  it('memoizes concurrent close() calls in launchChromiumSession until process exits', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'sera-close-memo-'));
+    const exitMarker = join(tempDir, 'exited.flag');
+    const fakeBrowserScript = [
+      'const crypto = require("node:crypto");',
+      'const fs = require("node:fs");',
+      'const http = require("node:http");',
+      'const marker = process.argv[1];',
+      'function sendText(socket, obj) {',
+      '  const payload = Buffer.from(JSON.stringify(obj), "utf8");',
+      '  const header = payload.length < 126',
+      '    ? Buffer.from([0x81, payload.length])',
+      '    : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);',
+      '  socket.write(Buffer.concat([header, payload]));',
+      '}',
+      'const server = http.createServer();',
+      'server.on("upgrade", (req, socket) => {',
+      '  const key = req.headers["sec-websocket-key"];',
+      '  const accept = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");',
+      '  socket.write("HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: " + accept + "\\r\\n\\r\\n");',
+      '  let buf = Buffer.alloc(0);',
+      '  socket.on("data", (chunk) => {',
+      '    buf = Buffer.concat([buf, chunk]);',
+      '    while (buf.length >= 2) {',
+      '      const masked = (buf[1] & 0x80) !== 0;',
+      '      let len = buf[1] & 0x7f;',
+      '      let off = 2;',
+      '      if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }',
+      '      else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }',
+      '      const frameLen = off + (masked ? 4 : 0) + len;',
+      '      if (buf.length < frameLen) return;',
+      '      const mask = masked ? buf.subarray(off, off + 4) : null;',
+      '      const dataStart = off + (masked ? 4 : 0);',
+      '      const body = Buffer.from(buf.subarray(dataStart, dataStart + len));',
+      '      if (mask) { for (let i = 0; i < body.length; i += 1) body[i] ^= mask[i % 4]; }',
+      '      buf = buf.subarray(frameLen);',
+      '      let msg; try { msg = JSON.parse(body.toString("utf8")); } catch { continue; }',
+      '      if (msg.method === "Target.createBrowserContext") sendText(socket, { id: msg.id, result: { browserContextId: "ctx-1" } });',
+      '      else if (msg.method === "Target.createTarget") sendText(socket, { id: msg.id, result: { targetId: "tgt-1" } });',
+      '      else if (msg.method === "Target.attachToTarget") sendText(socket, { id: msg.id, result: { sessionId: "page-1" } });',
+      '      else if (msg.method === "Target.setAutoAttach") sendText(socket, { id: msg.id, result: {} });',
+      '      else if (msg.method === "Target.disposeBrowserContext") sendText(socket, { id: msg.id, result: {} });',
+      '      else if (msg.method === "Browser.close") {',
+      '        sendText(socket, { id: msg.id, result: {} });',
+      '        setTimeout(() => { fs.writeFileSync(marker, "done"); server.close(() => process.exit(0)); }, 220);',
+      '      }',
+      '    }',
+      '  });',
+      '});',
+      'server.listen(0, "127.0.0.1", () => {',
+      '  const port = server.address().port;',
+      '  process.stderr.write("DevTools listening on ws://127.0.0.1:" + port + "/devtools/browser/mock-close\\n");',
+      '});',
+    ].join('\n');
+
+    try {
+      const session = await launchChromiumSession({
+        executablePath: process.execPath,
+        args: ['-e', fakeBrowserScript, exitMarker],
+        userDataDir: tempDir,
+        timeoutMs: 5_000,
+      });
+
+      const firstClose = session.close();
+      const secondClose = session.close();
+      await secondClose;
+      expect(existsSync(exitMarker)).toBe(true);
+      await firstClose;
+    } finally {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it('aborts per-launch controller and awaits launcher cleanup on launch timeout before removing userDataDir', async () => {
+    let launchDir = '';
+    let launchSignalAborted = false;
+    let dirExistedDuringCleanup = false;
+    let cleanupFinished = false;
+
+    const launcher: BrowserLauncher = async (req) => {
+      launchDir = req.userDataDir;
+      await new Promise<void>((resolve) => {
+        req.signal?.addEventListener(
+          'abort',
+          () => {
+            launchSignalAborted = true;
+            setTimeout(() => {
+              dirExistedDuringCleanup = existsSync(req.userDataDir);
+              cleanupFinished = true;
+              resolve();
+            }, 60);
+          },
+          { once: true },
+        );
+      });
+      throw new Error('aborted launch');
+    };
+
+    expect(
+      await errorCodeOf(
+        sniffPageMedia(new URL('https://example.com/timeout-abort'), {
+          proxyUrl: 'http://127.0.0.1:43210',
+          timeoutMs: 120,
+          launcher,
+        }),
+      ),
+    ).toBe('TIMEOUT');
+
+    expect(launchSignalAborted).toBe(true);
+    expect(cleanupFinished).toBe(true);
+    expect(dirExistedDuringCleanup).toBe(true);
+    expect(existsSync(launchDir)).toBe(false);
+  });
+
+  it('gates page lifecycle events on pageSessionId and isolates colliding requestIds across iframe sessions', async () => {
+    const launcher: BrowserLauncher = async () => {
+      const harness = createMockCdp(
+        (method, _params, h) => {
+          if (method === 'Page.navigate') {
+            queueMicrotask(() => {
+              h.emit('Page.loadEventFired', {}, 'iframe-session-1');
+              h.emit(
+                'Network.requestWillBeSent',
+                {
+                  requestId: '1',
+                  type: 'Fetch',
+                  request: {
+                    url: 'https://cdn.example.com/main/master.m3u8',
+                    method: 'GET',
+                    headers: { Referer: 'https://example.com/main-page' },
+                  },
+                },
+                'main-session-1',
+              );
+              h.emit(
+                'Network.requestWillBeSent',
+                {
+                  requestId: '1',
+                  type: 'Media',
+                  request: {
+                    url: 'https://cdn.example.com/iframe/ad.mp4',
+                    method: 'GET',
+                    headers: { Referer: 'https://iframe.example.com/frame' },
+                  },
+                },
+                'iframe-session-1',
+              );
+              h.emit(
+                'Network.responseReceived',
+                {
+                  requestId: '1',
+                  type: 'Fetch',
+                  response: {
+                    url: 'https://cdn.example.com/main/master.m3u8',
+                    status: 200,
+                    mimeType: 'application/vnd.apple.mpegurl',
+                  },
+                },
+                'main-session-1',
+              );
+              h.emit(
+                'Network.responseReceived',
+                {
+                  requestId: '1',
+                  type: 'Media',
+                  response: {
+                    url: 'https://cdn.example.com/iframe/ad.mp4',
+                    status: 200,
+                    mimeType: 'video/mp4',
+                    headers: { 'content-length': '200000' },
+                  },
+                },
+                'iframe-session-1',
+              );
+              setTimeout(() => {
+                h.emit(
+                  'Network.requestWillBeSent',
+                  {
+                    requestId: '2',
+                    type: 'Media',
+                    request: {
+                      url: 'https://cdn.example.com/main/after-load.mp4',
+                      method: 'GET',
+                      headers: { Referer: 'https://example.com/main-page' },
+                    },
+                  },
+                  'main-session-1',
+                );
+                h.emit(
+                  'Network.responseReceived',
+                  {
+                    requestId: '2',
+                    type: 'Media',
+                    response: {
+                      url: 'https://cdn.example.com/main/after-load.mp4',
+                      status: 200,
+                      mimeType: 'video/mp4',
+                      headers: { 'content-length': '500000' },
+                    },
+                  },
+                  'main-session-1',
+                );
+                h.emit('Page.loadEventFired', {}, 'main-session-1');
+              }, 80);
+            });
+            return { frameId: 'f1' };
+          }
+          return { result: { value: { drmObserved: false, media: [], embeds: [] } } };
+        },
+        { pageSessionId: 'main-session-1' },
+      );
+      return { cdp: harness.cdp, close: () => harness.cdp.close() };
+    };
+
+    const result = await sniffPageMedia(new URL('https://example.com/main-page'), {
+      proxyUrl: 'http://127.0.0.1:43210',
+      settleMs: 25,
+      timeoutMs: 3_000,
+      launcher,
+    });
+
+    const master = result.media.find((m) => m.url === 'https://cdn.example.com/main/master.m3u8');
+    const iframeMp4 = result.media.find((m) => m.url === 'https://cdn.example.com/iframe/ad.mp4');
+    const afterLoad = result.media.find(
+      (m) => m.url === 'https://cdn.example.com/main/after-load.mp4',
+    );
+    expect(master?.headers?.referer).toBe('https://example.com/main-page');
+    expect(iframeMp4?.headers?.referer).toBe('https://iframe.example.com/frame');
+    expect(afterLoad).toBeDefined();
   });
 });
 
