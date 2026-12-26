@@ -30,6 +30,23 @@ class FormattersAndSafetyTest {
     }
 
     @Test
+    fun safeDownloadPathSupportsLongSignedThumbTokensAndRejectsQueryAndFragment() {
+        val prefix = "/api/thumb/"
+        val longToken3000 = prefix + "a".repeat(3_000 - prefix.length)
+        val maxToken4200 = prefix + "b".repeat(4_200 - prefix.length)
+        val overLimit4201 = prefix + "c".repeat(4_201 - prefix.length)
+
+        assertTrue(Formatters.isSafeDownloadPath(longToken3000))
+        assertTrue(Formatters.isSafeDownloadPath(maxToken4200))
+        assertFalse(Formatters.isSafeDownloadPath(overLimit4201))
+
+        assertFalse(Formatters.isSafeDownloadPath("/api/thumb/tok123?foo=bar"))
+        assertFalse(Formatters.isSafeDownloadPath("/api/thumb/tok123#section"))
+        assertFalse(Formatters.isSafeDownloadPath("/api/jobs/abc123/download?extra=1"))
+        assertFalse(Formatters.isSafeDownloadPath("/api/jobs/abc123/download#frag"))
+    }
+
+    @Test
     fun safeViewMimeTypeNormalizesImageJpgAndBlocksSvg() {
         assertEquals("image/jpeg", DeviceDownloadManager.safeViewMimeType("image/jpg"))
         assertEquals("image/jpeg", DeviceDownloadManager.safeViewMimeType("image/jpeg; charset=binary"))

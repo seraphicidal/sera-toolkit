@@ -149,13 +149,14 @@ object Formatters {
         return badges
     }
 
+    private const val MAX_SAFE_DOWNLOAD_PATH_LENGTH = 4_200
+
     fun isSafeDownloadPath(path: String?): Boolean {
-        if (path.isNullOrBlank() || path.length > 2_048) return false
+        if (path.isNullOrBlank() || path.length > MAX_SAFE_DOWNLOAD_PATH_LENGTH) return false
         if (!path.startsWith("/api/") || path.startsWith("//")) return false
-        if (path.contains('\\') || path.contains('@')) return false
+        if (path.contains('\\') || path.contains('@') || path.contains('?') || path.contains('#')) return false
         if (path.any { it.code < 0x20 || it.code == 0x7f }) return false
-        val pathOnly = path.substringBefore('?').substringBefore('#')
-        for (segment in pathOnly.split('/')) {
+        for (segment in path.split('/')) {
             if (segment == "." || segment == "..") return false
             val decoded = try {
                 URLDecoder.decode(segment, StandardCharsets.UTF_8.name())
