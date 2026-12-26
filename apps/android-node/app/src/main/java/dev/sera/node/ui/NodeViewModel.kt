@@ -20,8 +20,10 @@ import dev.sera.node.data.ConnectionTestResult
 import dev.sera.node.data.EnvConfigParser
 import dev.sera.node.data.FatalAuthException
 import dev.sera.node.data.LogEntry
+import dev.sera.node.data.NodePreferences
 import dev.sera.node.data.NodeSettings
 import dev.sera.node.data.ParsedEnvConfig
+import dev.sera.node.data.SecretCipherException
 import dev.sera.node.data.SeraNodeApiClient
 import dev.sera.node.data.ThemePreference
 import dev.sera.node.model.NetworkState
@@ -29,6 +31,7 @@ import dev.sera.node.model.NodeRole
 import dev.sera.node.model.TaskActivityEntry
 import dev.sera.node.service.NodeForegroundService
 import dev.sera.node.service.NodeRuntimeSnapshot
+import dev.sera.node.service.NodeServiceState
 import dev.sera.node.updater.UpdateState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -68,6 +71,13 @@ sealed interface ConnectionTestUiState {
     data class Error(val message: String, val isAuthError: Boolean = false) : ConnectionTestUiState
 }
 
+@Immutable
+data class SecretStorageRePairState(
+    val requiresRePair: Boolean = false,
+    val message: String? = null,
+    val unreadableFields: Set<String> = emptySet(),
+)
+
 class NodeViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     private val preferences = ServiceLocator.preferences(appContext)
@@ -77,6 +87,7 @@ class NodeViewModel(application: Application) : AndroidViewModel(application) {
     private val connectivityMonitor = ServiceLocator.connectivityMonitor(appContext)
     private val updateCoordinator = ServiceLocator.updateCoordinator(appContext)
     private val appSelfUpdater = ServiceLocator.appSelfUpdater(appContext)
+    private val runtimeTracker = ServiceLocator.runtimeTracker()
 
     val settings: StateFlow<NodeSettings> = preferences.settings.stateIn(
         scope = viewModelScope,
@@ -93,7 +104,7 @@ class NodeViewModel(application: Application) : AndroidViewModel(application) {
             initialValue = ThemePreference.SYSTEM,
         )
 
-    val snapshot: StateFlow<NodeRuntimeSnapshot> = ServiceLocator.runtimeTracker().snapshot
+    val snapshot: StateFlow<NodeRuntimeSnapshot> = runtimeTracker.snapshot
 
     val networkState: StateFlow<NetworkState> = connectivityMonitor.networkState
 
@@ -116,6 +127,9 @@ class NodeViewModel(application: Application) : AndroidViewModel(application) {
     private val _connectionTestState = MutableStateFlow<ConnectionTestUiState>(ConnectionTestUiState.Idle)
     val connectionTestState: StateFlow<ConnectionTestUiState> = _connectionTestState.asStateFlow()
 
+    private val _secretStorageState = MutableStateFlow(SecretStorageRePairState())
+    val secretStorageState: StateFlow<SecretStorageRePairState> = _secretStorageState.asStateFlow()
+
     private var connectionTestJob: Job? = null
     private var activityRefreshJob: Job? = null
     private var lastClearedLogs: List<LogEntry> = emptyList()
@@ -123,6 +137,37 @@ class NodeViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             updateCoordinator.refreshToolsStatus()
+        }
+        viewModelScope.launch {
+            preferences.settings
+                .map { it.unreadableSecretFields }
+                .distinctUntilChanged()
+                .collect { unreadableFields ->
+                    val nextState = resolveSecretStorageState(unreadableFields)
+                    val previousState = _secretStorageState.value
+                    _secretStorageState.value = nextState
+                    if (nextState.requiresRePair && nextState.message != null) {
+                        logStore.error("SECURITY", nextState.message)
+                        if (NodePreferences.FIELD_NODE_TOKEN in unreadableFields) {
+                            runtimeTracker.update { snap ->
+                                if (!snap.isServiceRunning || snap.serviceState == NodeServiceState.UNCONFIGURED) {
+                                    snap.copy(lastError = nextState.message)
+                                } else {
+                                    snap
+                                }
+                            }
+                        }
+                        emitMessage(nextState.message)
+                    } else if (previousState.requiresRePair && !nextState.requiresRePair) {
+                        runtimeTracker.update { snap ->
+                            if (snap.lastError == previousState.message) {
+                                snap.copy(lastError = null)
+                            } else {
+                                snap
+                            }
+                        }
+                    }
+                }
         }
     }
 
@@ -152,6 +197,12 @@ class NodeViewModel(application: Application) : AndroidViewModel(application) {
     fun startNode() {
         viewModelScope.launch {
             val current = preferences.current()
+            if (NodePreferences.FIELD_NODE_TOKEN in current.unreadableSecretFields) {
+                val state = resolveSecretStorageState(current.unreadableSecretFields)
+                _secretStorageState.value = state
+                emitMessage(state.message ?: KEYSTORE_REPAIR_FALLBACK_MESSAGE)
+                return@launch
+            }
             if (!current.isConfigured) {
                 emitMessage("Configure Server URL and Node Token in Settings first")
                 return@launch
@@ -269,31 +320,44 @@ class NodeViewModel(application: Application) : AndroidViewModel(application) {
         themePreference: ThemePreference,
     ) {
         viewModelScope.launch {
-            preferences.saveConfiguration(
-                apiBaseUrl = apiBaseUrl,
-                nodeToken = nodeToken,
-                nodeId = nodeId,
-                nodeRole = nodeRole,
-                enableYoutube = enableYoutube,
-                enableInstagram = enableInstagram,
-                enableAllProviders = enableAllProviders,
-                instagramSessionId = instagramSessionId,
-                youtubePlayerClients = youtubePlayerClients,
-                youtubePotProviderUrl = youtubePotProviderUrl,
-                redditClientId = redditClientId,
-                redditClientSecret = redditClientSecret,
-                allowCellular = allowCellular,
-                allowWifi = allowWifi,
-                onlyWhileCharging = onlyWhileCharging,
-                autoStartOnBoot = autoStartOnBoot,
-                autoUpdateApp = autoUpdateApp,
-                autoUpdateTools = autoUpdateTools,
-                preferredCapacity = preferredCapacity,
-                githubReleasesRepo = githubReleasesRepo,
-                themePreference = themePreference,
-            )
-            logStore.info("NODE", "Configuration saved")
-            emitMessage("Settings saved")
+            try {
+                preferences.saveConfiguration(
+                    apiBaseUrl = apiBaseUrl,
+                    nodeToken = nodeToken,
+                    nodeId = nodeId,
+                    nodeRole = nodeRole,
+                    enableYoutube = enableYoutube,
+                    enableInstagram = enableInstagram,
+                    enableAllProviders = enableAllProviders,
+                    instagramSessionId = instagramSessionId,
+                    youtubePlayerClients = youtubePlayerClients,
+                    youtubePotProviderUrl = youtubePotProviderUrl,
+                    redditClientId = redditClientId,
+                    redditClientSecret = redditClientSecret,
+                    allowCellular = allowCellular,
+                    allowWifi = allowWifi,
+                    onlyWhileCharging = onlyWhileCharging,
+                    autoStartOnBoot = autoStartOnBoot,
+                    autoUpdateApp = autoUpdateApp,
+                    autoUpdateTools = autoUpdateTools,
+                    preferredCapacity = preferredCapacity,
+                    githubReleasesRepo = githubReleasesRepo,
+                    themePreference = themePreference,
+                )
+                val updated = preferences.current()
+                _secretStorageState.value = resolveSecretStorageState(updated.unreadableSecretFields)
+                logStore.info("NODE", "Configuration saved")
+                emitMessage("Settings saved")
+            } catch (error: SecretCipherException) {
+                val message = formatKeystoreWriteFailureMessage(error)
+                _secretStorageState.value = SecretStorageRePairState(
+                    requiresRePair = true,
+                    message = message,
+                    unreadableFields = settings.value.unreadableSecretFields,
+                )
+                logStore.error("SECURITY", message)
+                emitMessage(message)
+            }
         }
     }
 
@@ -305,10 +369,23 @@ class NodeViewModel(application: Application) : AndroidViewModel(application) {
     fun applyImportedEnvConfig(parsed: ParsedEnvConfig) {
         if (parsed.importedFields.isNotEmpty()) {
             viewModelScope.launch {
-                preferences.applyImportedEnv(parsed)
-                val summary = parsed.importedFields.joinToString(", ")
-                logStore.info("NODE", "Imported from .env: $summary")
-                emitMessage("Imported: $summary")
+                try {
+                    preferences.applyImportedEnv(parsed)
+                    val updated = preferences.current()
+                    _secretStorageState.value = resolveSecretStorageState(updated.unreadableSecretFields)
+                    val summary = parsed.importedFields.joinToString(", ")
+                    logStore.info("NODE", "Imported from .env: $summary")
+                    emitMessage("Imported: $summary")
+                } catch (error: SecretCipherException) {
+                    val message = formatKeystoreWriteFailureMessage(error)
+                    _secretStorageState.value = SecretStorageRePairState(
+                        requiresRePair = true,
+                        message = message,
+                        unreadableFields = settings.value.unreadableSecretFields,
+                    )
+                    logStore.error("SECURITY", message)
+                    emitMessage(message)
+                }
             }
         } else {
             emitMessage("No recognized SERA_* keys found")
@@ -428,4 +505,41 @@ class NodeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun installUnknownAppsIntent(): Intent = appSelfUpdater.createInstallUnknownAppsIntent(appContext)
+
+    companion object {
+        private const val KEYSTORE_REPAIR_FALLBACK_MESSAGE =
+            "Android Keystore could not decrypt saved credentials. Re-enter your Node Token in Settings to re-pair."
+
+        internal fun resolveSecretStorageState(unreadableFields: Set<String>): SecretStorageRePairState {
+            if (unreadableFields.isEmpty()) {
+                return SecretStorageRePairState()
+            }
+            val message = if (NodePreferences.FIELD_NODE_TOKEN in unreadableFields) {
+                KEYSTORE_REPAIR_FALLBACK_MESSAGE
+            } else {
+                val labels = unreadableFields.map { field ->
+                    when (field) {
+                        NodePreferences.FIELD_INSTAGRAM_SESSION_ID -> "Instagram Session ID"
+                        NodePreferences.FIELD_REDDIT_CLIENT_SECRET -> "Reddit Client Secret"
+                        else -> field
+                    }
+                }.sorted().joinToString(", ")
+                "Android Keystore could not decrypt saved $labels. Re-enter credentials in Settings to re-pair."
+            }
+            return SecretStorageRePairState(
+                requiresRePair = true,
+                message = message,
+                unreadableFields = unreadableFields,
+            )
+        }
+
+        internal fun formatKeystoreWriteFailureMessage(error: SecretCipherException): String {
+            val detail = error.message?.trim()?.takeIf { it.isNotEmpty() }
+            return if (detail != null) {
+                "Could not encrypt credentials with Android Keystore ($detail). Re-pair in Settings after unlocking the device."
+            } else {
+                "Could not encrypt credentials with Android Keystore. Re-pair in Settings after unlocking the device."
+            }
+        }
+    }
 }

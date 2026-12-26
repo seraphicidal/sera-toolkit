@@ -829,9 +829,22 @@ class SeraNodeApiClient(
         )
     }
 
-    private fun isTrustedGithubUrl(rawUrl: String): Boolean {
+    internal fun isTrustedGithubUrl(rawUrl: String): Boolean {
         val parsed = rawUrl.trim().toHttpUrlOrNull() ?: return false
-        if (parsed.scheme == "https") return true
+        if (parsed.encodedUsername.isNotEmpty() || parsed.encodedPassword.isNotEmpty()) return false
+        if (parsed.scheme == "https") {
+            val host = parsed.host.lowercase()
+            if (parsed.port == 443 && host in TRUSTED_GITHUB_HOSTS) return true
+            if (matchesBaseOrigin(parsed, githubWebBaseUrl) || matchesBaseOrigin(parsed, githubApiBaseUrl)) {
+                return true
+            }
+            if (parsed.port == 443) {
+                val webHost = githubWebBaseUrl.trim().toHttpUrlOrNull()?.host?.lowercase()
+                val apiHost = githubApiBaseUrl.trim().toHttpUrlOrNull()?.host?.lowercase()
+                return host == webHost || host == apiHost
+            }
+            return false
+        }
         if (parsed.scheme != "http") return false
         return matchesBaseOrigin(parsed, githubWebBaseUrl) || matchesBaseOrigin(parsed, githubApiBaseUrl)
     }
@@ -876,6 +889,12 @@ class SeraNodeApiClient(
     }
 
     companion object {
+        private val TRUSTED_GITHUB_HOSTS = setOf(
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "raw.githubusercontent.com",
+        )
         private val VALID_GITHUB_REPO = Regex("^[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}$")
         private val VALID_GITHUB_SEGMENT = Regex("^[A-Za-z0-9._+-]{1,64}$")
         private val VALID_GITHUB_ASSET = Regex("^[A-Za-z0-9._-]{1,128}$")

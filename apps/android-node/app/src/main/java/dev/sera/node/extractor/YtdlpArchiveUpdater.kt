@@ -28,6 +28,7 @@ private val SHA256_HEX_REGEX = Regex("^[a-f0-9]{64}$")
 
 class YtdlpArchiveUpdater(
     baseClient: OkHttpClient,
+    private val maxArchiveBytes: Long = MAX_YTDLP_BYTES,
 ) {
     private val downloadClient: OkHttpClient = baseClient.newBuilder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -64,6 +65,7 @@ class YtdlpArchiveUpdater(
             !force &&
             manifestSha != null &&
             targetBinaryFile.isFile &&
+            targetBinaryFile.length() <= maxArchiveBytes &&
             knownCurrent == manifest.version &&
             matchesSha256(targetBinaryFile, manifestSha)
         ) {
@@ -142,6 +144,16 @@ class YtdlpArchiveUpdater(
                                 lastError = "Empty yt-dlp response body"
                                 return@use null
                             }
+                            val declaredBytes = maxOf(
+                                body.contentLength(),
+                                res.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L,
+                            )
+                            if (declaredBytes > maxArchiveBytes) {
+                                call.cancel()
+                                staging.delete()
+                                lastError = "yt-dlp payload exceeds maximum size ($declaredBytes > $maxArchiveBytes bytes)"
+                                return@use null
+                            }
                             val digest = MessageDigest.getInstance("SHA-256")
                             val buffer = ByteArray(65_536)
                             var totalBytes = 0L
@@ -152,6 +164,10 @@ class YtdlpArchiveUpdater(
                                         currentCoroutineContext().ensureActive()
                                         val read = input.read(buffer)
                                         if (read <= 0) break
+                                        if (totalBytes + read > maxArchiveBytes) {
+                                            call.cancel()
+                                            throw IOException("yt-dlp payload exceeds maximum size ($maxArchiveBytes bytes)")
+                                        }
                                         output.write(buffer, 0, read)
                                         digest.update(buffer, 0, read)
                                         totalBytes += read
@@ -256,6 +272,8 @@ class YtdlpArchiveUpdater(
     )
 
     companion object {
+        const val MAX_YTDLP_BYTES: Long = 64L * 1024L * 1024L
+
         fun normalizeSha256(raw: String?): String =
             raw.orEmpty().trim().removePrefix("sha256:").removePrefix("SHA256:").trim().lowercase()
 

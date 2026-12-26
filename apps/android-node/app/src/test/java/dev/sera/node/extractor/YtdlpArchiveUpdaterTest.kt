@@ -5,6 +5,7 @@ import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -189,5 +190,108 @@ class YtdlpArchiveUpdaterTest {
         assertEquals("keep-me", unpinnedTarget.readText())
         assertEquals("/internal/extraction/updates/ytdlp", server.takeRequest().path)
         assertEquals(1, server.requestCount - 1)
+    }
+
+    @Test
+    fun rejectsYtdlpExceedingDeclaredContentLengthCapAndPreservesBinary() = runTest {
+        val overCapBytes = 64L * 1024L * 1024L + 1L
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("stub")
+                .setHeader("Content-Length", overCapBytes.toString())
+                .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END),
+        )
+
+        val target = File(tempDir, "yt-dlp").apply { writeText("keep-existing-binary") }
+        val marker = File(tempDir, "yt-dlp.sera-version").apply { writeText("2025.11.12\n") }
+        val updater = YtdlpArchiveUpdater(OkHttpClient())
+
+        val result = updater.updateFromManifest(
+            manifest = YtdlpUpdateInfo(
+                version = "2026.10.26",
+                assetName = "yt-dlp",
+                sha256 = "a".repeat(64),
+                url = "",
+                proxyPath = "/internal/extraction/updates/ytdlp",
+            ),
+            targetBinaryFile = target,
+            versionMarkerFile = marker,
+            currentInstalledVersion = "2025.11.12",
+            authToken = "node-secret-token",
+            apiBaseUrl = server.url("/").toString().trimEnd('/'),
+        )
+
+        assertFalse(result.updated)
+        assertFalse(result.sha256Verified)
+        assertTrue("Expected size cap error, got: ${result.message}", result.message.contains("maximum", ignoreCase = true))
+        assertEquals("keep-existing-binary", target.readText())
+        assertFalse(File(tempDir, "yt-dlp.download").exists())
+        assertEquals(64L * 1024L * 1024L, YtdlpArchiveUpdater.MAX_YTDLP_BYTES)
+    }
+
+    @Test
+    fun rejectsChunkedYtdlpExceedingStreamingByteCapAndDeletesStagingFile() = runTest {
+        val capBytes = 150_000L
+        val oversizedPayload = fakeZipapp(size = capBytes.toInt() + 1)
+        val exactPayload = fakeZipapp(size = capBytes.toInt())
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setChunkedBody(Buffer().write(oversizedPayload), 16_384),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setChunkedBody(Buffer().write(exactPayload), 16_384),
+        )
+
+        val target = File(tempDir, "yt-dlp").apply { writeText("existing-ytdlp") }
+        val marker = File(tempDir, "yt-dlp.sera-version").apply { writeText("2025.11.12\n") }
+        val updater = YtdlpArchiveUpdater(OkHttpClient(), maxArchiveBytes = capBytes)
+        val baseUrl = server.url("/").toString().trimEnd('/')
+
+        val overResult = updater.updateFromManifest(
+            manifest = YtdlpUpdateInfo(
+                version = "2026.10.26",
+                assetName = "yt-dlp",
+                sha256 = sha256(oversizedPayload),
+                url = "",
+                proxyPath = "/internal/extraction/updates/ytdlp",
+            ),
+            targetBinaryFile = target,
+            versionMarkerFile = marker,
+            currentInstalledVersion = "2025.11.12",
+            authToken = "node-secret-token",
+            apiBaseUrl = baseUrl,
+        )
+
+        assertFalse(overResult.updated)
+        assertFalse(overResult.sha256Verified)
+        assertTrue(
+            "Expected size cap error, got: ${overResult.message}",
+            overResult.message.contains("maximum", ignoreCase = true),
+        )
+        assertEquals("existing-ytdlp", target.readText())
+        assertFalse(File(tempDir, "yt-dlp.download").exists())
+
+        val exactResult = updater.updateFromManifest(
+            manifest = YtdlpUpdateInfo(
+                version = "2026.10.26",
+                assetName = "yt-dlp",
+                sha256 = sha256(exactPayload),
+                url = "",
+                proxyPath = "/internal/extraction/updates/ytdlp",
+            ),
+            targetBinaryFile = target,
+            versionMarkerFile = marker,
+            currentInstalledVersion = "2025.11.12",
+            authToken = "node-secret-token",
+            apiBaseUrl = baseUrl,
+        )
+
+        assertTrue(exactResult.updated)
+        assertTrue(exactResult.sha256Verified)
+        assertEquals(capBytes, target.length())
     }
 }

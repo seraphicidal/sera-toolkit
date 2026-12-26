@@ -14,11 +14,17 @@ import dev.sera.node.model.NodeRole
 import dev.sera.node.model.NodeRuntimeConfig
 import dev.sera.node.model.ProviderHotConfig
 import dev.sera.node.model.SeraJson
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class ThemePreference(val storageValue: String, val label: String) {
     LIGHT("light", "Light"),
@@ -63,6 +69,8 @@ data class NodeSettings(
     val completedTasksCount: Long = 0L,
     val failedTasksCount: Long = 0L,
     val themePreference: ThemePreference = ThemePreference.SYSTEM,
+    val hasUnreadableSecrets: Boolean = false,
+    val unreadableSecretFields: Set<String> = emptySet(),
 ) {
     val isConfigured: Boolean
         get() = apiBaseUrl.isNotBlank() && nodeToken.isNotBlank()
@@ -132,8 +140,15 @@ data class NodeSettings(
 
 private val Context.nodeDataStore: DataStore<Preferences> by preferencesDataStore(name = "sera_node_prefs")
 
-class NodePreferences(private val context: Context) {
-    private object Keys {
+class NodePreferences internal constructor(
+    private val dataStore: DataStore<Preferences>,
+    private val migrationScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+) {
+    constructor(context: Context) : this(
+        dataStore = context.applicationContext.nodeDataStore,
+    )
+
+    internal object Keys {
         val API_BASE_URL = stringPreferencesKey("api_base_url")
         val NODE_TOKEN = stringPreferencesKey("node_token")
         val NODE_ID = stringPreferencesKey("node_id")
@@ -171,6 +186,7 @@ class NodePreferences(private val context: Context) {
 
     private val decryptedSecretCache = ConcurrentHashMap<String, String>()
     private val unreadableSecretCiphertexts = ConcurrentHashMap.newKeySet<String>()
+    private val legacyMigrationScheduled = AtomicBoolean(false)
 
     private fun decodeHotConfig(rawHotConfig: String?): ProviderHotConfig? {
         if (rawHotConfig.isNullOrBlank()) return null
@@ -183,10 +199,22 @@ class NodePreferences(private val context: Context) {
         return parsed
     }
 
-    private fun decryptSecret(stored: String?): String =
-        resolveDecryptedSecret(stored, decryptedSecretCache, unreadableSecretCiphertexts)
+    private fun decryptSecretWithStatus(stored: String?): SecretDecryptResult =
+        resolveDecryptedSecretWithStatus(stored, decryptedSecretCache, unreadableSecretCiphertexts)
+
+    private fun triggerLegacyMigrationOnce() {
+        if (legacyMigrationScheduled.compareAndSet(false, true)) {
+            migrationScope.launch {
+                runCatching { migratePlaintextSecretsIfNeeded() }
+            }
+        }
+    }
 
     companion object {
+        const val FIELD_NODE_TOKEN = "node_token"
+        const val FIELD_INSTAGRAM_SESSION_ID = "instagram_session_id"
+        const val FIELD_REDDIT_CLIENT_SECRET = "reddit_client_secret"
+
         internal fun resolveDecryptedSecret(
             stored: String?,
             cache: MutableMap<String, String>,
@@ -211,19 +239,71 @@ class NodePreferences(private val context: Context) {
             return decrypted
         }
 
+        internal fun resolveDecryptedSecretWithStatus(
+            stored: String?,
+            cache: MutableMap<String, String>,
+            unreadableCiphertexts: MutableSet<String>? = null,
+            decryptor: (String) -> SecretDecryptResult = SecretCipher::decryptWithStatus,
+        ): SecretDecryptResult {
+            if (stored.isNullOrEmpty()) {
+                return SecretDecryptResult("", failed = false, isLegacyPlaintext = false)
+            }
+            if (!SecretCipher.isEncrypted(stored)) {
+                val trimmed = stored.trim()
+                return SecretDecryptResult(
+                    value = trimmed,
+                    failed = false,
+                    isLegacyPlaintext = trimmed.isNotEmpty(),
+                )
+            }
+            cache[stored]?.let { cached ->
+                return SecretDecryptResult(
+                    value = cached,
+                    failed = false,
+                    isLegacyPlaintext = false,
+                )
+            }
+            val result = decryptor(stored)
+            val trimmed = result.value.trim()
+            if (!result.failed && trimmed.isNotEmpty()) {
+                unreadableCiphertexts?.remove(stored)
+                if (cache.size > 32) {
+                    cache.clear()
+                }
+                cache[stored] = trimmed
+                return SecretDecryptResult(
+                    value = trimmed,
+                    failed = false,
+                    isLegacyPlaintext = false,
+                )
+            }
+            if (result.failed && unreadableCiphertexts != null) {
+                if (unreadableCiphertexts.size > 32) {
+                    unreadableCiphertexts.clear()
+                }
+                unreadableCiphertexts.add(stored)
+            }
+            return SecretDecryptResult(
+                value = if (result.failed) "" else trimmed,
+                failed = result.failed,
+                isLegacyPlaintext = false,
+            )
+        }
+
         internal fun resolveSecretForStorage(
             existingStored: String?,
             incomingPlaintext: String,
             unreadableCiphertexts: MutableSet<String>,
             decryptor: (String) -> SecretDecryptResult = SecretCipher::decryptWithStatus,
-            encryptor: (String) -> String = SecretCipher::encrypt,
+            encryptor: (String) -> String = SecretCipher::encryptNew,
         ): String {
             val trimmed = incomingPlaintext.trim()
             if (trimmed.isNotEmpty()) {
+                val encrypted = encryptor(trimmed)
                 if (!existingStored.isNullOrEmpty()) {
                     unreadableCiphertexts.remove(existingStored)
                 }
-                return encryptor(trimmed)
+                return encrypted
             }
             if (!existingStored.isNullOrEmpty() && SecretCipher.isEncrypted(existingStored)) {
                 if (existingStored in unreadableCiphertexts || decryptor(existingStored).failed) {
@@ -237,26 +317,44 @@ class NodePreferences(private val context: Context) {
     private fun encryptSecret(plaintext: String): String {
         val trimmed = plaintext.trim()
         if (trimmed.isEmpty()) return ""
-        return SecretCipher.encrypt(trimmed)
+        return SecretCipher.encryptNew(trimmed)
     }
 
-    val settings: Flow<NodeSettings> = context.nodeDataStore.data.map { prefs ->
+    val settings: Flow<NodeSettings> = dataStore.data.map { prefs ->
         val parsedHotConfig = decodeHotConfig(prefs[Keys.CACHED_PROVIDER_HOT_CONFIG])
+        val nodeTokenResult = decryptSecretWithStatus(prefs[Keys.NODE_TOKEN])
+        val instagramSessionResult = decryptSecretWithStatus(prefs[Keys.INSTAGRAM_SESSION_ID])
+        val redditSecretResult = decryptSecretWithStatus(prefs[Keys.REDDIT_CLIENT_SECRET])
+
+        val hasLegacyPlaintext =
+            nodeTokenResult.isLegacyPlaintext ||
+                instagramSessionResult.isLegacyPlaintext ||
+                redditSecretResult.isLegacyPlaintext
+        if (hasLegacyPlaintext && SecretCipher.isKeyStoreAvailable()) {
+            triggerLegacyMigrationOnce()
+        }
+
+        val unreadableFields = buildSet {
+            if (nodeTokenResult.failed) add(FIELD_NODE_TOKEN)
+            if (instagramSessionResult.failed) add(FIELD_INSTAGRAM_SESSION_ID)
+            if (redditSecretResult.failed) add(FIELD_REDDIT_CLIENT_SECRET)
+        }
+
         NodeSettings(
             apiBaseUrl = NodeSettings.normalizeBaseUrl(prefs[Keys.API_BASE_URL].orEmpty()),
-            nodeToken = decryptSecret(prefs[Keys.NODE_TOKEN]),
+            nodeToken = nodeTokenResult.value,
             nodeId = prefs[Keys.NODE_ID]?.trim()?.ifEmpty { "android-node" }?.take(64) ?: "android-node",
             nodeRole = NodeRole.fromStorage(prefs[Keys.NODE_ROLE]),
             enableYoutube = prefs[Keys.ENABLE_YOUTUBE] ?: true,
             enableInstagram = prefs[Keys.ENABLE_INSTAGRAM] ?: true,
             enableAllProviders = prefs[Keys.ENABLE_ALL_PROVIDERS] ?: true,
-            instagramSessionId = decryptSecret(prefs[Keys.INSTAGRAM_SESSION_ID]),
+            instagramSessionId = instagramSessionResult.value,
             youtubePlayerClients = prefs[Keys.YOUTUBE_PLAYER_CLIENTS].orEmpty().trim(),
             youtubePotProviderUrl = NodeSettings.normalizePotProviderUrl(
                 prefs[Keys.YOUTUBE_POT_PROVIDER_URL].orEmpty(),
             ),
             redditClientId = prefs[Keys.REDDIT_CLIENT_ID].orEmpty().trim(),
-            redditClientSecret = decryptSecret(prefs[Keys.REDDIT_CLIENT_SECRET]),
+            redditClientSecret = redditSecretResult.value,
             allowCellular = prefs[Keys.ALLOW_CELLULAR] ?: true,
             allowWifi = prefs[Keys.ALLOW_WIFI] ?: true,
             onlyWhileCharging = prefs[Keys.ONLY_WHILE_CHARGING] ?: false,
@@ -276,6 +374,8 @@ class NodePreferences(private val context: Context) {
             completedTasksCount = prefs[Keys.COMPLETED_TASKS_COUNT] ?: 0L,
             failedTasksCount = prefs[Keys.FAILED_TASKS_COUNT] ?: 0L,
             themePreference = ThemePreference.fromStorage(prefs[Keys.THEME_PREFERENCE]),
+            hasUnreadableSecrets = unreadableFields.isNotEmpty(),
+            unreadableSecretFields = unreadableFields,
         )
     }
 
@@ -283,13 +383,21 @@ class NodePreferences(private val context: Context) {
 
     suspend fun migratePlaintextSecretsIfNeeded() {
         if (!SecretCipher.isKeyStoreAvailable()) return
-        context.nodeDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             for (key in listOf(Keys.NODE_TOKEN, Keys.INSTAGRAM_SESSION_ID, Keys.REDDIT_CLIENT_SECRET)) {
                 val raw = prefs[key]
                 if (!raw.isNullOrBlank() && !SecretCipher.isEncrypted(raw)) {
-                    val encrypted = SecretCipher.encrypt(raw.trim())
-                    if (SecretCipher.isEncrypted(encrypted)) {
+                    val trimmed = raw.trim()
+                    val encrypted = try {
+                        SecretCipher.encryptNew(trimmed)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: SecretCipherException) {
+                        null
+                    }
+                    if (encrypted != null && SecretCipher.isEncrypted(encrypted)) {
                         prefs[key] = encrypted
+                        decryptedSecretCache[encrypted] = trimmed
                     }
                 }
             }
@@ -297,13 +405,13 @@ class NodePreferences(private val context: Context) {
     }
 
     suspend fun setThemePreference(preference: ThemePreference) {
-        context.nodeDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.THEME_PREFERENCE] = preference.storageValue
         }
     }
 
     suspend fun setServicePaused(paused: Boolean) {
-        context.nodeDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.SERVICE_PAUSED] = paused
         }
     }
@@ -331,7 +439,7 @@ class NodePreferences(private val context: Context) {
         githubReleasesRepo: String,
         themePreference: ThemePreference,
     ) {
-        context.nodeDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.API_BASE_URL] = NodeSettings.normalizeBaseUrl(apiBaseUrl)
             prefs[Keys.NODE_TOKEN] = resolveSecretForStorage(
                 existingStored = prefs[Keys.NODE_TOKEN],
@@ -369,7 +477,7 @@ class NodePreferences(private val context: Context) {
     }
 
     suspend fun applyImportedEnv(parsed: ParsedEnvConfig) {
-        context.nodeDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             parsed.apiBaseUrl?.let { prefs[Keys.API_BASE_URL] = NodeSettings.normalizeBaseUrl(it) }
             parsed.nodeToken?.takeIf { it.isNotBlank() }?.let { prefs[Keys.NODE_TOKEN] = encryptSecret(it) }
             parsed.nodeId?.let { prefs[Keys.NODE_ID] = it.trim().ifEmpty { "android-node" }.take(64) }
@@ -405,26 +513,26 @@ class NodePreferences(private val context: Context) {
     suspend fun saveManifestCache(hash: String, hotConfig: ProviderHotConfig) {
         val serialized = SeraJson.encodeToString(hotConfig)
         cachedHotConfigEntry = serialized to hotConfig
-        context.nodeDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.CACHED_MANIFEST_HASH] = hash
             prefs[Keys.CACHED_PROVIDER_HOT_CONFIG] = serialized
         }
     }
 
     suspend fun setLastUpdateCheckAt(timestampMs: Long) {
-        context.nodeDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.LAST_UPDATE_CHECK_AT] = timestampMs
         }
     }
 
     suspend fun setLastAppUpdatePromptVersion(versionCode: Int) {
-        context.nodeDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.LAST_APP_UPDATE_PROMPT_VERSION] = versionCode
         }
     }
 
     suspend fun setServiceEnabled(enabled: Boolean, explicitStop: Boolean = false) {
-        context.nodeDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.SERVICE_ENABLED] = enabled
             prefs[Keys.USER_EXPLICITLY_STOPPED] = explicitStop
             if (!enabled) {
@@ -434,13 +542,13 @@ class NodePreferences(private val context: Context) {
     }
 
     suspend fun recordTaskCompleted() {
-        context.nodeDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.COMPLETED_TASKS_COUNT] = (prefs[Keys.COMPLETED_TASKS_COUNT] ?: 0L) + 1L
         }
     }
 
     suspend fun recordTaskFailed() {
-        context.nodeDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.FAILED_TASKS_COUNT] = (prefs[Keys.FAILED_TASKS_COUNT] ?: 0L) + 1L
         }
     }

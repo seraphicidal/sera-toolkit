@@ -118,6 +118,7 @@ sealed interface ApkDownloadOutcome {
 class AppSelfUpdater(
     baseHttpClient: OkHttpClient,
     private val logStore: NodeLogStore,
+    private val maxApkBytes: Long = MAX_APK_BYTES,
 ) {
     private val downloadClient: OkHttpClient = baseHttpClient.newBuilder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -164,7 +165,7 @@ class AppSelfUpdater(
         }
 
         val finalFile = File(updatesDir, "sera-node-v${info.versionCode}.apk")
-        if (finalFile.isFile && Sha256Verifier.matches(finalFile, expectedSha)) {
+        if (finalFile.isFile && finalFile.length() <= maxApkBytes && Sha256Verifier.matches(finalFile, expectedSha)) {
             logStore.info("UPDATER", "Verified cached APK ${finalFile.name}")
             return@withContext ApkDownloadOutcome.Verified(
                 file = finalFile,
@@ -214,7 +215,18 @@ class AppSelfUpdater(
                                 lastError = "Empty APK response body"
                                 return@use null
                             }
-                            val totalBytes = body.contentLength().takeIf { it > 0L }
+                            val declaredBytes = maxOf(
+                                body.contentLength(),
+                                res.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L,
+                            )
+                            if (declaredBytes > maxApkBytes) {
+                                call.cancel()
+                                partFile.delete()
+                                lastError = "APK payload exceeds maximum size ($declaredBytes > $maxApkBytes bytes)"
+                                logStore.error("UPDATER", lastError)
+                                return@use null
+                            }
+                            val totalBytes = declaredBytes.takeIf { it > 0L }
                             var downloaded = 0L
                             val digest = MessageDigest.getInstance("SHA-256")
                             val buffer = ByteArray(65_536)
@@ -225,6 +237,10 @@ class AppSelfUpdater(
                                         currentCoroutineContext().ensureActive()
                                         val read = input.read(buffer)
                                         if (read <= 0) break
+                                        if (downloaded + read > maxApkBytes) {
+                                            call.cancel()
+                                            throw IOException("APK payload exceeds maximum size ($maxApkBytes bytes)")
+                                        }
                                         output.write(buffer, 0, read)
                                         digest.update(buffer, 0, read)
                                         downloaded += read
@@ -368,6 +384,8 @@ class AppSelfUpdater(
     }
 
     companion object {
+        const val MAX_APK_BYTES: Long = 256L * 1024L * 1024L
+
         private fun sanitizeBearerToken(raw: String?): String? {
             val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             return trimmed.takeIf { token -> token.all { it.code in 0x21..0x7E } }
@@ -394,7 +412,7 @@ class AppSelfUpdater(
             val cleanBase = apiBaseUrl?.trim()?.let { NodeSettings.normalizeBaseUrl(it) }?.ifBlank { null }
             val baseHttpUrl = cleanBase?.toHttpUrlOrNull()
             val cleanProxy = proxyPath?.trim()?.ifBlank { null }
-            if (baseHttpUrl != null && cleanProxy != null) {
+            if (cleanBase != null && baseHttpUrl != null && cleanProxy != null) {
                 val resolvedUrl: HttpUrl? = if (
                     cleanProxy.startsWith("http://", ignoreCase = true) ||
                     cleanProxy.startsWith("https://", ignoreCase = true)
@@ -403,7 +421,7 @@ class AppSelfUpdater(
                 } else {
                     val normalizedPath = if (cleanProxy.startsWith("/")) cleanProxy else "/$cleanProxy"
                     if (isSafeRelativeProxyPath(normalizedPath)) {
-                        baseHttpUrl.resolve(normalizedPath)?.takeIf { isSameOrigin(it, baseHttpUrl) }
+                        "$cleanBase$normalizedPath".toHttpUrlOrNull()?.takeIf { isSameOrigin(it, baseHttpUrl) }
                     } else {
                         null
                     }
