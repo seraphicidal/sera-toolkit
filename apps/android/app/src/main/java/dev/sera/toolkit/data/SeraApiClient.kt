@@ -17,8 +17,11 @@ import dev.sera.toolkit.model.SseJobEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.isActive
@@ -40,6 +43,7 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 
 class SeraApiException(
@@ -99,7 +103,18 @@ class SeraApiClient(
             .url("${requireBaseUrl(baseUrl)}/api/jobs")
             .post(body)
             .build()
-        return executeJson(request)
+        val createdRef = AtomicReference<Job?>(null)
+        return try {
+            executeJson<Job>(request, onDecoded = { createdRef.set(it) })
+        } catch (e: CancellationException) {
+            val created = createdRef.get()
+            if (created != null) {
+                withContext(NonCancellable) {
+                    cancelJob(baseUrl, created.id)
+                }
+            }
+            throw e
+        }
     }
 
     suspend fun getJob(baseUrl: String, jobId: String): Job {
@@ -119,20 +134,22 @@ class SeraApiClient(
         } else {
             parseBaseUrlOrNull(baseUrl) ?: return false
         }
-        return withContext(ioDispatcher) {
-            val request = Request.Builder()
-                .url("$resolvedBase/api/jobs/$safeJobId")
-                .delete()
-                .build()
-            try {
-                httpClient.newCall(request).execute().use { response ->
+        val request = Request.Builder()
+            .url("$resolvedBase/api/jobs/$safeJobId")
+            .delete()
+            .build()
+        return try {
+            val call = httpClient.newCall(request)
+            withCallCancellation(call) {
+                call.awaitResponse().use { response ->
                     response.isSuccessful
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                false
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            false
         }
     }
 
@@ -306,63 +323,75 @@ class SeraApiClient(
         }
     }
 
-    private suspend inline fun <reified T> executeJson(request: Request): T {
+    private suspend inline fun <reified T> executeJson(
+        request: Request,
+        crossinline onDecoded: (T) -> Unit = {},
+    ): T {
         var attempt = 0
         while (true) {
-            val outcome = withContext(ioDispatcher) {
-                try {
-                    httpClient.newCall(request).execute().use { res ->
-                        val rawBody = res.body?.string().orEmpty()
-                        val retryAfter = parseRetryAfterSeconds(res.header("Retry-After"))
-                        if (!res.isSuccessful) {
-                            val parsedError = try {
-                                json.decodeFromString<ApiErrorBody>(rawBody).error
-                            } catch (_: Exception) {
-                                null
-                            }
-                            val fallbackCode = when (res.code) {
-                                404 -> ErrorCodes.NOT_FOUND
-                                429 -> ErrorCodes.RATE_LIMITED
-                                403 -> ErrorCodes.FORBIDDEN
-                                413 -> ErrorCodes.TOO_LARGE
-                                else -> ErrorCodes.INTERNAL
-                            }
-                            val error = parsedError ?: JobError(
-                                code = fallbackCode,
-                                message = when (res.code) {
-                                    429 -> "Too many requests. Try again in a moment."
-                                    404 -> "That download has expired."
-                                    else -> "Something went wrong on our side (HTTP ${res.code})."
-                                },
-                                retryable = res.code >= 500 || res.code == 429,
-                            )
-                            HttpJsonOutcome.Error(
-                                SeraApiException(
-                                    apiError = error,
-                                    httpStatus = res.code,
-                                    retryAfterSeconds = retryAfter,
-                                ),
-                            )
-                        } else {
-                            try {
-                                HttpJsonOutcome.Success(json.decodeFromString<T>(rawBody))
-                            } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            val outcome = try {
+                val call = httpClient.newCall(request)
+                withCallCancellation(call) {
+                    call.awaitResponse().use { res ->
+                        withContext(ioDispatcher) {
+                            val rawBody = res.body?.string().orEmpty()
+                            val retryAfter = parseRetryAfterSeconds(res.header("Retry-After"))
+                            if (!res.isSuccessful) {
+                                val parsedError = try {
+                                    json.decodeFromString<ApiErrorBody>(rawBody).error
+                                } catch (_: Exception) {
+                                    null
+                                }
+                                val fallbackCode = when (res.code) {
+                                    404 -> ErrorCodes.NOT_FOUND
+                                    429 -> ErrorCodes.RATE_LIMITED
+                                    403 -> ErrorCodes.FORBIDDEN
+                                    413 -> ErrorCodes.TOO_LARGE
+                                    else -> ErrorCodes.INTERNAL
+                                }
+                                val error = parsedError ?: JobError(
+                                    code = fallbackCode,
+                                    message = when (res.code) {
+                                        429 -> "Too many requests. Try again in a moment."
+                                        404 -> "That download has expired."
+                                        else -> "Something went wrong on our side (HTTP ${res.code})."
+                                    },
+                                    retryable = res.code >= 500 || res.code == 429,
+                                )
                                 HttpJsonOutcome.Error(
                                     SeraApiException(
-                                        apiError = JobError(
-                                            code = ErrorCodes.INTERNAL,
-                                            message = "Received an unexpected response from the server.",
-                                            retryable = true,
-                                        ),
+                                        apiError = error,
                                         httpStatus = res.code,
+                                        retryAfterSeconds = retryAfter,
                                     ),
                                 )
+                            } else {
+                                try {
+                                    val decoded = json.decodeFromString<T>(rawBody)
+                                    onDecoded(decoded)
+                                    HttpJsonOutcome.Success(decoded)
+                                } catch (_: Exception) {
+                                    HttpJsonOutcome.Error(
+                                        SeraApiException(
+                                            apiError = JobError(
+                                                code = ErrorCodes.INTERNAL,
+                                                message = "Received an unexpected response from the server.",
+                                                retryable = true,
+                                            ),
+                                            httpStatus = res.code,
+                                        ),
+                                    )
+                                }
                             }
                         }
                     }
-                } catch (_: IOException) {
-                    throw SeraApiException(NETWORK_FAILURE)
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: IOException) {
+                currentCoroutineContext().ensureActive()
+                throw SeraApiException(NETWORK_FAILURE)
             }
 
             when (outcome) {
