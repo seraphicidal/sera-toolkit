@@ -450,4 +450,92 @@ class SeraNodeApiClientTest {
         val fallbackReq = server.takeRequest()
         assertEquals("/internal/extraction/disconnect", fallbackReq.path)
     }
+
+    @Test
+    fun rejectsUntrustedHttpsOriginsInGithubReleaseUpdates() = runTest {
+        val evilApkManifestRelease = """
+            {
+              "tag_name": "android-node-v1.9.0",
+              "body": "Release notes",
+              "assets": [
+                {
+                  "name": "android-node-manifest.json",
+                  "browser_download_url": "$baseUrl/assets/android-node-manifest.json"
+                }
+              ]
+            }
+        """.trimIndent()
+        val evilApkManifest = """
+            {
+              "versionCode": 9,
+              "versionName": "1.9.0",
+              "sha256": "${"e".repeat(64)}",
+              "apkUrl": "https://evil.example.com/malicious.apk"
+            }
+        """.trimIndent()
+        server.enqueue(MockResponse().setResponseCode(200).setBody(evilApkManifestRelease))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(evilApkManifest))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("[]"))
+
+        val rejectedEvil = client.fetchGithubLatestAndroidUpdate("seraphicidal/sera-toolkit")
+        assertEquals(null, rejectedEvil)
+
+        val spoofedHostManifestRelease = """
+            {
+              "tag_name": "android-node-v1.9.1",
+              "body": "Release notes",
+              "assets": [
+                {
+                  "name": "android-node-manifest.json",
+                  "browser_download_url": "$baseUrl/assets/android-node-manifest-2.json"
+                }
+              ]
+            }
+        """.trimIndent()
+        val spoofedHostManifest = """
+            {
+              "versionCode": 10,
+              "versionName": "1.9.1",
+              "sha256": "${"f".repeat(64)}",
+              "apkUrl": "https://github.com.evil.example.com/malicious.apk"
+            }
+        """.trimIndent()
+        server.enqueue(MockResponse().setResponseCode(200).setBody(spoofedHostManifestRelease))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(spoofedHostManifest))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("[]"))
+
+        val rejectedSpoofed = client.fetchGithubLatestAndroidUpdate("seraphicidal/sera-toolkit")
+        assertEquals(null, rejectedSpoofed)
+    }
+
+    @Test
+    fun restrictsTrustedGithubUrlsToExplicitAllowlistAndConfiguredBases() {
+        val defaultClient = SeraNodeApiClient(OkHttpClient())
+
+        assertTrue(defaultClient.isTrustedGithubUrl("https://github.com/seraphicidal/sera-toolkit/releases/download/v1/app.apk"))
+        assertTrue(defaultClient.isTrustedGithubUrl("https://objects.githubusercontent.com/github-production-release-asset/app.apk"))
+        assertTrue(defaultClient.isTrustedGithubUrl("https://release-assets.githubusercontent.com/github-production-release-asset/app.apk"))
+        assertTrue(defaultClient.isTrustedGithubUrl("https://raw.githubusercontent.com/seraphicidal/sera-toolkit/main/scripts/tools.manifest.json"))
+        assertTrue(defaultClient.isTrustedGithubUrl("https://api.github.com/repos/seraphicidal/sera-toolkit/releases/assets/1"))
+
+        assertFalse(defaultClient.isTrustedGithubUrl("https://evil.example.com/app.apk"))
+        assertFalse(defaultClient.isTrustedGithubUrl("https://github.com.evil.example.com/app.apk"))
+        assertFalse(defaultClient.isTrustedGithubUrl("https://sub.github.com/app.apk"))
+        assertFalse(defaultClient.isTrustedGithubUrl("https://evil.githubusercontent.com/app.apk"))
+        assertFalse(defaultClient.isTrustedGithubUrl("https://github.com:8443/app.apk"))
+        assertFalse(defaultClient.isTrustedGithubUrl("https://user:pass@github.com/app.apk"))
+        assertFalse(defaultClient.isTrustedGithubUrl("http://github.com/seraphicidal/sera-toolkit/releases/download/v1/app.apk"))
+        assertFalse(defaultClient.isTrustedGithubUrl("http://evil.example.com/app.apk"))
+
+        val customClient = SeraNodeApiClient(
+            baseHttpClient = OkHttpClient(),
+            githubApiBaseUrl = "https://api.ghe.example.org:8443",
+            githubWebBaseUrl = "https://ghe.example.org",
+        )
+        assertTrue(customClient.isTrustedGithubUrl("https://ghe.example.org/org/repo/releases/download/v1/app.apk"))
+        assertTrue(customClient.isTrustedGithubUrl("https://api.ghe.example.org:8443/assets/1"))
+        assertTrue(customClient.isTrustedGithubUrl("https://api.ghe.example.org/assets/1"))
+        assertFalse(customClient.isTrustedGithubUrl("https://other.ghe.example.org/app.apk"))
+        assertFalse(customClient.isTrustedGithubUrl("http://ghe.example.org/app.apk"))
+    }
 }
