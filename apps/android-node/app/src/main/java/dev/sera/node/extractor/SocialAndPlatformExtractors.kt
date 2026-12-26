@@ -6,6 +6,7 @@ import dev.sera.node.model.ResolvedItem
 import dev.sera.node.model.ResolvedMedia
 import dev.sera.node.model.ResolvedPlan
 import dev.sera.node.model.SeraJson
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl
@@ -633,6 +634,7 @@ class BlueskyExtractor(
             val did = if (actor.startsWith("did:")) actor else resolveHandle(actor, context)
             readPost(did, rkey, context)
         } catch (error: Throwable) {
+            if (error is CancellationException) throw error
             if (error is SeraException && (
                     error.code == SeraErrorCode.CANCELLED ||
                         error.code == SeraErrorCode.TIMEOUT ||
@@ -820,6 +822,7 @@ class MastodonExtractor(
             return try {
                 resolveViaApi(url, context).also { cachedApiResult = it }
             } catch (err: Throwable) {
+                if (err is CancellationException) throw err
                 apiError = err
                 throw err
             }
@@ -889,6 +892,7 @@ class MastodonExtractor(
             )
             SeraJson.decodeFromString(MastodonStatus.serializer(), response.body)
         } catch (error: Throwable) {
+            if (error is CancellationException) throw error
             if (!hostMatchesAny(url.host, hosts)) {
                 throw seraError(
                     SeraErrorCode.UNSUPPORTED_SOURCE,

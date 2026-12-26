@@ -3,6 +3,7 @@ package dev.sera.node.extractor
 import dev.sera.node.model.DEFAULT_INSTAGRAM_USER_AGENT
 import dev.sera.node.model.ResolvedMedia
 import dev.sera.node.model.SeraJson
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -221,6 +222,7 @@ class InstagramExtractor(
                 isCancelled = context.isCancelled,
             )
         } catch (error: Throwable) {
+            if (error is CancellationException) throw error
             val failure = SeraException.from(error)
             if (failure.detail == "GET 401" || failure.detail == "GET 403") {
                 throw seraError(
@@ -244,6 +246,7 @@ class InstagramExtractor(
         val parsed = try {
             SeraJson.decodeFromString(InstagramMediaInfoResponse.serializer(), response.body)
         } catch (cause: Exception) {
+            if (cause is CancellationException) throw cause
             throw seraError(
                 SeraErrorCode.PROVIDER_AUTH_REQUIRED,
                 detail = "instagram: session endpoint did not return JSON",
@@ -320,6 +323,7 @@ class InstagramExtractor(
         val oembed = try {
             SeraJson.decodeFromString(InstagramOembed.serializer(), response.body)
         } catch (cause: Exception) {
+            if (cause is CancellationException) throw cause
             throw seraError(
                 SeraErrorCode.PROVIDER_AUTH_REQUIRED,
                 detail = "instagram: oembed endpoint did not return JSON",
@@ -362,6 +366,7 @@ class InstagramExtractor(
         try {
             return super.resolve(target, context)
         } catch (error: Throwable) {
+            if (error is CancellationException) throw error
             val failure = SeraException.from(error)
             val lowerDetail = failure.detail?.lowercase().orEmpty()
             val noVideoFormats = failure.code == SeraErrorCode.MEDIA_UNAVAILABLE &&

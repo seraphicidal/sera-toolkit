@@ -487,7 +487,11 @@ class Ws5SecurityAndRuntimeTest {
                             filesizeBytes = -42L,
                             fetch = FetchPlan.Ytdlp(
                                 selector = "best",
-                                extractorArgs = listOf("k=" + "z".repeat(250)),
+                                extractorArgs = listOf(
+                                    "k=" + "z".repeat(250),
+                                    "youtube:" + "z".repeat(181),
+                                    "youtube:player_client=web_safari",
+                                ),
                             ),
                         ),
                     ),
@@ -524,7 +528,7 @@ class Ws5SecurityAndRuntimeTest {
         assertEquals(32, plan.audioCodec?.length)
         assertNull(plan.filesizeBytes)
         val fetch = plan.fetch as FetchPlan.Ytdlp
-        assertEquals(200, fetch.extractorArgs?.single()?.length)
+        assertEquals(listOf("youtube:player_client=web_safari"), fetch.extractorArgs)
 
         assertNull(NetworkTransport.NONE.wireValueOrNull())
         assertEquals("wifi", NetworkTransport.WIFI.wireValueOrNull())

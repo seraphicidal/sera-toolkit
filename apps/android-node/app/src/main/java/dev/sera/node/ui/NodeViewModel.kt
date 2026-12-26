@@ -26,6 +26,7 @@ import dev.sera.node.data.ParsedEnvConfig
 import dev.sera.node.data.SecretCipherException
 import dev.sera.node.data.SeraNodeApiClient
 import dev.sera.node.data.ThemePreference
+import dev.sera.node.extractor.runCatchingCancellable
 import dev.sera.node.model.NetworkState
 import dev.sera.node.model.NodeRole
 import dev.sera.node.model.TaskActivityEntry
@@ -33,6 +34,7 @@ import dev.sera.node.service.NodeForegroundService
 import dev.sera.node.service.NodeRuntimeSnapshot
 import dev.sera.node.service.NodeServiceState
 import dev.sera.node.updater.UpdateState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -414,6 +416,9 @@ class NodeViewModel(application: Application) : AndroidViewModel(application) {
                         serverSupported = true,
                     )
                 }
+            } catch (cancelled: CancellationException) {
+                activityStore.updateSyncState { it.copy(isRefreshing = false) }
+                throw cancelled
             } catch (_: ActivityEndpointUnavailableException) {
                 activityStore.updateSyncState {
                     it.copy(
@@ -456,7 +461,7 @@ class NodeViewModel(application: Application) : AndroidViewModel(application) {
             activityStore.clearAll()
             val current = preferences.current()
             if (current.isConfigured) {
-                runCatching { apiClient.clearServerActivity(current.apiBaseUrl, current.nodeToken) }
+                runCatchingCancellable { apiClient.clearServerActivity(current.apiBaseUrl, current.nodeToken) }
             }
             emitMessage("Request tracker cleared")
         }

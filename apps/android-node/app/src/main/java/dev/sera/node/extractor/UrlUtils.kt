@@ -15,6 +15,8 @@ data class ParsedUrl(
     val rawHost: String,
 )
 
+const val MAX_WIRE_URL_LENGTH = 2048
+
 private val ALLOWED_PORTS = setOf(80, 443)
 
 private val SCHEME_PREFIX_REGEX = Regex("""^([a-z][a-z0-9+.-]*):""", RegexOption.IGNORE_CASE)
@@ -493,9 +495,6 @@ fun assertPublicHostResolution(
     if (rawHost.isEmpty()) {
         throw seraError(SeraErrorCode.INVALID_URL, detail = "empty host")
     }
-    if (isBlockedLocalHostname(rawHost)) {
-        throw seraError(SeraErrorCode.BLOCKED_ADDRESS, detail = "blocked local host $rawHost")
-    }
     val bare = if (rawHost.startsWith("[") && rawHost.endsWith("]")) {
         rawHost.substring(1, rawHost.length - 1)
     } else {
@@ -506,6 +505,9 @@ fun assertPublicHostResolution(
             throw seraError(SeraErrorCode.BLOCKED_ADDRESS, detail = "non-public address $bare")
         }
         return
+    }
+    if (isBlockedLocalHostname(rawHost) || !rawHost.contains('.')) {
+        throw seraError(SeraErrorCode.BLOCKED_ADDRESS, detail = "blocked local host $rawHost")
     }
     val addresses = try {
         resolver(bare)
@@ -548,6 +550,9 @@ fun parseUserUrl(input: String, allowPrivateAddresses: Boolean = false): ParsedU
     if (trimmed.isEmpty()) {
         throw seraError(SeraErrorCode.INVALID_URL, message = "Enter a link.")
     }
+    if (trimmed.length > MAX_WIRE_URL_LENGTH) {
+        throw seraError(SeraErrorCode.INVALID_URL, message = "That link is too long.")
+    }
     if (hasForbiddenUrlChar(trimmed)) {
         throw seraError(SeraErrorCode.INVALID_URL, detail = "control character or space in url")
     }
@@ -582,9 +587,6 @@ fun parseUserUrl(input: String, allowPrivateAddresses: Boolean = false): ParsedU
     val normalizedBuilder = parsed.newBuilder().host(rawHost)
     val cleanHost = stripWww(rawHost)
     if (!allowPrivateAddresses) {
-        if (isBlockedLocalHostname(rawHost)) {
-            throw seraError(SeraErrorCode.BLOCKED_ADDRESS, detail = "blocked local host $rawHost")
-        }
         if (isIpLiteral(rawHost)) {
             val bare = if (rawHost.startsWith("[") && rawHost.endsWith("]")) {
                 rawHost.substring(1, rawHost.length - 1)
@@ -594,12 +596,18 @@ fun parseUserUrl(input: String, allowPrivateAddresses: Boolean = false): ParsedU
             if (!isPublicAddress(bare)) {
                 throw seraError(SeraErrorCode.BLOCKED_ADDRESS)
             }
+        } else if (isBlockedLocalHostname(rawHost) || !rawHost.contains('.')) {
+            throw seraError(SeraErrorCode.BLOCKED_ADDRESS, detail = "blocked local host $rawHost")
         }
     }
     if (cleanHost != "mega.nz" && cleanHost != "mega.co.nz") {
         normalizedBuilder.fragment(null)
     }
-    return ParsedUrl(url = normalizedBuilder.build(), host = cleanHost, rawHost = rawHost)
+    val built = normalizedBuilder.build()
+    if (built.toString().length > MAX_WIRE_URL_LENGTH) {
+        throw seraError(SeraErrorCode.INVALID_URL, message = "That link is too long.")
+    }
+    return ParsedUrl(url = built, host = cleanHost, rawHost = rawHost)
 }
 
 fun normalizeUrl(url: HttpUrl): HttpUrl {
@@ -646,7 +654,7 @@ fun validateProviderUrl(
 ): String? {
     if (raw == null) return null
     val trimmed = raw.trim()
-    if (trimmed.isEmpty() || hasForbiddenUrlChar(trimmed)) return null
+    if (trimmed.isEmpty() || trimmed.length > MAX_WIRE_URL_LENGTH || hasForbiddenUrlChar(trimmed)) return null
     val schemeMatch = SCHEME_PREFIX_REGEX.find(trimmed) ?: return null
     val scheme = schemeMatch.groupValues[1].lowercase()
     if (scheme != "http" && scheme != "https") return null
@@ -656,7 +664,6 @@ fun validateProviderUrl(
     val rawHost = parsed.host.lowercase().trimEnd('.')
     if (rawHost.isEmpty()) return null
     if (!allowPrivateAddresses) {
-        if (isBlockedLocalHostname(rawHost)) return null
         if (isIpLiteral(rawHost)) {
             val bare = if (rawHost.startsWith("[") && rawHost.endsWith("]")) {
                 rawHost.substring(1, rawHost.length - 1)
@@ -664,11 +671,15 @@ fun validateProviderUrl(
                 rawHost
             }
             if (!isPublicAddress(bare)) return null
+        } else if (isBlockedLocalHostname(rawHost) || !rawHost.contains('.')) {
+            return null
         }
     }
     val cleanHost = stripWww(rawHost)
     if (blockedHosts.isNotEmpty() && hostMatchesAny(cleanHost, blockedHosts)) return null
-    return parsed.toString()
+    val normalized = parsed.toString()
+    if (normalized.length > MAX_WIRE_URL_LENGTH) return null
+    return normalized
 }
 
 fun urlExtension(url: HttpUrl): String? {

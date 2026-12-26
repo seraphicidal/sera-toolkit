@@ -9,6 +9,7 @@ import dev.sera.node.model.ToolUpdateResult
 import dev.sera.node.model.ToolsVersionInfo
 import dev.sera.node.model.YtdlpUpdateInfo
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -34,10 +35,137 @@ private data class CachedToolVersion(
     val expiresAtMs: Long,
 )
 
-class SeraToolsManager(
+internal class ToolSwapDrainGate {
+    private val lock = Any()
+    private val activeTaskIds = LinkedHashSet<String>()
+    private var inFlightClaims = 0
+    private var drainRequests = 0
+    private val idleWaiters = ArrayList<CompletableDeferred<Unit>>()
+
+    @Volatile
+    private var stateChangeListener: (() -> Unit)? = null
+
+    fun setStateChangeListener(listener: (() -> Unit)?) {
+        stateChangeListener = listener
+    }
+
+    fun removeStateChangeListener(listener: () -> Unit) {
+        if (stateChangeListener === listener) {
+            stateChangeListener = null
+        }
+    }
+
+    fun isDrainRequested(): Boolean = synchronized(lock) { drainRequests > 0 }
+
+    fun activeTaskCount(): Int = synchronized(lock) { activeTaskIds.size }
+
+    fun activeTaskIdsSnapshot(): Set<String> = synchronized(lock) { activeTaskIds.toSet() }
+
+    fun tryBeginClaim(): Boolean = synchronized(lock) {
+        if (drainRequests > 0) {
+            false
+        } else {
+            inFlightClaims += 1
+            true
+        }
+    }
+
+    fun endClaim() {
+        val toComplete = synchronized(lock) {
+            if (inFlightClaims > 0) inFlightClaims -= 1
+            takeIdleWaitersLocked()
+        }
+        toComplete.forEach { it.complete(Unit) }
+    }
+
+    fun promoteClaimToTask(taskId: String) {
+        synchronized(lock) {
+            if (inFlightClaims > 0) inFlightClaims -= 1
+            activeTaskIds.add(taskId)
+        }
+    }
+
+    fun onTaskStarted(taskId: String) {
+        synchronized(lock) {
+            activeTaskIds.add(taskId)
+        }
+    }
+
+    fun onTaskFinished(taskId: String) {
+        val toComplete = synchronized(lock) {
+            activeTaskIds.remove(taskId)
+            takeIdleWaitersLocked()
+        }
+        toComplete.forEach { it.complete(Unit) }
+    }
+
+    fun clearActiveWork() {
+        val toComplete = synchronized(lock) {
+            activeTaskIds.clear()
+            inFlightClaims = 0
+            takeIdleWaitersLocked()
+        }
+        toComplete.forEach { it.complete(Unit) }
+    }
+
+    suspend fun <T> withDrainedTasks(block: suspend () -> T): T {
+        synchronized(lock) {
+            drainRequests += 1
+        }
+        stateChangeListener?.invoke()
+        try {
+            while (true) {
+                val waiter = synchronized(lock) {
+                    if (activeTaskIds.isEmpty() && inFlightClaims == 0) {
+                        null
+                    } else {
+                        CompletableDeferred<Unit>().also { idleWaiters.add(it) }
+                    }
+                } ?: break
+                try {
+                    waiter.await()
+                } finally {
+                    synchronized(lock) {
+                        idleWaiters.remove(waiter)
+                    }
+                }
+            }
+            return block()
+        } finally {
+            synchronized(lock) {
+                if (drainRequests > 0) drainRequests -= 1
+            }
+            stateChangeListener?.invoke()
+        }
+    }
+
+    private fun takeIdleWaitersLocked(): List<CompletableDeferred<Unit>> {
+        if (activeTaskIds.isNotEmpty() || inFlightClaims > 0 || idleWaiters.isEmpty()) {
+            return emptyList()
+        }
+        val ready = ArrayList(idleWaiters)
+        idleWaiters.clear()
+        return ready
+    }
+
+    companion object {
+        val shared = ToolSwapDrainGate()
+    }
+}
+
+class SeraToolsManager internal constructor(
     context: Context,
     httpClient: OkHttpClient = OkHttpClient(),
+    internal val drainGate: ToolSwapDrainGate = ToolSwapDrainGate.shared,
 ) : ExtractionToolsManager {
+    constructor(
+        context: Context,
+        httpClient: OkHttpClient = OkHttpClient(),
+    ) : this(
+        context = context,
+        httpClient = httpClient,
+        drainGate = ToolSwapDrainGate.shared,
+    )
 
     private val appContext = context.applicationContext
     private val initMutex = Mutex()
@@ -129,6 +257,7 @@ class SeraToolsManager(
                     initError = null
                     ready = true
                 } catch (error: Throwable) {
+                    if (error is CancellationException) throw error
                     val causeDetail = formatInitFailure(error)
                     initError = causeDetail
                     throw seraError(
@@ -186,7 +315,7 @@ class SeraToolsManager(
 
     override suspend fun getToolsVersions(): ToolsVersionInfo {
         if (!ready) {
-            runCatching { ensureReady() }
+            runCatchingCancellable { ensureReady() }
         }
         return coroutineScope {
             val ytdlpDeferred = async { readYtdlpVersion() }
@@ -227,10 +356,17 @@ class SeraToolsManager(
             authToken = authToken,
             apiBaseUrl = apiBaseUrl,
             force = false,
+            withSwapGate = { performSwap ->
+                drainGate.withDrainedTasks {
+                    ytdlpVersionMutex.withLock {
+                        performSwap()
+                        invalidateYtdlpCache()
+                        resetEjsCache()
+                    }
+                }
+            },
         )
         if (result.updated) {
-            invalidateYtdlpCache()
-            resetEjsCache()
             readYtdlpVersion()
         }
         result
@@ -243,6 +379,7 @@ class SeraToolsManager(
     ): ToolUpdateResult = updateMutex.withLock {
         ensureReady()
         val currentVersion = readYtdlpVersion()
+        var swappedAndReset = false
         val result = if (manifest != null) {
             archiveUpdater.updateFromManifest(
                 manifest = manifest,
@@ -252,6 +389,16 @@ class SeraToolsManager(
                 authToken = authToken,
                 apiBaseUrl = apiBaseUrl,
                 force = true,
+                withSwapGate = { performSwap ->
+                    drainGate.withDrainedTasks {
+                        ytdlpVersionMutex.withLock {
+                            performSwap()
+                            invalidateYtdlpCache()
+                            resetEjsCache()
+                            swappedAndReset = true
+                        }
+                    }
+                },
             )
         } else {
             ToolUpdateResult(
@@ -262,8 +409,14 @@ class SeraToolsManager(
                 message = "Refused unverified yt-dlp refresh: no signed manifest available",
             )
         }
-        resetEjsCache()
-        invalidateYtdlpCache()
+        if (!swappedAndReset) {
+            drainGate.withDrainedTasks {
+                ytdlpVersionMutex.withLock {
+                    resetEjsCache()
+                    invalidateYtdlpCache()
+                }
+            }
+        }
         val refreshed = readYtdlpVersion()
         result.copy(currentVersion = refreshed ?: result.currentVersion)
     }
@@ -302,7 +455,7 @@ class SeraToolsManager(
                             },
                         ) {
                             withContext(Dispatchers.IO) {
-                                runCatching {
+                                runCatchingCancellable {
                                     val req = YoutubeDLRequest(emptyList()).addOption("--version")
                                     val res = ytdlp.execute(req, processId, false, null)
                                     res.out.trim().lineSequence().firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
@@ -312,12 +465,12 @@ class SeraToolsManager(
                     }
                 } finally {
                     finished.set(true)
-                    runCatching { ytdlp.destroyProcessById(processId) }
+                    runCatchingCancellable { ytdlp.destroyProcessById(processId) }
                 }
                 (
                     probed
                         ?: ytdlpVersionMarkerFile.takeIf { it.isFile }?.readText()?.trim()?.ifEmpty { null }
-                        ?: runCatching { ytdlp.version(appContext) }.getOrNull()?.trim()?.ifEmpty { null }
+                        ?: runCatchingCancellable { ytdlp.version(appContext) }.getOrNull()?.trim()?.ifEmpty { null }
                     )?.take(64)
             }
             val ttl = if (resolved != null) VERSION_CACHE_TTL_MS else NEGATIVE_VERSION_CACHE_TTL_MS
@@ -383,7 +536,7 @@ class SeraToolsManager(
                     },
                 ) {
                     val readerDeferred = async(Dispatchers.IO) {
-                        runCatching {
+                        runCatchingCancellable {
                             BufferedReader(InputStreamReader(started.inputStream, Charsets.UTF_8)).use { it.readText() }
                         }.getOrNull()
                     }

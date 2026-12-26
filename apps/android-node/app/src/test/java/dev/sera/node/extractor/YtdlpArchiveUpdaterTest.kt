@@ -1,7 +1,11 @@
 package dev.sera.node.extractor
 
 import dev.sera.node.model.YtdlpUpdateInfo
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -293,5 +297,112 @@ class YtdlpArchiveUpdaterTest {
         assertTrue(exactResult.updated)
         assertTrue(exactResult.sha256Verified)
         assertEquals(capBytes, target.length())
+    }
+
+    @Test
+    fun restoresBackupBinaryWhenFallbackCopyFailsAfterRenameToBackup() = runTest {
+        val payload = fakeZipapp()
+        val expectedSha = sha256(payload)
+        server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(payload)))
+
+        val target = File(tempDir, "yt-dlp").apply { writeText("existing-working-ytdlp-binary") }
+        val marker = File(tempDir, "yt-dlp.sera-version").apply { writeText("2025.11.12\n") }
+        val backup = File(tempDir, "yt-dlp.old")
+        val staging = File(tempDir, "yt-dlp.download")
+
+        val updater = YtdlpArchiveUpdater(
+            baseClient = OkHttpClient(),
+            renameFile = { src, dst ->
+                if (src == staging && dst == target) {
+                    false
+                } else {
+                    src.renameTo(dst)
+                }
+            },
+            copyFile = { src, dst ->
+                if (src == staging && dst == target) {
+                    dst.writeText("corrupt-partial")
+                    throw java.io.IOException("simulated disk full during copyTo")
+                }
+                src.copyTo(dst, overwrite = true)
+            },
+        )
+
+        val result = updater.updateFromManifest(
+            manifest = YtdlpUpdateInfo(
+                version = "2026.10.26",
+                assetName = "yt-dlp",
+                sha256 = expectedSha,
+                url = "",
+                proxyPath = "/internal/extraction/updates/ytdlp",
+            ),
+            targetBinaryFile = target,
+            versionMarkerFile = marker,
+            currentInstalledVersion = "2025.11.12",
+            authToken = "node-secret-token",
+            apiBaseUrl = server.url("/").toString().trimEnd('/'),
+        )
+
+        assertFalse(result.updated)
+        assertFalse(result.sha256Verified)
+        assertTrue(target.isFile)
+        assertEquals("existing-working-ytdlp-binary", target.readText())
+        assertFalse(backup.exists())
+        assertFalse(staging.exists())
+        assertEquals("2025.11.12", marker.readText().trim())
+    }
+
+    @Test
+    fun invokesSwapGateOnlyAfterVerificationAndBlocksBinarySwapUntilDrained() = runBlocking {
+        val payload = fakeZipapp()
+        val expectedSha = sha256(payload)
+        server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(payload)))
+
+        val target = File(tempDir, "yt-dlp").apply { writeText("old-ytdlp") }
+        val marker = File(tempDir, "yt-dlp.sera-version").apply { writeText("2025.11.12\n") }
+        val gate = ToolSwapDrainGate()
+        gate.onTaskStarted("active-1")
+        val updater = YtdlpArchiveUpdater(OkHttpClient())
+        val swapGateEntered = CompletableDeferred<Unit>()
+
+        val updateJob = async {
+            updater.updateFromManifest(
+                manifest = YtdlpUpdateInfo(
+                    version = "2026.10.26",
+                    assetName = "yt-dlp",
+                    sha256 = expectedSha,
+                    url = "",
+                    proxyPath = "/internal/extraction/updates/ytdlp",
+                ),
+                targetBinaryFile = target,
+                versionMarkerFile = marker,
+                currentInstalledVersion = "2025.11.12",
+                authToken = "node-secret-token",
+                apiBaseUrl = server.url("/").toString().trimEnd('/'),
+                withSwapGate = { performSwap ->
+                    gate.withDrainedTasks {
+                        performSwap()
+                    }
+                },
+            )
+        }
+        gate.setStateChangeListener {
+            if (gate.isDrainRequested()) {
+                swapGateEntered.complete(Unit)
+            }
+        }
+        if (gate.isDrainRequested()) {
+            swapGateEntered.complete(Unit)
+        }
+
+        withTimeout(2_000L) { swapGateEntered.await() }
+        assertTrue(gate.isDrainRequested())
+        assertEquals("old-ytdlp", target.readText())
+
+        gate.onTaskFinished("active-1")
+        val result = updateJob.await()
+        assertTrue(result.updated)
+        assertEquals(payload.size.toLong(), target.length())
+        assertFalse(gate.isDrainRequested())
     }
 }

@@ -7,6 +7,7 @@ import dev.sera.node.model.ResolvedItem
 import dev.sera.node.model.ResolvedMedia
 import dev.sera.node.model.ResolvedPlan
 import dev.sera.node.model.SeraJson
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -560,7 +561,8 @@ class DirectFileExtractor(
         val rawSegment = url.pathSegments.lastOrNull { it.isNotEmpty() } ?: "file"
         val filename = try {
             URLDecoder.decode(rawSegment, StandardCharsets.UTF_8.name())
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
             rawSegment
         }
         val title = sanitizeStem(filename.replace(Regex("""\.[^.]+$"""), ""), "Media file")
@@ -1042,7 +1044,7 @@ class GenericExtractor(
             val resolvedUrl = parseUserUrl(resp.url.ifEmpty { url.toString() }, allowPrivateAddresses = allowPrivate).url
             discoverHtmlMedia(resp.body, resolvedUrl)
         } catch (error: Throwable) {
-            if (error is kotlinx.coroutines.CancellationException) throw error
+            if (error is CancellationException) throw error
             if (error is SeraException && (
                     error.code == SeraErrorCode.BLOCKED_ADDRESS ||
                         error.code == SeraErrorCode.INVALID_URL ||
@@ -1111,6 +1113,7 @@ class GenericExtractor(
             }
             return delegated.copy(media = sameOriginMedia)
         } catch (error: Throwable) {
+            if (error is CancellationException) throw error
             val sera = SeraException.from(error)
             if (sera.code != SeraErrorCode.UNSUPPORTED_SOURCE && sera.code != SeraErrorCode.MEDIA_UNAVAILABLE) {
                 throw sera
@@ -1142,6 +1145,7 @@ class GenericExtractor(
                     isCancelled = context.isCancelled,
                 )
             } catch (error: Throwable) {
+                if (error is CancellationException) throw error
                 if (error is SeraException && error.code == SeraErrorCode.BLOCKED_ADDRESS) {
                     throw error
                 }

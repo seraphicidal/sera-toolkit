@@ -6,11 +6,15 @@ import dev.sera.node.model.ResolvedItem
 import dev.sera.node.model.ResolvedMedia
 import dev.sera.node.model.ResolvedPlan
 import dev.sera.node.model.SeraJson
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.floor
+import kotlin.math.max
 import kotlin.math.roundToLong
 
 private val TWITTER_PHOTO_VIDEO_SUFFIX = Regex("""/(photo|video)/\d+/?$""", RegexOption.IGNORE_CASE)
@@ -266,6 +270,7 @@ class TwitterExtractor(
         val tweet = try {
             readSyndicatedTweet(url, context)
         } catch (error: Throwable) {
+            if (error is CancellationException) throw error
             if (context.isCancelled()) throw seraError(SeraErrorCode.CANCELLED, cause = error)
             if (error is SeraException && (error.code == SeraErrorCode.CANCELLED || error.code == SeraErrorCode.BLOCKED_ADDRESS)) {
                 throw error
@@ -310,7 +315,7 @@ class TwitterExtractor(
             timeoutMs = context.resolveTimeoutMs,
             isCancelled = context.isCancelled,
         )
-        val parsed = runCatching {
+        val parsed = runCatchingCancellable {
             SeraJson.decodeFromString(SyndicatedTweet.serializer(), response.body)
         }.getOrNull()
         return if (!parsed?.id_str.isNullOrBlank()) parsed else null
@@ -368,6 +373,7 @@ class TwitterExtractor(
         val parsed = try {
             SeraJson.decodeFromString(FxTweetResponse.serializer(), response.body)
         } catch (cause: Exception) {
+            if (cause is CancellationException) throw cause
             throw seraError(SeraErrorCode.UNSUPPORTED_SOURCE, detail = "fxtwitter: invalid json", cause = cause)
         }
         if (parsed.code == 404) {
@@ -423,11 +429,79 @@ class TwitterExtractor(
     }
 }
 
-private fun computeSyndicationToken(tweetId: String): String {
-    val num = tweetId.toDoubleOrNull() ?: return "a"
+private const val BASE36_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
+private val SYNDICATION_TOKEN_STRIP_REGEX = Regex("""0+|\.""")
+
+internal fun doubleToBase36(raw: Double): String {
+    if (!raw.isFinite()) return raw.toString()
+    if (raw == 0.0) return "0"
+    val negative = raw < 0.0
+    val value = abs(raw)
+    var integer = floor(value)
+    var fraction = value - integer
+    var delta = max(Double.MIN_VALUE, 0.5 * (Math.nextUp(value) - value))
+
+    val fracChars = StringBuilder()
+    if (fraction >= delta) {
+        do {
+            fraction *= 36.0
+            delta *= 36.0
+            val digit = floor(fraction).toInt().coerceIn(0, 35)
+            fracChars.append(BASE36_DIGITS[digit])
+            fraction -= digit
+            if (fraction > 0.5 || (fraction == 0.5 && (digit and 1) != 0)) {
+                if (fraction + delta > 1.0) {
+                    var i = fracChars.length - 1
+                    var carryToInt = true
+                    while (i >= 0) {
+                        val c = fracChars[i]
+                        val d = if (c > '9') (c - 'a' + 10) else (c - '0')
+                        if (d + 1 < 36) {
+                            fracChars.setCharAt(i, BASE36_DIGITS[d + 1])
+                            fracChars.setLength(i + 1)
+                            carryToInt = false
+                            break
+                        }
+                        i -= 1
+                    }
+                    if (carryToInt) {
+                        fracChars.setLength(0)
+                        integer += 1.0
+                    }
+                    break
+                }
+            }
+        } while (fraction >= delta)
+    }
+
+    val intChars = StringBuilder()
+    while (Math.getExponent(integer / 36.0) > 52) {
+        integer /= 36.0
+        intChars.append('0')
+    }
+    do {
+        val rem = integer % 36.0
+        val digit = floor(rem).toInt().coerceIn(0, 35)
+        intChars.append(BASE36_DIGITS[digit])
+        integer = (integer - rem) / 36.0
+    } while (integer > 0.0)
+    intChars.reverse()
+
+    val result = StringBuilder(intChars.length + fracChars.length + 2)
+    if (negative) result.append('-')
+    result.append(intChars)
+    if (fracChars.isNotEmpty()) {
+        result.append('.')
+        result.append(fracChars)
+    }
+    return result.toString()
+}
+
+internal fun computeSyndicationToken(tweetId: String): String {
+    val num = tweetId.toDoubleOrNull()
+    if (num == null || !num.isFinite()) return ""
     val value = (num / 1e15) * PI
-    val raw = java.math.BigDecimal.valueOf(value).toPlainString()
-    return raw.filter { it in '1'..'9' }
+    return doubleToBase36(value).replace(SYNDICATION_TOKEN_STRIP_REGEX, "")
 }
 
 private fun usableSyndicatedMedia(tweet: SyndicatedTweet?): List<SyndicatedTweetMedia> =

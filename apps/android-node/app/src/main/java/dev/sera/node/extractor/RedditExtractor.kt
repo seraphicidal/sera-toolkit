@@ -8,6 +8,7 @@ import dev.sera.node.model.ResolvedItem
 import dev.sera.node.model.ResolvedMedia
 import dev.sera.node.model.ResolvedPlan
 import dev.sera.node.model.SeraJson
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -292,6 +293,7 @@ class RedditExtractor(
         val parsed = try {
             SeraJson.decodeFromString(RedditTokenResponse.serializer(), response.body)
         } catch (cause: Exception) {
+            if (cause is CancellationException) throw cause
             throw seraError(SeraErrorCode.PROVIDER_UNAVAILABLE, detail = "reddit: invalid JSON from token endpoint", cause = cause)
         }
         val token = parsed.access_token?.takeIf { it.isNotBlank() }
@@ -342,6 +344,7 @@ class RedditExtractor(
         val element = try {
             SeraJson.parseToJsonElement(response.body)
         } catch (cause: Exception) {
+            if (cause is CancellationException) throw cause
             throw seraError(SeraErrorCode.PROVIDER_UNAVAILABLE, detail = "reddit: invalid JSON from data api", cause = cause)
         }
         return firstRedditPostIn(element)
@@ -743,7 +746,7 @@ suspend fun readRedditViaEmbed(
         userAgent = REDDIT_EMBED_AGENT,
         isCancelled = context.isCancelled,
     )
-    val oembed = runCatching {
+    val oembed = runCatchingCancellable {
         val resp = httpFetcher.fetchText(
             url = oembedUrl,
             maxBytes = 256L * 1024L,
@@ -757,7 +760,7 @@ suspend fun readRedditViaEmbed(
 
     val html = htmlResponse.body
     val screenview = SCREENVIEW_ATTR_REGEX.find(html)?.groupValues?.get(1)?.let { rawAttr ->
-        runCatching {
+        runCatchingCancellable {
             SeraJson.decodeFromString(RedditScreenviewData.serializer(), decodeHtmlEntities(rawAttr))
         }.getOrNull()
     }

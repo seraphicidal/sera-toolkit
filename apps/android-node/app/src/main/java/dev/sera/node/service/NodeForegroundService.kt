@@ -14,6 +14,7 @@ import android.os.PowerManager
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import dev.sera.node.BuildConfig
+import dev.sera.node.SeraNodeApplication
 import dev.sera.node.ServiceLocator
 import dev.sera.node.data.ApiStatusException
 import dev.sera.node.data.ClaimOutcome
@@ -23,6 +24,8 @@ import dev.sera.node.data.SeraNodeApiClient
 import dev.sera.node.data.TaskActivityStore
 import dev.sera.node.data.TaskCancelledException
 import dev.sera.node.data.UploadOffsetMismatchException
+import dev.sera.node.extractor.ToolSwapDrainGate
+import dev.sera.node.extractor.runCatchingCancellable
 import dev.sera.node.model.ClaimRequest
 import dev.sera.node.model.FailedRequest
 import dev.sera.node.model.NetworkTransport
@@ -59,17 +62,209 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
+
+internal data class ServiceCommand(
+    val action: String?,
+    val startId: Int,
+)
+
+internal class SupersededStopCancellationException : CancellationException("Stop superseded by start")
+
+internal class DisconnectDrainController {
+    private val lock = Any()
+    private var connected = false
+    private var pendingDisconnect = false
+    private val activeTaskIds = LinkedHashSet<String>()
+
+    fun markConnected() {
+        synchronized(lock) {
+            connected = true
+            pendingDisconnect = false
+        }
+    }
+
+    fun cancelDeferredDisconnect() {
+        synchronized(lock) {
+            pendingDisconnect = false
+        }
+    }
+
+    fun onTaskStarted(taskId: String) {
+        synchronized(lock) {
+            activeTaskIds.add(taskId)
+        }
+    }
+
+    fun shouldDisconnectNowOnPauseOrBlock(): Boolean = synchronized(lock) {
+        if (!connected) {
+            pendingDisconnect = false
+            false
+        } else if (activeTaskIds.isEmpty()) {
+            pendingDisconnect = false
+            connected = false
+            true
+        } else {
+            pendingDisconnect = true
+            false
+        }
+    }
+
+    fun shouldDisconnectNowOnStop(): Boolean = synchronized(lock) {
+        pendingDisconnect = false
+        if (connected) {
+            connected = false
+            true
+        } else {
+            false
+        }
+    }
+
+    fun onTaskFinished(taskId: String): Boolean = synchronized(lock) {
+        activeTaskIds.remove(taskId)
+        if (activeTaskIds.isEmpty() && pendingDisconnect && connected) {
+            pendingDisconnect = false
+            connected = false
+            true
+        } else {
+            false
+        }
+    }
+
+    fun hasPendingDisconnect(): Boolean = synchronized(lock) { pendingDisconnect }
+
+    fun isConnected(): Boolean = synchronized(lock) { connected }
+
+    fun reset() {
+        synchronized(lock) {
+            connected = false
+            pendingDisconnect = false
+            activeTaskIds.clear()
+        }
+    }
+}
+
+internal class WakeLockRenewalTracker(
+    private val renewIntervalMs: Long = NodeForegroundService.WAKE_LOCK_RENEW_INTERVAL_MS,
+) {
+    private val lastRenewAtMs = AtomicLong(0L)
+
+    fun shouldRenew(hasActiveTasks: Boolean, nowMs: Long): Boolean {
+        if (!hasActiveTasks) return false
+        val last = lastRenewAtMs.get()
+        return last <= 0L || nowMs - last >= renewIntervalMs
+    }
+
+    fun recordSynced(hasActiveTasks: Boolean, nowMs: Long) {
+        if (hasActiveTasks) {
+            lastRenewAtMs.set(nowMs)
+        } else {
+            lastRenewAtMs.set(0L)
+        }
+    }
+
+    fun reset() {
+        lastRenewAtMs.set(0L)
+    }
+}
+
+internal class ServiceCommandSerializer(
+    scope: CoroutineScope,
+    private val handler: suspend (ServiceCommand, isStopSuperseded: (Int) -> Boolean) -> Unit,
+) {
+    private val commands = Channel<ServiceCommand>(Channel.UNLIMITED)
+    private val latestStartIdRef = AtomicInteger(0)
+    private val latestStartActionIdRef = AtomicInteger(0)
+    private val pendingStartCount = AtomicInteger(0)
+    private val activeStopJob = AtomicReference<Job?>(null)
+    private val consumerJob: Job
+
+    val latestStartId: Int
+        get() = latestStartIdRef.get()
+
+    init {
+        consumerJob = scope.launch {
+            for (command in commands) {
+                val isStopCandidate = command.action == NodeForegroundService.ACTION_STOP ||
+                    command.action !in NON_STOP_ACTIONS
+                if (isStopCandidate) {
+                    if (isStopSuperseded(command.startId)) continue
+                    val stopJob = launch {
+                        try {
+                            handler(command, ::isStopSuperseded)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    activeStopJob.set(stopJob)
+                    if (isStopSuperseded(command.startId)) {
+                        stopJob.cancel(SupersededStopCancellationException())
+                    }
+                    try {
+                        stopJob.join()
+                    } finally {
+                        activeStopJob.compareAndSet(stopJob, null)
+                    }
+                } else {
+                    try {
+                        handler(command, ::isStopSuperseded)
+                    } catch (cancelled: CancellationException) {
+                        if (!isActive) throw cancelled
+                    } catch (_: Throwable) {
+                    } finally {
+                        if (command.action == NodeForegroundService.ACTION_START) {
+                            pendingStartCount.updateAndGet { prev -> max(0, prev - 1) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun isStopSuperseded(startId: Int): Boolean = latestStartActionIdRef.get() > startId
+
+    fun hasPendingStart(): Boolean = pendingStartCount.get() > 0
+
+    fun enqueue(action: String?, startId: Int) {
+        latestStartIdRef.updateAndGet { prev -> max(prev, startId) }
+        if (action == NodeForegroundService.ACTION_START) {
+            pendingStartCount.incrementAndGet()
+            latestStartActionIdRef.updateAndGet { prev -> max(prev, startId) }
+            activeStopJob.get()?.cancel(SupersededStopCancellationException())
+        }
+        commands.trySend(ServiceCommand(action = action, startId = startId))
+    }
+
+    fun close() {
+        activeStopJob.get()?.cancel(SupersededStopCancellationException())
+        commands.close()
+        consumerJob.cancel()
+    }
+
+    private companion object {
+        val NON_STOP_ACTIONS = setOf(
+            NodeForegroundService.ACTION_START,
+            NodeForegroundService.ACTION_PAUSE,
+            NodeForegroundService.ACTION_RESUME,
+            NodeForegroundService.ACTION_CHECK_UPDATES,
+        )
+    }
+}
 
 class NodeForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val isPaused = AtomicBoolean(false)
     private val isCharging = AtomicBoolean(false)
     private val stoppedDueToAuthError = AtomicBoolean(false)
-    private val notifiedConnected = AtomicBoolean(false)
+    private val disconnectController = DisconnectDrainController()
+    private val wakeLockRenewalTracker = WakeLockRenewalTracker()
     private val startupStateReady = CompletableDeferred<Unit>()
+    private var orphanReapReady: CompletableDeferred<Unit> = CompletableDeferred<Unit>().apply { complete(Unit) }
+    private var commandSerializer: ServiceCommandSerializer? = null
     private val progressBackoffUntilMs = AtomicLong(0L)
     private val progressBackoffMs = AtomicLong(0L)
     private val lastRateLimitLogAtMs = AtomicLong(0L)
@@ -77,6 +272,13 @@ class NodeForegroundService : Service() {
     private val activeClaimCall = AtomicReference<Call?>(null)
     private val activeTasks = ConcurrentHashMap<String, Job>()
     private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
+
+    private val drainStateListener: () -> Unit = {
+        if (ToolSwapDrainGate.shared.isDrainRequested()) {
+            activeClaimCall.get()?.cancel()
+        }
+        signalLoopWake()
+    }
 
     private val powerLock = Any()
     private val notificationLock = Any()
@@ -116,111 +318,125 @@ class NodeForegroundService : Service() {
 
         ServiceLocator.connectivityMonitor(this).start()
         registerBatteryObserver()
-        serviceScope.launch(Dispatchers.IO) {
-            if (activeTasks.isEmpty()) {
-                runCatching { File(cacheDir, "work").deleteRecursively() }
-            }
+        ToolSwapDrainGate.shared.setStateChangeListener(drainStateListener)
+        commandSerializer = ServiceCommandSerializer(serviceScope) { command, isStopSuperseded ->
+            handleServiceCommand(command, isStopSuperseded)
         }
+        orphanReapReady = SeraNodeApplication.ensureOrphanReapStarted(
+            scope = serviceScope,
+            cacheRoot = cacheDir,
+            activeTaskIdsProvider = { activeTasks.keys.toSet() + ToolSwapDrainGate.shared.activeTaskIdsSnapshot() },
+        )
         observeNetworkAndSettings()
         startMainLoops()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        val action = intent?.action
+        if (action == ACTION_STOP || action == ACTION_PAUSE) {
+            activeClaimCall.get()?.cancel()
+        }
+        commandSerializer?.enqueue(action, startId)
+        return if (action == ACTION_STOP) START_NOT_STICKY else START_STICKY
+    }
+
+    private suspend fun handleServiceCommand(
+        command: ServiceCommand,
+        isStopSuperseded: (Int) -> Boolean,
+    ) {
+        when (command.action) {
             ACTION_STOP -> {
+                if (isStopSuperseded(command.startId)) return
                 stoppedDueToAuthError.set(false)
                 isPaused.set(true)
                 activeClaimCall.get()?.cancel()
                 startupStateReady.complete(Unit)
-                serviceScope.launch {
-                    val prefs = ServiceLocator.preferences(this@NodeForegroundService)
-                    val current = latestSettingsRef.get() ?: runCatching { prefs.current() }.getOrNull()
-                    prefs.setServiceEnabled(enabled = false, explicitStop = true)
-                    prefs.setServicePaused(false)
-                    notifyServerDisconnectIfConnected(current)
-                    stopSelf()
+                val prefs = ServiceLocator.preferences(this@NodeForegroundService)
+                val current = latestSettingsRef.get() ?: runCatchingCancellable { prefs.current() }.getOrNull()
+                if (isStopSuperseded(command.startId)) return
+                prefs.setServiceEnabled(enabled = false, explicitStop = true)
+                prefs.setServicePaused(false)
+                if (isStopSuperseded(command.startId)) return
+                notifyServerDisconnectIfConnected(current, forceImmediate = true)
+                if (!isStopSuperseded(command.startId) && commandSerializer?.hasPendingStart() != true) {
+                    stopSelfResult(command.startId)
                 }
-                return START_NOT_STICKY
             }
 
             ACTION_PAUSE -> {
                 isPaused.set(true)
-                startupStateReady.complete(Unit)
-                serviceScope.launch {
-                    val prefs = ServiceLocator.preferences(this@NodeForegroundService)
-                    val current = latestSettingsRef.get() ?: runCatching { prefs.current() }.getOrNull()
-                    prefs.setServicePaused(true)
-                    notifyServerDisconnectIfConnected(current)
-                }
                 activeClaimCall.get()?.cancel()
+                startupStateReady.complete(Unit)
+                val prefs = ServiceLocator.preferences(this@NodeForegroundService)
+                val current = latestSettingsRef.get() ?: runCatchingCancellable { prefs.current() }.getOrNull()
+                prefs.setServicePaused(true)
+                notifyServerDisconnectIfConnected(current)
                 syncPowerLocks()
                 signalLoopWake()
                 refreshNotification(immediate = true)
-                return START_STICKY
             }
 
             ACTION_RESUME -> {
                 isPaused.set(false)
+                disconnectController.cancelDeferredDisconnect()
                 startupStateReady.complete(Unit)
-                serviceScope.launch {
-                    ServiceLocator.preferences(this@NodeForegroundService).setServicePaused(false)
-                }
+                ServiceLocator.preferences(this@NodeForegroundService).setServicePaused(false)
                 syncPowerLocks()
                 signalLoopWake()
                 refreshNotification(immediate = true)
-                return START_STICKY
             }
 
             ACTION_CHECK_UPDATES -> {
+                if (!startupStateReady.isCompleted) {
+                    val current = ServiceLocator.preferences(this@NodeForegroundService).current()
+                    latestSettingsRef.set(current)
+                    isPaused.set(current.servicePaused)
+                    startupStateReady.complete(Unit)
+                }
                 serviceScope.launch {
-                    if (!startupStateReady.isCompleted) {
-                        val current = ServiceLocator.preferences(this@NodeForegroundService).current()
-                        latestSettingsRef.set(current)
-                        isPaused.set(current.servicePaused)
-                        startupStateReady.complete(Unit)
-                    }
                     ServiceLocator.updateCoordinator(this@NodeForegroundService)
                         .checkAndApplyUpdates(force = true, allowAppInstall = true)
                     refreshNotification(immediate = true)
                 }
-                return START_STICKY
             }
 
             ACTION_START -> {
                 stoppedDueToAuthError.set(false)
                 isPaused.set(false)
-                serviceScope.launch {
-                    val prefs = ServiceLocator.preferences(this@NodeForegroundService)
-                    prefs.setServiceEnabled(enabled = true, explicitStop = false)
-                    prefs.setServicePaused(false)
-                    startupStateReady.complete(Unit)
-                    signalLoopWake()
-                    refreshNotification(immediate = true)
-                }
-                return START_STICKY
+                disconnectController.cancelDeferredDisconnect()
+                val prefs = ServiceLocator.preferences(this@NodeForegroundService)
+                prefs.setServiceEnabled(enabled = true, explicitStop = false)
+                prefs.setServicePaused(false)
+                startupStateReady.complete(Unit)
+                syncPowerLocks()
+                signalLoopWake()
+                refreshNotification(immediate = true)
             }
 
             else -> {
-                serviceScope.launch {
-                    val current = ServiceLocator.preferences(this@NodeForegroundService).current()
-                    latestSettingsRef.set(current)
-                    if (NodeServicePolicy.shouldStopOnStickyRestart(current.serviceEnabled)) {
-                        isPaused.set(true)
-                        activeClaimCall.get()?.cancel()
-                        startupStateReady.complete(Unit)
-                        stopSelf()
-                        return@launch
-                    }
-                    isPaused.set(current.servicePaused)
-                    if (current.servicePaused) {
-                        activeClaimCall.get()?.cancel()
-                    }
+                if (isStopSuperseded(command.startId)) return
+                val current = ServiceLocator.preferences(this@NodeForegroundService).current()
+                latestSettingsRef.set(current)
+                if (NodeServicePolicy.shouldStopOnStickyRestart(current.serviceEnabled)) {
+                    if (isStopSuperseded(command.startId)) return
+                    isPaused.set(true)
+                    activeClaimCall.get()?.cancel()
                     startupStateReady.complete(Unit)
-                    syncPowerLocks()
-                    signalLoopWake()
-                    refreshNotification(immediate = true)
+                    if (!isStopSuperseded(command.startId) && commandSerializer?.hasPendingStart() != true) {
+                        stopSelfResult(command.startId)
+                    }
+                    return
                 }
-                return START_STICKY
+                isPaused.set(current.servicePaused)
+                if (current.servicePaused) {
+                    activeClaimCall.get()?.cancel()
+                } else {
+                    disconnectController.cancelDeferredDisconnect()
+                }
+                startupStateReady.complete(Unit)
+                syncPowerLocks()
+                signalLoopWake()
+                refreshNotification(immediate = true)
             }
         }
     }
@@ -228,6 +444,9 @@ class NodeForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        ToolSwapDrainGate.shared.removeStateChangeListener(drainStateListener)
+        commandSerializer?.close()
+        commandSerializer = null
         activeClaimCall.get()?.cancel()
         mainLoopJob?.cancel()
         periodicUpdateJob?.cancel()
@@ -237,6 +456,8 @@ class NodeForegroundService : Service() {
         }
         activeTasks.values.forEach { it.cancel() }
         activeTasks.clear()
+        ToolSwapDrainGate.shared.clearActiveWork()
+        disconnectController.reset()
         unregisterBatteryObserver()
         releaseAllPowerLocks()
         ServiceLocator.runtimeTracker().resetStopped(preserveAuthError = stoppedDueToAuthError.get())
@@ -322,7 +543,7 @@ class NodeForegroundService : Service() {
         val tracker = ServiceLocator.runtimeTracker()
 
         periodicUpdateJob = serviceScope.launch {
-            runCatching { toolsManager.ensureReady() }
+            runCatchingCancellable { toolsManager.ensureReady() }
             updateCoordinator.refreshToolsStatus()
             val settings = preferences.current()
             if (settings.autoUpdateTools || settings.autoUpdateApp) {
@@ -339,17 +560,30 @@ class NodeForegroundService : Service() {
 
         mainLoopJob = serviceScope.launch {
             startupStateReady.await()
-            runCatching { toolsManager.ensureReady() }
-                .onFailure { logStore.warn("YTDLP", "Initial tool setup warning: ${it.message}") }
+            orphanReapReady.await()
+            runCatchingCancellable { toolsManager.ensureReady() }
+                .onFailure {
+                    logStore.warn("YTDLP", "Initial tool setup warning: ${it.message}")
+                }
 
             var consecutiveErrors = 0
             var authFailures = 0
 
             while (isActive) {
                 val settings = preferences.current()
-                if (NodeServicePolicy.shouldStopOnStickyRestart(settings.serviceEnabled) && activeTasks.isEmpty()) {
-                    stopSelf()
-                    break
+                val serializer = commandSerializer
+                val currentStartId = serializer?.latestStartId ?: 0
+                if (
+                    NodeServicePolicy.shouldStopOnStickyRestart(settings.serviceEnabled) &&
+                    activeTasks.isEmpty() &&
+                    currentStartId > 0 &&
+                    serializer?.hasPendingStart() != true &&
+                    serializer?.isStopSuperseded(currentStartId) != true
+                ) {
+                    if (stopSelfResult(currentStartId)) {
+                        break
+                    }
+                    continue
                 }
                 val capacity = settings.preferredCapacity.coerceIn(1, 8)
                 if (activeTasks.size >= capacity) {
@@ -383,7 +617,14 @@ class NodeForegroundService : Service() {
                     continue
                 }
 
-                val toolsInfo = runCatching { toolsManager.getToolsVersions() }.getOrNull()
+                if (ToolSwapDrainGate.shared.isDrainRequested()) {
+                    withTimeoutOrNull(1_000L) { wakeSignal.receive() }
+                    continue
+                }
+
+                disconnectController.cancelDeferredDisconnect()
+
+                val toolsInfo = runCatchingCancellable { toolsManager.getToolsVersions() }.getOrNull()
                 val activeProviders = settings.activeProviders()
                 if (activeProviders.isEmpty()) {
                     tracker.update {
@@ -394,6 +635,11 @@ class NodeForegroundService : Service() {
                     }
                     refreshNotification()
                     withTimeoutOrNull(5_000L) { wakeSignal.receive() }
+                    continue
+                }
+
+                if (!ToolSwapDrainGate.shared.tryBeginClaim()) {
+                    withTimeoutOrNull(1_000L) { wakeSignal.receive() }
                     continue
                 }
 
@@ -422,8 +668,10 @@ class NodeForegroundService : Service() {
                     ffmpegVersion = toolsInfo?.ffmpegVersion?.take(64),
                 )
 
+                val claimStartId = commandSerializer?.latestStartId ?: 0
+                var claimHandedOff = false
                 try {
-                    notifiedConnected.set(true)
+                    disconnectController.markConnected()
                     val outcome = apiClient.claim(
                         baseUrl = settings.apiBaseUrl,
                         token = settings.nodeToken,
@@ -443,6 +691,8 @@ class NodeForegroundService : Service() {
 
                     when (outcome) {
                         is ClaimOutcome.NoTask -> {
+                            ToolSwapDrainGate.shared.endClaim()
+                            claimHandedOff = true
                             outcome.manifestHash?.let { hash ->
                                 serviceScope.launch { updateCoordinator.onManifestHashObserved(hash) }
                             }
@@ -456,7 +706,7 @@ class NodeForegroundService : Service() {
                             outcome.manifestHash?.let { hash ->
                                 serviceScope.launch { updateCoordinator.onManifestHashObserved(hash) }
                             }
-                            launchTaskExecution(outcome.task, settings)
+                            claimHandedOff = launchTaskExecution(outcome.task, settings, fromActiveClaim = true)
                         }
                     }
                 } catch (cancelled: CancellationException) {
@@ -479,11 +729,19 @@ class NodeForegroundService : Service() {
                     }
                     refreshNotification(immediate = true)
                     if (authFailures >= NodeServicePolicy.MAX_AUTH_FAILURES) {
-                        logStore.error("NODE", "Stopping node after repeated authentication rejections")
-                        stoppedDueToAuthError.set(true)
-                        preferences.setServiceEnabled(enabled = false, explicitStop = false)
-                        stopSelf()
-                        break
+                        val activeSerializer = commandSerializer
+                        if (
+                            claimStartId > 0 &&
+                            activeSerializer?.hasPendingStart() != true &&
+                            activeSerializer?.isStopSuperseded(claimStartId) != true
+                        ) {
+                            logStore.error("NODE", "Stopping node after repeated authentication rejections")
+                            stoppedDueToAuthError.set(true)
+                            preferences.setServiceEnabled(enabled = false, explicitStop = false)
+                            if (stopSelfResult(claimStartId)) {
+                                break
+                            }
+                        }
                     }
                     withTimeoutOrNull(NodeServicePolicy.AUTH_BACKOFF_MS) { wakeSignal.receive() }
                 } catch (error: Exception) {
@@ -502,23 +760,31 @@ class NodeForegroundService : Service() {
                     }
                     refreshNotification()
                     withTimeoutOrNull(backoffMs) { wakeSignal.receive() }
+                } finally {
+                    if (!claimHandedOff) {
+                        ToolSwapDrainGate.shared.endClaim()
+                    }
                 }
             }
         }
     }
 
-    private fun launchTaskExecution(task: RemoteTask, settings: NodeSettings) {
+    private fun launchTaskExecution(
+        task: RemoteTask,
+        settings: NodeSettings,
+        fromActiveClaim: Boolean = false,
+    ): Boolean {
         val logStore = ServiceLocator.logStore(this)
         if (!isValidTaskId(task.id)) {
             logStore.error("NODE", "Rejected task with invalid id: ${task.id.take(16)}")
-            return
+            return false
         }
         val workBase = File(cacheDir, "work").canonicalFile
         val workRoot = File(workBase, task.id).canonicalFile
         val basePrefix = workBase.path.trimEnd(File.separatorChar) + File.separatorChar
         if (!workRoot.path.startsWith(basePrefix)) {
             logStore.error("NODE", "Rejected unsafe workspace path for task ${task.id.take(16)}")
-            return
+            return false
         }
 
         val tracker = ServiceLocator.runtimeTracker()
@@ -639,6 +905,9 @@ class NodeForegroundService : Service() {
                     )
                     delay(intervalMs)
                     val now = System.currentTimeMillis()
+                    if (wakeLockRenewalTracker.shouldRenew(activeTasks.isNotEmpty(), now)) {
+                        syncPowerLocks()
+                    }
                     if (now >= progressBackoffUntilMs.get() && now - lastProgressSentAt.get() >= intervalMs) {
                         pushProgressNow(
                             currentPercent.get(),
@@ -805,7 +1074,7 @@ class NodeForegroundService : Service() {
                         } finally {
                             outcome.cleanupDirPath?.let { path ->
                                 withContext(NonCancellable + Dispatchers.IO) {
-                                    runCatching { File(path).deleteRecursively() }
+                                    runCatchingCancellable { File(path).deleteRecursively() }
                                 }
                             }
                         }
@@ -821,7 +1090,7 @@ class NodeForegroundService : Service() {
                             errorCode = outcome.code,
                             errorMessage = outcome.message,
                         )
-                        runCatching {
+                        runCatchingCancellable {
                             apiClient.failTask(
                                 baseUrl = settings.apiBaseUrl,
                                 token = settings.nodeToken,
@@ -845,7 +1114,7 @@ class NodeForegroundService : Service() {
                             durationMs = System.currentTimeMillis() - taskStartedAtMs,
                         )
                         if (!cancelledByServer.get()) {
-                            runCatching {
+                            runCatchingCancellable {
                                 apiClient.failTask(
                                     baseUrl = settings.apiBaseUrl,
                                     token = settings.nodeToken,
@@ -871,7 +1140,7 @@ class NodeForegroundService : Service() {
                 if (!cancelledByServer.get()) {
                     withContext(NonCancellable) {
                         withTimeoutOrNull(3_000L) {
-                            runCatching {
+                            runCatchingCancellable {
                                 apiClient.failTask(
                                     baseUrl = settings.apiBaseUrl,
                                     token = settings.nodeToken,
@@ -905,7 +1174,7 @@ class NodeForegroundService : Service() {
                     errorCode = "PROVIDER_UNAVAILABLE",
                     errorMessage = error.message ?: "Task failed",
                 )
-                runCatching {
+                runCatchingCancellable {
                     apiClient.failTask(
                         baseUrl = settings.apiBaseUrl,
                         token = settings.nodeToken,
@@ -921,20 +1190,36 @@ class NodeForegroundService : Service() {
             } finally {
                 heartbeatJob.cancel()
                 withContext(NonCancellable + Dispatchers.IO) {
-                    runCatching { workRoot.deleteRecursively() }
+                    runCatchingCancellable { workRoot.deleteRecursively() }
                 }
                 tracker.removeTask(task.id)
                 activeTasks.remove(task.id, selfJob)
+                ToolSwapDrainGate.shared.onTaskFinished(task.id)
+                val shouldSendDeferredDisconnect = disconnectController.onTaskFinished(task.id)
+                if (shouldSendDeferredDisconnect) {
+                    withContext(NonCancellable) {
+                        sendServerDisconnect(latestSettingsRef.get())
+                    }
+                }
                 syncPowerLocks()
                 refreshNotification(immediate = true)
                 signalLoopWake()
             }
         }
 
-        activeTasks[task.id] = job
+        if (activeTasks.putIfAbsent(task.id, job) != null) {
+            return false
+        }
+        disconnectController.onTaskStarted(task.id)
+        if (fromActiveClaim) {
+            ToolSwapDrainGate.shared.promoteClaimToTask(task.id)
+        } else {
+            ToolSwapDrainGate.shared.onTaskStarted(task.id)
+        }
         syncPowerLocks()
         job.start()
         signalLoopWake()
+        return true
     }
 
     private suspend fun uploadFileWithRetry(
@@ -956,7 +1241,7 @@ class NodeForegroundService : Service() {
         for (attempt in 1..NodeServicePolicy.MAX_UPLOAD_RETRIES) {
             if (isCancelled()) throw TaskCancelledException()
             if (attempt > 1) {
-                val status = runCatching {
+                val status = runCatchingCancellable {
                     apiClient.queryFileStatus(settings.apiBaseUrl, settings.nodeToken, taskId, produced.name)
                 }.getOrNull()
                 if (status != null) {
@@ -997,6 +1282,8 @@ class NodeForegroundService : Service() {
                     },
                 )
                 return
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (mismatch: UploadOffsetMismatchException) {
                 lastError = mismatch
                 nextOffset = mismatch.receivedBytes.coerceIn(0L, fileSize)
@@ -1063,14 +1350,26 @@ class NodeForegroundService : Service() {
         wakeSignal.trySend(Unit)
     }
 
-    private suspend fun notifyServerDisconnectIfConnected(settings: NodeSettings?) {
-        if (!notifiedConnected.compareAndSet(true, false)) return
-        val current = settings ?: return
+    private suspend fun notifyServerDisconnectIfConnected(
+        settings: NodeSettings?,
+        forceImmediate: Boolean = false,
+    ) {
+        val shouldDisconnectNow = if (forceImmediate) {
+            disconnectController.shouldDisconnectNowOnStop()
+        } else {
+            disconnectController.shouldDisconnectNowOnPauseOrBlock()
+        }
+        if (!shouldDisconnectNow) return
+        sendServerDisconnect(settings)
+    }
+
+    private suspend fun sendServerDisconnect(settings: NodeSettings?) {
+        val current = settings ?: latestSettingsRef.get() ?: return
         if (!current.isConfigured) return
         val apiClient = ServiceLocator.apiClient(this)
         val nodeId = current.nodeId.trim().ifBlank { "android-node" }.take(64)
         withTimeoutOrNull(3_000L) {
-            runCatching {
+            runCatchingCancellable {
                 apiClient.disconnect(current.apiBaseUrl, current.nodeToken, nodeId)
             }
         }
@@ -1114,6 +1413,7 @@ class NodeForegroundService : Service() {
         val hasActiveWork = activeTasks.isNotEmpty()
         val net = ServiceLocator.connectivityMonitor(this).networkState.value
         val needWifiLock = hasActiveWork && net.isConnected && net.transport == NetworkTransport.WIFI
+        val nowMs = System.currentTimeMillis()
         synchronized(powerLock) {
             if (hasActiveWork) {
                 acquireOrRenewWakeLockLocked()
@@ -1125,6 +1425,7 @@ class NodeForegroundService : Service() {
             } else {
                 releaseWifiLockLocked()
             }
+            wakeLockRenewalTracker.recordSynced(hasActiveWork, nowMs)
         }
     }
 
@@ -1132,6 +1433,7 @@ class NodeForegroundService : Service() {
         synchronized(powerLock) {
             releaseWifiLockLocked()
             releaseWakeLockLocked()
+            wakeLockRenewalTracker.reset()
         }
     }
 
@@ -1188,6 +1490,7 @@ class NodeForegroundService : Service() {
         const val ACTION_RESUME = "dev.sera.node.action.RESUME"
         const val ACTION_CHECK_UPDATES = "dev.sera.node.action.CHECK_UPDATES"
         private const val WAKE_LOCK_TIMEOUT_MS = 30L * 60L * 1000L
+        internal const val WAKE_LOCK_RENEW_INTERVAL_MS = 10L * 60L * 1000L
         private const val NOTIFICATION_THROTTLE_MS = 500L
         private const val UPLOAD_UI_THROTTLE_MS = 300L
 

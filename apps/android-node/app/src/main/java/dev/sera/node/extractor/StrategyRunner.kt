@@ -1,6 +1,7 @@
 package dev.sera.node.extractor
 
 import dev.sera.node.model.ResolvedMedia
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
@@ -62,6 +63,7 @@ suspend fun runStrategies(
             val media = strategy.run()
             return StrategyOutcome(media = media, strategy = strategy.id, attempts = attempts)
         } catch (error: Throwable) {
+            if (error is CancellationException) throw error
             val sera = SeraException.from(error)
             if (isCancelled() || sera.code == SeraErrorCode.CANCELLED) {
                 throw withLadder(

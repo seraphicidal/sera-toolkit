@@ -6,6 +6,7 @@ import dev.sera.node.BuildConfig
 import dev.sera.node.data.NodeLogStore
 import dev.sera.node.data.NodePreferences
 import dev.sera.node.data.SeraNodeApiClient
+import dev.sera.node.extractor.runCatchingCancellable
 import dev.sera.node.model.AndroidAppUpdateInfo
 import dev.sera.node.model.ExtractionToolsManager
 import dev.sera.node.model.NodeUpdateManifest
@@ -63,8 +64,8 @@ class UpdateCoordinator(
     private val updatesDir = File(context.applicationContext.filesDir, "updates")
 
     suspend fun refreshToolsStatus() {
-        runCatching { toolsManager.ensureReady() }
-        val info = runCatching { toolsManager.getToolsVersions() }
+        runCatchingCancellable { toolsManager.ensureReady() }
+        val info = runCatchingCancellable { toolsManager.getToolsVersions() }
             .getOrElse { ToolsVersionInfo(ready = false, error = it.message) }
         val settings = preferences.current()
         _state.update {
@@ -136,7 +137,7 @@ class UpdateCoordinator(
             }
 
             try {
-                runCatching { toolsManager.ensureReady() }
+                runCatchingCancellable { toolsManager.ensureReady() }
 
                 val resolved = resolveManifest(settings.apiBaseUrl, settings.nodeToken, settings.githubReleasesRepo)
                 if (resolved == null) {
@@ -167,14 +168,13 @@ class UpdateCoordinator(
                 val summaryParts = mutableListOf<String>()
 
                 if ((settings.autoUpdateTools || force) && resolved.hasYtdlpUpdate) {
-                    val toolResult = runCatching {
+                    val toolResult = runCatchingCancellable {
                         toolsManager.updateYtdlpFromManifest(
                             manifest = manifest.ytdlp,
                             authToken = settings.nodeToken.ifBlank { null },
                             apiBaseUrl = settings.apiBaseUrl.ifBlank { null },
                         )
                     }.getOrElse { error ->
-                        if (error is CancellationException) throw error
                         logStore.error("UPDATER", "yt-dlp update failed: ${error.message}")
                         null
                     }
@@ -184,7 +184,7 @@ class UpdateCoordinator(
                     }
                 }
 
-                val toolsInfo = runCatching { toolsManager.getToolsVersions() }
+                val toolsInfo = runCatchingCancellable { toolsManager.getToolsVersions() }
                     .getOrElse { ToolsVersionInfo(ready = false, error = it.message) }
 
                 val remoteApp = manifest.androidNodeApp
@@ -351,10 +351,9 @@ class UpdateCoordinator(
         githubRepo: String,
     ): ResolvedUpdateManifest? {
         if (apiBaseUrl.isNotBlank() && nodeToken.isNotBlank()) {
-            val primary = runCatching {
+            val primary = runCatchingCancellable {
                 apiClient.fetchUpdateManifest(apiBaseUrl, nodeToken)
             }.onFailure { err ->
-                if (err is CancellationException) throw err
                 logStore.warn("UPDATER", "Primary manifest fetch failed, trying GitHub fallback: ${err.message}")
             }.getOrNull()
 
@@ -368,7 +367,7 @@ class UpdateCoordinator(
                         hasYtdlpUpdate = hasYtdlp,
                     )
                 }
-                val ghApp = runCatching {
+                val ghApp = runCatchingCancellable {
                     apiClient.fetchGithubLatestAndroidUpdate(githubRepo)
                 }.getOrNull()
                 val merged = if (ghApp != null) primary.copy(androidNodeApp = ghApp) else primary
@@ -381,10 +380,10 @@ class UpdateCoordinator(
         }
 
         if (githubRepo.isBlank()) return null
-        val ghYtdlp: YtdlpUpdateInfo? = runCatching {
+        val ghYtdlp: YtdlpUpdateInfo? = runCatchingCancellable {
             apiClient.fetchGithubYtdlpManifest(githubRepo)
         }.getOrNull()
-        val ghApp: AndroidAppUpdateInfo? = runCatching {
+        val ghApp: AndroidAppUpdateInfo? = runCatchingCancellable {
             apiClient.fetchGithubLatestAndroidUpdate(githubRepo)
         }.getOrNull()
 
