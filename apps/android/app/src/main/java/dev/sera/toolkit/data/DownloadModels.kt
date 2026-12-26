@@ -5,6 +5,8 @@ import dev.sera.toolkit.model.MediaKind
 import dev.sera.toolkit.model.PackagingMode
 import dev.sera.toolkit.model.SubtitleRequest
 import dev.sera.toolkit.model.TrimRequest
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -43,6 +45,10 @@ data class DownloadTaskRecord(
     val currentFile: Int? = null,
     val totalFiles: Int? = null,
     val error: JobError? = null,
-    val createdAtEpochMs: Long = System.currentTimeMillis(),
-    val updatedAtEpochMs: Long = System.currentTimeMillis(),
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault
+    val createdAtEpochMs: Long = 0L,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault
+    val updatedAtEpochMs: Long = 0L,
 )
