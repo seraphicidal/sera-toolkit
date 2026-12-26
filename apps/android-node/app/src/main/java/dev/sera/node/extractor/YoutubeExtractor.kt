@@ -129,13 +129,17 @@ class YoutubeExtractor(
     }
 
     private fun configuredPlayerClients(context: ExtractionExecutionContext): String? {
+        val localClients = sanitizePlayerClients(context.runtimeConfig.youtubePlayerClients)
+        if (localClients != null) {
+            return localClients
+        }
         val hotClients = context.hotConfig?.youtube?.playerClients.orEmpty()
             .map { it.trim() }
             .filter { it.isNotEmpty() && VALID_PLAYER_CLIENT_TOKEN.matches(it) }
         if (hotClients.isNotEmpty()) {
             return sanitizePlayerClients(hotClients.joinToString(","))
         }
-        return sanitizePlayerClients(context.runtimeConfig.youtubePlayerClients)
+        return null
     }
 
     companion object {
@@ -148,12 +152,19 @@ class YoutubeExtractor(
             return cleaned.takeIf { it.length <= 160 }
         }
 
+        fun sanitizeRemotePotProviderUrl(raw: String?): String? {
+            val cleaned = sanitizePotProviderUrl(raw) ?: return null
+            val validated = validateProviderUrl(cleaned, allowPrivateAddresses = false) ?: return null
+            return validated.trimEnd('/').takeIf { it.length <= 160 }
+        }
+
         fun configuredPotProviderUrl(
             config: NodeRuntimeConfig,
             hotConfig: ProviderHotConfig?,
         ): String? {
-            val hotPot = sanitizePotProviderUrl(hotConfig?.youtube?.potProviderUrl)
-            return hotPot ?: sanitizePotProviderUrl(config.youtubePotProviderUrl)
+            val localPot = sanitizePotProviderUrl(config.youtubePotProviderUrl)
+            if (localPot != null) return localPot
+            return sanitizeRemotePotProviderUrl(hotConfig?.youtube?.potProviderUrl)
         }
 
         fun potExtractorArg(

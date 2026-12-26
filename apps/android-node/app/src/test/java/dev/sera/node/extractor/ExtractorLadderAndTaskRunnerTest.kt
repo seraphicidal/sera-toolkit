@@ -91,12 +91,15 @@ class ExtractorLadderAndTaskRunnerTest {
 
         val extractor = YoutubeExtractor(executor)
         val context = ExtractionExecutionContext(
-            runtimeConfig = NodeRuntimeConfig(apiBaseUrl = "https://api.example.com", nodeToken = "tok"),
+            runtimeConfig = NodeRuntimeConfig(
+                apiBaseUrl = "https://api.example.com",
+                nodeToken = "tok",
+                youtubePotProviderUrl = "http://127.0.0.1:4416",
+            ),
             hotConfig = ProviderHotConfig(
                 youtube = YoutubeHotConfig(
                     playerClients = listOf("web"),
                     remoteComponents = listOf("ejs:github"),
-                    potProviderUrl = "http://127.0.0.1:4416",
                 ),
             ),
         )
