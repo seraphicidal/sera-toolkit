@@ -19,8 +19,11 @@ import dev.sera.toolkit.domain.PipelineResult
 import dev.sera.toolkit.domain.SavedMediaFile
 import dev.sera.toolkit.domain.runCatchingCancellable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.Instant
@@ -150,7 +153,7 @@ class DownloadWorker(
         ): Result {
             taskStore.updateDownloadTasks { tasks ->
                 tasks.map { task ->
-                    if (task.status == DownloadTaskStatus.RUNNING) {
+                    if (task.status == DownloadTaskStatus.RUNNING && !coordinator.isTaskActive(task.id)) {
                         task.copy(status = DownloadTaskStatus.QUEUED, step = "Queued")
                     } else {
                         task
@@ -159,39 +162,71 @@ class DownloadWorker(
             }
 
             while (true) {
-                val nextTask = taskStore.currentDownloadTasks()
-                    .filter { it.status == DownloadTaskStatus.QUEUED }
-                    .minByOrNull { it.createdAtEpochMs }
-                    ?: break
-
-                runCatchingCancellable {
-                    onSetForeground(
-                        nextTask.id,
-                        nextTask.title,
-                        nextTask.step,
-                        0,
-                        true,
-                    )
-                }
-
-                taskStore.updateDownloadTasks { tasks ->
-                    tasks.map { task ->
-                        if (task.id == nextTask.id) {
-                            task.copy(
+                var claimedTask: DownloadTaskRecord? = null
+                try {
+                    taskStore.updateDownloadTasks { tasks ->
+                        claimedTask?.let { coordinator.finishTask(it.id) }
+                        claimedTask = null
+                        val candidate = tasks
+                            .filter {
+                                it.status == DownloadTaskStatus.QUEUED &&
+                                    !coordinator.isTaskCancelledByUser(it.id)
+                            }
+                            .minByOrNull { it.createdAtEpochMs }
+                        if (candidate == null) {
+                            tasks
+                        } else {
+                            val running = candidate.copy(
                                 status = DownloadTaskStatus.RUNNING,
                                 step = "Starting…",
                                 percent = 0,
                                 indeterminate = true,
                                 updatedAtEpochMs = System.currentTimeMillis(),
                             )
-                        } else {
-                            task
+                            claimedTask = running
+                            coordinator.markTaskActive(candidate.id)
+                            tasks.map { task -> if (task.id == candidate.id) running else task }
                         }
                     }
+                } catch (e: CancellationException) {
+                    val orphaned = claimedTask
+                    if (orphaned != null) {
+                        val userCancelled = coordinator.isTaskCancelledByUser(orphaned.id)
+                        if (!userCancelled) {
+                            withContext(NonCancellable) {
+                                requeueIfStillRunning(taskStore, orphaned.id)
+                            }
+                        }
+                        coordinator.finishTask(orphaned.id)
+                        if (!userCancelled) {
+                            return Result.retry()
+                        }
+                        return Result.success()
+                    }
+                    throw e
                 }
 
-                var workerCancelled = false
+                val nextTask = claimedTask ?: break
+
                 try {
+                    if (coordinator.isTaskCancelledByUser(nextTask.id)) {
+                        continue
+                    }
+
+                    runCatchingCancellable {
+                        onSetForeground(
+                            nextTask.id,
+                            nextTask.title,
+                            nextTask.step,
+                            0,
+                            true,
+                        )
+                    }
+
+                    if (coordinator.isTaskCancelledByUser(nextTask.id)) {
+                        continue
+                    }
+
                     executeSingleTask(
                         task = nextTask,
                         pipeline = pipeline,
@@ -202,31 +237,41 @@ class DownloadWorker(
                         onPostFailure = onPostFailure,
                     )
                 } catch (e: CancellationException) {
-                    if (!coordinator.isTaskCancelledByUser(nextTask.id)) {
-                        workerCancelled = true
+                    val userCancelled = coordinator.isTaskCancelledByUser(nextTask.id)
+                    if (!userCancelled) {
                         withContext(NonCancellable) {
-                            taskStore.updateDownloadTasks { tasks ->
-                                tasks.map { task ->
-                                    if (task.id == nextTask.id && task.status == DownloadTaskStatus.RUNNING) {
-                                        task.copy(
-                                            status = DownloadTaskStatus.QUEUED,
-                                            step = "Waiting for connection…",
-                                            updatedAtEpochMs = System.currentTimeMillis(),
-                                        )
-                                    } else {
-                                        task
-                                    }
-                                }
-                            }
+                            requeueIfStillRunning(taskStore, nextTask.id)
                         }
-                    }
-                    if (workerCancelled) {
                         return Result.retry()
                     }
+                    if (!currentCoroutineContext().isActive) {
+                        return Result.success()
+                    }
+                } finally {
+                    coordinator.finishTask(nextTask.id)
                 }
             }
 
             return Result.success()
+        }
+
+        private suspend fun requeueIfStillRunning(
+            taskStore: DownloadTaskStore,
+            taskId: String,
+        ) {
+            taskStore.updateDownloadTasks { tasks ->
+                tasks.map { task ->
+                    if (task.id == taskId && task.status == DownloadTaskStatus.RUNNING) {
+                        task.copy(
+                            status = DownloadTaskStatus.QUEUED,
+                            step = "Waiting for connection…",
+                            updatedAtEpochMs = System.currentTimeMillis(),
+                        )
+                    } else {
+                        task
+                    }
+                }
+            }
         }
 
         private suspend fun executeSingleTask(
@@ -261,7 +306,7 @@ class DownloadWorker(
 
             var outcome: PipelineResult? = null
             coroutineScope {
-                val childJob = launch {
+                val childJob = launch(start = CoroutineStart.LAZY) {
                     outcome = pipeline.execute(task) { progress ->
                         val now = System.currentTimeMillis()
                         val stepChanged = progress.step != lastStep
@@ -308,11 +353,14 @@ class DownloadWorker(
                         }
                     }
                 }
-                coordinator.registerRunningTask(task.id, childJob)
+                val shouldStart = coordinator.registerRunningTask(task.id, childJob)
                 try {
+                    if (shouldStart) {
+                        childJob.start()
+                    }
                     childJob.join()
                 } finally {
-                    coordinator.unregisterRunningTask(task.id)
+                    coordinator.unregisterRunningTask(task.id, childJob)
                 }
             }
 
@@ -344,29 +392,31 @@ class DownloadWorker(
                     )
                 }
                 is PipelineResult.Failed -> {
-                    taskStore.updateDownloadTasks { tasks ->
-                        tasks.map { existing ->
-                            if (existing.id == task.id) {
-                                existing.copy(
-                                    remoteJobId = result.remoteJobId ?: existing.remoteJobId,
-                                    status = DownloadTaskStatus.FAILED,
-                                    step = "Failed",
-                                    speedBytesPerSecond = null,
-                                    etaSeconds = null,
-                                    error = result.error,
-                                    updatedAtEpochMs = System.currentTimeMillis(),
-                                )
-                            } else {
-                                existing
+                    if (!coordinator.isTaskCancelledByUser(task.id)) {
+                        taskStore.updateDownloadTasks { tasks ->
+                            tasks.map { existing ->
+                                if (existing.id == task.id) {
+                                    existing.copy(
+                                        remoteJobId = result.remoteJobId ?: existing.remoteJobId,
+                                        status = DownloadTaskStatus.FAILED,
+                                        step = "Failed",
+                                        speedBytesPerSecond = null,
+                                        etaSeconds = null,
+                                        error = result.error,
+                                        updatedAtEpochMs = System.currentTimeMillis(),
+                                    )
+                                } else {
+                                    existing
+                                }
                             }
                         }
+                        onPostFailure(
+                            task.id,
+                            task.title,
+                            result.error.message,
+                            result.error.hint,
+                        )
                     }
-                    onPostFailure(
-                        task.id,
-                        task.title,
-                        result.error.message,
-                        result.error.hint,
-                    )
                 }
                 null -> Unit
             }

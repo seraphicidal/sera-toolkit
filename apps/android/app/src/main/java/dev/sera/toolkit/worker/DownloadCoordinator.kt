@@ -68,16 +68,35 @@ class DownloadCoordinator internal constructor(
     )
 
     private val runningJobs = ConcurrentHashMap<String, Job>()
+    private val activeTaskIds = ConcurrentHashMap.newKeySet<String>()
     private val cancelledTaskIds = ConcurrentHashMap.newKeySet<String>()
 
     val tasks: Flow<List<DownloadTaskRecord>> = taskStore.tasks
 
-    internal fun registerRunningTask(taskId: String, job: Job) {
-        runningJobs[taskId] = job
+    internal fun markTaskActive(taskId: String) {
+        activeTaskIds.add(taskId)
     }
 
-    internal fun unregisterRunningTask(taskId: String) {
+    internal fun isTaskActive(taskId: String): Boolean {
+        return taskId in activeTaskIds
+    }
+
+    internal fun registerRunningTask(taskId: String, job: Job): Boolean {
+        runningJobs[taskId] = job
+        if (taskId in cancelledTaskIds) {
+            job.cancel()
+            return false
+        }
+        return true
+    }
+
+    internal fun unregisterRunningTask(taskId: String, job: Job) {
+        runningJobs.remove(taskId, job)
+    }
+
+    internal fun finishTask(taskId: String) {
         runningJobs.remove(taskId)
+        activeTaskIds.remove(taskId)
         cancelledTaskIds.remove(taskId)
     }
 
@@ -157,25 +176,37 @@ class DownloadCoordinator internal constructor(
 
     suspend fun cancelTask(taskId: String) {
         cancelledTaskIds.add(taskId)
-        val existing = taskStore.currentDownloadTasks().firstOrNull { it.id == taskId }
-        val activeJob = runningJobs[taskId]
-        taskStore.updateDownloadTasks { list -> list.filterNot { it.id == taskId } }
+        var existing: DownloadTaskRecord? = null
+        var remainingActive = false
+        taskStore.updateDownloadTasks { list ->
+            existing = list.firstOrNull { it.id == taskId }
+            val filtered = list.filterNot { it.id == taskId }
+            remainingActive = filtered.any {
+                it.status == DownloadTaskStatus.QUEUED || it.status == DownloadTaskStatus.RUNNING
+            }
+            filtered
+        }
 
+        val activeJob = runningJobs[taskId]
+        val remoteJobId = existing?.remoteJobId
+        val serverUrl = existing?.serverUrl
         if (activeJob != null) {
             activeJob.cancel()
-        } else if (existing?.remoteJobId != null) {
-            apiClient.cancelJob(existing.serverUrl, existing.remoteJobId)
+        } else if (remoteJobId != null && serverUrl != null) {
+            apiClient.cancelJob(serverUrl, remoteJobId)
         }
 
-        val remainingActive = taskStore.currentDownloadTasks().any {
-            it.status == DownloadTaskStatus.QUEUED || it.status == DownloadTaskStatus.RUNNING
+        if (activeJob == null && taskId !in activeTaskIds) {
+            cancelledTaskIds.remove(taskId)
         }
-        if (!remainingActive && runningJobs.isEmpty()) {
+
+        if (!remainingActive && runningJobs.isEmpty() && activeTaskIds.isEmpty()) {
             cancelWorkAction()
         }
     }
 
     suspend fun retryTask(taskId: String) {
+        cancelledTaskIds.remove(taskId)
         val settings = taskStore.currentSettings()
         val now = System.currentTimeMillis()
         taskStore.updateDownloadTasks { list ->
