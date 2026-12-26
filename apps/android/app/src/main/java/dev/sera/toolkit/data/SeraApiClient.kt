@@ -59,6 +59,9 @@ class SeraApiClient(
     private val streamGraceMs: Long = STREAM_GRACE_MS,
     private val pollIntervalMs: Long = POLL_INTERVAL_MS,
     private val maxRateLimitRetries: Int = DEFAULT_RATE_LIMIT_RETRIES,
+    private val maxConsecutivePollFailures: Int = DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES,
+    private val maxObserveDurationMs: Long = DEFAULT_MAX_OBSERVE_DURATION_MS,
+    private val nowMillis: () -> Long = { System.currentTimeMillis() },
 ) {
     private val sseClient: OkHttpClient by lazy {
         httpClient.newBuilder()
@@ -159,7 +162,7 @@ class SeraApiClient(
         initialJob: Job? = null,
     ): Flow<Job> = callbackFlow {
         val safeJobId = requireValidJobId(jobId)
-        var latestJob: Job? = initialJob
+        val latestJob = AtomicReference<Job?>(initialJob)
         if (initialJob != null) {
             trySend(initialJob)
             if (initialJob.state.isTerminal) {
@@ -172,70 +175,99 @@ class SeraApiClient(
         val stopped = AtomicBoolean(false)
         val pollingStarted = AtomicBoolean(false)
         val sawStreamEvent = AtomicBoolean(false)
-        var eventSource: EventSource? = null
-        var pollJob: kotlinx.coroutines.Job? = null
-        var graceJob: kotlinx.coroutines.Job? = null
+        val eventSourceRef = AtomicReference<EventSource?>(null)
+        val pollJobRef = AtomicReference<kotlinx.coroutines.Job?>(null)
+        val graceJobRef = AtomicReference<kotlinx.coroutines.Job?>(null)
+        val observeStartedAtMs = nowMillis()
+        val failureCap = maxConsecutivePollFailures.coerceAtLeast(1)
+        val durationCapMs = maxObserveDurationMs.coerceAtLeast(1L)
 
         fun applyMonotonic(next: Job): Job {
-            val prev = latestJob
-            val merged =
+            return latestJob.updateAndGet { prev ->
                 if (prev != null && prev.progress.percent > next.progress.percent && !next.state.isTerminal) {
                     next.copy(progress = prev.progress)
                 } else {
                     next
                 }
-            latestJob = merged
-            return merged
+            }!!
         }
 
         fun finishStream() {
             if (stopped.compareAndSet(false, true)) {
-                eventSource?.cancel()
-                graceJob?.cancel()
-                pollJob?.cancel()
+                eventSourceRef.getAndSet(null)?.cancel()
+                graceJobRef.getAndSet(null)?.cancel()
+                pollJobRef.getAndSet(null)?.cancel()
                 close()
             }
         }
 
+        fun emitTerminalFailure(error: JobError, state: JobState = JobState.FAILED) {
+            val nowIso = Instant.now().toString()
+            val prev = latestJob.get()
+            val synthetic = Job(
+                id = safeJobId,
+                state = state,
+                step = if (state == JobState.EXPIRED) "Expired" else "Failed",
+                progress = prev?.progress ?: JobProgress(percent = 0.0),
+                provider = prev?.provider ?: "generic",
+                createdAt = prev?.createdAt ?: nowIso,
+                updatedAt = nowIso,
+                error = error,
+            )
+            latestJob.set(synthetic)
+            trySend(synthetic)
+            finishStream()
+        }
+
         fun startPolling() {
             if (stopped.get() || !pollingStarted.compareAndSet(false, true)) return
-            graceJob?.cancel()
-            eventSource?.cancel()
-            eventSource = null
+            graceJobRef.getAndSet(null)?.cancel()
+            eventSourceRef.getAndSet(null)?.cancel()
 
-            pollJob = launch(ioDispatcher) {
+            val launchedPoll = launch(ioDispatcher) {
                 var currentDelayMs = pollIntervalMs
+                var consecutiveFailures = 0
                 while (isActive && !stopped.get()) {
+                    if (nowMillis() - observeStartedAtMs >= durationCapMs) {
+                        emitTerminalFailure(POLL_TIMEOUT_FAILURE)
+                        return@launch
+                    }
                     try {
                         val next = applyMonotonic(getJob(baseUrl, safeJobId))
+                        if (consecutiveFailures > 0) {
+                            consecutiveFailures = 0
+                            currentDelayMs = pollIntervalMs
+                        }
                         trySend(next)
                         if (next.state.isTerminal) {
                             finishStream()
                             return@launch
                         }
+                        if (nowMillis() - observeStartedAtMs >= durationCapMs) {
+                            emitTerminalFailure(POLL_TIMEOUT_FAILURE)
+                            return@launch
+                        }
                         sleeper(currentDelayMs)
                         currentDelayMs = (currentDelayMs * 5L / 4L).coerceAtMost(MAX_POLL_INTERVAL_MS)
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: SeraApiException) {
                         if (!e.apiError.retryable) {
-                            val nowIso = Instant.now().toString()
-                            val prev = latestJob
                             val syntheticState = when {
                                 e.apiError.code == ErrorCodes.EXPIRED -> JobState.EXPIRED
                                 e.httpStatus == 404 || e.apiError.code == ErrorCodes.NOT_FOUND -> JobState.EXPIRED
                                 else -> JobState.FAILED
                             }
-                            val synthetic = Job(
-                                id = safeJobId,
-                                state = syntheticState,
-                                step = if (syntheticState == JobState.EXPIRED) "Expired" else "Failed",
-                                progress = prev?.progress ?: JobProgress(percent = 0.0),
-                                provider = prev?.provider ?: "generic",
-                                createdAt = prev?.createdAt ?: nowIso,
-                                updatedAt = nowIso,
-                                error = e.apiError,
-                            )
-                            trySend(synthetic)
-                            finishStream()
+                            emitTerminalFailure(e.apiError, syntheticState)
+                            return@launch
+                        }
+                        consecutiveFailures += 1
+                        if (consecutiveFailures >= failureCap) {
+                            emitTerminalFailure(e.apiError)
+                            return@launch
+                        }
+                        if (nowMillis() - observeStartedAtMs >= durationCapMs) {
+                            emitTerminalFailure(POLL_TIMEOUT_FAILURE)
                             return@launch
                         }
                         val retryMs = e.retryAfterSeconds?.times(1000L)
@@ -245,13 +277,24 @@ class SeraApiClient(
                             (currentDelayMs * 2L).coerceAtMost(MAX_POLL_INTERVAL_MS)
                         }
                         sleeper(currentDelayMs)
-                    } catch (e: CancellationException) {
-                        throw e
                     } catch (_: Exception) {
+                        consecutiveFailures += 1
+                        if (consecutiveFailures >= failureCap) {
+                            emitTerminalFailure(NETWORK_FAILURE)
+                            return@launch
+                        }
+                        if (nowMillis() - observeStartedAtMs >= durationCapMs) {
+                            emitTerminalFailure(POLL_TIMEOUT_FAILURE)
+                            return@launch
+                        }
                         currentDelayMs = (currentDelayMs * 2L).coerceAtMost(MAX_POLL_INTERVAL_MS)
                         sleeper(currentDelayMs)
                     }
                 }
+            }
+            pollJobRef.set(launchedPoll)
+            if (stopped.get()) {
+                pollJobRef.getAndSet(null)?.cancel()
             }
         }
 
@@ -261,7 +304,7 @@ class SeraApiClient(
             .build()
 
         val factory = EventSources.createFactory(sseClient)
-        eventSource = factory.newEventSource(
+        val createdEventSource = factory.newEventSource(
             request,
             object : EventSourceListener() {
                 override fun onEvent(
@@ -301,25 +344,39 @@ class SeraApiClient(
                 }
 
                 override fun onClosed(eventSource: EventSource) {
-                    if (!stopped.get() && latestJob?.state?.isTerminal != true) {
+                    if (!stopped.get() && latestJob.get()?.state?.isTerminal != true) {
                         startPolling()
                     }
                 }
             },
         )
+        if (stopped.get() || pollingStarted.get()) {
+            createdEventSource.cancel()
+        } else {
+            eventSourceRef.set(createdEventSource)
+            if (stopped.get() || pollingStarted.get()) {
+                eventSourceRef.getAndSet(null)?.cancel()
+            }
+        }
 
-        graceJob = launch(ioDispatcher) {
-            delay(streamGraceMs)
-            if (!sawStreamEvent.get() && !stopped.get()) {
-                startPolling()
+        if (!stopped.get() && !pollingStarted.get()) {
+            val launchedGrace = launch(ioDispatcher) {
+                delay(streamGraceMs)
+                if (!sawStreamEvent.get() && !stopped.get()) {
+                    startPolling()
+                }
+            }
+            graceJobRef.set(launchedGrace)
+            if (stopped.get() || pollingStarted.get()) {
+                graceJobRef.getAndSet(null)?.cancel()
             }
         }
 
         awaitClose {
             stopped.set(true)
-            eventSource?.cancel()
-            graceJob?.cancel()
-            pollJob?.cancel()
+            eventSourceRef.getAndSet(null)?.cancel()
+            graceJobRef.getAndSet(null)?.cancel()
+            pollJobRef.getAndSet(null)?.cancel()
         }
     }
 
@@ -419,6 +476,8 @@ class SeraApiClient(
     companion object {
         const val STREAM_GRACE_MS = 6_000L
         const val POLL_INTERVAL_MS = 1_500L
+        const val DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES = 12
+        const val DEFAULT_MAX_OBSERVE_DURATION_MS = 30L * 60L * 1_000L
         private const val MAX_POLL_INTERVAL_MS = 4_000L
         private const val DEFAULT_RATE_LIMIT_RETRIES = 2
         private const val DEFAULT_RETRY_AFTER_SECONDS = 2L
@@ -440,6 +499,13 @@ class SeraApiClient(
             code = ErrorCodes.NETWORK_ERROR,
             message = "We couldn't reach the server.",
             hint = "Check your connection and server URL, then try again.",
+            retryable = true,
+        )
+
+        private val POLL_TIMEOUT_FAILURE = JobError(
+            code = ErrorCodes.TIMEOUT,
+            message = "The download took too long to finish on the server.",
+            hint = "Try again in a moment.",
             retryable = true,
         )
 
