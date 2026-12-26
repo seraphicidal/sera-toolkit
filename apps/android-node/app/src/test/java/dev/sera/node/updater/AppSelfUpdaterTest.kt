@@ -236,4 +236,46 @@ class AppSelfUpdaterTest {
         assertTrue(exactOutcome is ApkDownloadOutcome.Verified)
         assertEquals(capBytes, (exactOutcome as ApkDownloadOutcome.Verified).sizeBytes)
     }
+
+    @Test
+    fun preservesApiSubpathWhenResolvingRelativeProxyPath() {
+        val leadingSlashTargets = AppSelfUpdater.resolveDownloadTargets(
+            apiBaseUrl = "https://host.example.com/sera",
+            proxyPath = "/internal/extraction/updates/apk",
+            directUrl = null,
+        )
+        assertEquals(1, leadingSlashTargets.size)
+        assertEquals(
+            "https://host.example.com/sera/internal/extraction/updates/apk",
+            leadingSlashTargets[0].url,
+        )
+        assertTrue(leadingSlashTargets[0].sendAuthHeader)
+
+        val noLeadingSlashTargets = AppSelfUpdater.resolveDownloadTargets(
+            apiBaseUrl = "https://host.example.com/sera/",
+            proxyPath = "internal/extraction/updates/apk",
+            directUrl = null,
+        )
+        assertEquals(1, noLeadingSlashTargets.size)
+        assertEquals(
+            "https://host.example.com/sera/internal/extraction/updates/apk",
+            noLeadingSlashTargets[0].url,
+        )
+        assertTrue(noLeadingSlashTargets[0].sendAuthHeader)
+
+        assertTrue(
+            AppSelfUpdater.resolveDownloadTargets(
+                apiBaseUrl = "https://host.example.com/sera",
+                proxyPath = "/internal/../admin/secret",
+                directUrl = null,
+            ).isEmpty(),
+        )
+        assertTrue(
+            AppSelfUpdater.resolveDownloadTargets(
+                apiBaseUrl = "https://host.example.com/sera",
+                proxyPath = "//evil.example.com/steal",
+                directUrl = null,
+            ).isEmpty(),
+        )
+    }
 }

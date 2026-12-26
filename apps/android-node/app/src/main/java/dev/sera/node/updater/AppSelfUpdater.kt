@@ -412,7 +412,7 @@ class AppSelfUpdater(
             val cleanBase = apiBaseUrl?.trim()?.let { NodeSettings.normalizeBaseUrl(it) }?.ifBlank { null }
             val baseHttpUrl = cleanBase?.toHttpUrlOrNull()
             val cleanProxy = proxyPath?.trim()?.ifBlank { null }
-            if (baseHttpUrl != null && cleanProxy != null) {
+            if (cleanBase != null && baseHttpUrl != null && cleanProxy != null) {
                 val resolvedUrl: HttpUrl? = if (
                     cleanProxy.startsWith("http://", ignoreCase = true) ||
                     cleanProxy.startsWith("https://", ignoreCase = true)
@@ -421,7 +421,7 @@ class AppSelfUpdater(
                 } else {
                     val normalizedPath = if (cleanProxy.startsWith("/")) cleanProxy else "/$cleanProxy"
                     if (isSafeRelativeProxyPath(normalizedPath)) {
-                        baseHttpUrl.resolve(normalizedPath)?.takeIf { isSameOrigin(it, baseHttpUrl) }
+                        "$cleanBase$normalizedPath".toHttpUrlOrNull()?.takeIf { isSameOrigin(it, baseHttpUrl) }
                     } else {
                         null
                     }
