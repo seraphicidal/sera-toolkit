@@ -6,6 +6,7 @@ import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -144,5 +145,95 @@ class AppSelfUpdaterTest {
         assertTrue(badOutcome is ApkDownloadOutcome.Failed)
         assertFalse(File(tempDir, "sera-node-v4.apk").exists())
         assertFalse(File(tempDir, "sera-node-v4.apk.part").exists())
+    }
+
+    @Test
+    fun rejectsApkExceedingDeclaredContentLengthCap() = runTest {
+        val overCapBytes = 256L * 1024L * 1024L + 1L
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("stub")
+                .setHeader("Content-Length", overCapBytes.toString())
+                .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END),
+        )
+
+        val updater = AppSelfUpdater(OkHttpClient(), NodeLogStore())
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        val info = AndroidAppUpdateInfo(
+            versionCode = 5,
+            versionName = "1.9.1",
+            sha256 = "a".repeat(64),
+            apkUrl = "",
+            proxyPath = "/internal/extraction/updates/apk",
+        )
+
+        val outcome = updater.downloadAndVerifyApk(
+            info = info,
+            apiBaseUrl = baseUrl,
+            authToken = "node-secret",
+            updatesDir = tempDir,
+        )
+
+        assertTrue(outcome is ApkDownloadOutcome.Failed)
+        val reason = (outcome as ApkDownloadOutcome.Failed).reason
+        assertTrue("Expected size cap error, got: $reason", reason.contains("maximum", ignoreCase = true))
+        assertFalse(File(tempDir, "sera-node-v5.apk").exists())
+        assertFalse(File(tempDir, "sera-node-v5.apk.part").exists())
+        assertEquals(256L * 1024L * 1024L, AppSelfUpdater.MAX_APK_BYTES)
+    }
+
+    @Test
+    fun rejectsChunkedApkExceedingStreamingByteCapAndDeletesPartFile() = runTest {
+        val capBytes = 1024L
+        val oversizedPayload = ByteArray(capBytes.toInt() + 1) { 0x41 }
+        val exactPayload = ByteArray(capBytes.toInt()) { 0x42 }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setChunkedBody(Buffer().write(oversizedPayload), 256),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setChunkedBody(Buffer().write(exactPayload), 256),
+        )
+
+        val updater = AppSelfUpdater(OkHttpClient(), NodeLogStore(), maxApkBytes = capBytes)
+        val baseUrl = server.url("/").toString().trimEnd('/')
+
+        val overOutcome = updater.downloadAndVerifyApk(
+            info = AndroidAppUpdateInfo(
+                versionCode = 6,
+                versionName = "1.9.2",
+                sha256 = Sha256Verifier.computeHex(oversizedPayload),
+                apkUrl = "",
+                proxyPath = "/internal/extraction/updates/apk",
+            ),
+            apiBaseUrl = baseUrl,
+            authToken = "node-secret",
+            updatesDir = tempDir,
+        )
+
+        assertTrue(overOutcome is ApkDownloadOutcome.Failed)
+        val reason = (overOutcome as ApkDownloadOutcome.Failed).reason
+        assertTrue("Expected size cap error, got: $reason", reason.contains("maximum", ignoreCase = true))
+        assertFalse(File(tempDir, "sera-node-v6.apk").exists())
+        assertFalse(File(tempDir, "sera-node-v6.apk.part").exists())
+
+        val exactOutcome = updater.downloadAndVerifyApk(
+            info = AndroidAppUpdateInfo(
+                versionCode = 7,
+                versionName = "1.9.3",
+                sha256 = Sha256Verifier.computeHex(exactPayload),
+                apkUrl = "",
+                proxyPath = "/internal/extraction/updates/apk",
+            ),
+            apiBaseUrl = baseUrl,
+            authToken = "node-secret",
+            updatesDir = tempDir,
+        )
+        assertTrue(exactOutcome is ApkDownloadOutcome.Verified)
+        assertEquals(capBytes, (exactOutcome as ApkDownloadOutcome.Verified).sizeBytes)
     }
 }
