@@ -99,6 +99,13 @@ const AUDIO_EXTENSIONS = new Set(['mp3', 'm4a', 'aac', 'opus', 'ogg', 'oga', 'wa
 
 const SCRIPT_VIDEO_EXTENSIONS = new Set(['m3u8', 'mpd', 'mp4', 'webm', 'm4v', 'mov', 'mkv', 'ogv']);
 
+const OG_VIDEO_MEDIA_EXTENSIONS = new Set([
+  ...SCRIPT_VIDEO_EXTENSIONS,
+  ...AUDIO_EXTENSIONS,
+  'avi',
+  'flv',
+]);
+
 const SCRIPT_MANIFEST_EXTENSIONS = new Set(['m3u8', 'mpd']);
 
 const NON_MEDIA_EXTENSIONS = new Set([
@@ -333,8 +340,34 @@ const KEYED_SCRIPT_EMBED_REGEX =
 const UNKEYED_SCRIPT_URL_REGEX =
   /(["'])(https?(?::|\\u003[aA])(?:\\\\\/|\\\/|\/|\\u002[fF]|\\x2[fF]){2}[^"'\r\n<>]{4,2048})\1/gi;
 
-const DRM_LICENSE_CONFIG_REGEX =
-  /["']?(?:licenseServer|licenseUrl|license_url|laUrl|widevineLicenseUrl|playreadyLicenseUrl|fairplayCertificateUrl)["']?\s*[:=]\s*["']https?:\/\//i;
+const DRM_ACTIVE_EME_CALL_REGEX =
+  /\brequestMediaKeySystemAccess\s*\(\s*["'](?:com\.widevine\.alpha|com\.microsoft\.playready(?:\.[a-z0-9._-]+)?|com\.apple\.fps(?:\.[a-z0-9._-]+)?|org\.w3\.clearkey)["']/i;
+
+const DRM_SERVER_MAP_REGEX =
+  /["'](?:com\.widevine\.alpha|com\.microsoft\.playready(?:\.[a-z0-9._-]+)?|com\.apple\.fps(?:\.[a-z0-9._-]+)?)["']\s*:\s*(?:["']https?:\/\/|\{)/i;
+
+const DRM_FAIRPLAY_SKD_REGEX = /["']skd:\/\/[^"'\s<>]{3,512}["']/i;
+
+const DRM_UUID_URN_REGEX =
+  /["']urn:uuid:(?:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed|9a04f079-9840-4286-ab92-e65be0885f95|94ce86fb-07ff-4f43-adb8-93d2fa968ca2)["']/i;
+
+const DRM_EXPLICIT_LICENSE_CONFIG_REGEX =
+  /["']?(?:licenseServer|laUrl|widevineLicenseUrl|playreadyLicenseUrl|fairplayCertificateUrl|drmLicenseUrl|drm_license_url)["']?\s*[:=]\s*["']https?:\/\//i;
+
+const DRM_GENERIC_LICENSE_URL_REGEX =
+  /["']?(?:licenseUrl|license_url)["']?\s*[:=]\s*["'](https?:\/\/[^"'\s<>]{4,512})["']/gi;
+
+const NON_DRM_LICENSE_HOSTS = new Set([
+  'creativecommons.org',
+  'opensource.org',
+  'spdx.org',
+  'gnu.org',
+  'apache.org',
+  'choosealicense.com',
+  'github.com',
+  'mozilla.org',
+  'wikipedia.org',
+]);
 
 const MAX_SCRIPT_LENGTH = 512 * 1024;
 const MAX_JSON_SCRIPT_LENGTH = 1024 * 1024;
@@ -662,22 +695,31 @@ function extractAuthorFromLd(value: unknown): string | undefined {
   return undefined;
 }
 
-function detectStaticDrm(html: string): boolean {
-  const lower = html.toLowerCase();
-  if (
-    lower.includes('com.widevine.alpha') ||
-    lower.includes('com.microsoft.playready') ||
-    lower.includes('com.apple.fps') ||
-    lower.includes('org.w3.clearkey') ||
-    lower.includes('requestmediakeysystemaccess') ||
-    lower.includes('edef8ba9-79d6-4ace-a3c8-27dcd51d21ed') ||
-    lower.includes('9a04f079-9840-4286-ab92-e65be0885f95') ||
-    lower.includes('94ce86fb-07ff-4f43-adb8-93d2fa968ca2') ||
-    lower.includes('skd://')
-  ) {
-    return true;
+function detectStaticDrm(scripts: readonly string[]): boolean {
+  for (const text of scripts) {
+    if (
+      DRM_ACTIVE_EME_CALL_REGEX.test(text) ||
+      DRM_SERVER_MAP_REGEX.test(text) ||
+      DRM_FAIRPLAY_SKD_REGEX.test(text) ||
+      DRM_UUID_URN_REGEX.test(text) ||
+      DRM_EXPLICIT_LICENSE_CONFIG_REGEX.test(text)
+    ) {
+      return true;
+    }
+    DRM_GENERIC_LICENSE_URL_REGEX.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = DRM_GENERIC_LICENSE_URL_REGEX.exec(text)) !== null) {
+      const candidate = match[1];
+      if (!candidate) continue;
+      try {
+        const parsed = new URL(candidate);
+        if (!hostMatchesAny(parsed.hostname, NON_DRM_LICENSE_HOSTS)) {
+          return true;
+        }
+      } catch {}
+    }
   }
-  return DRM_LICENSE_CONFIG_REGEX.test(html);
+  return false;
 }
 
 export function discoverMedia(html: string, pageUrl: URL): PageMedia {
@@ -804,8 +846,32 @@ export function discoverMedia(html: string, pageUrl: URL): PageMedia {
       continue;
     }
 
+    const hasExplicitMediaMime = Boolean(
+      cleanType &&
+      (cleanType.startsWith('video/') ||
+        cleanType.startsWith('audio/') ||
+        cleanType.includes('mpegurl') ||
+        cleanType.includes('dash+xml') ||
+        cleanType === 'application/mp4' ||
+        cleanType === 'application/ogg'),
+    );
+
     for (const candidateUrl of block.urls) {
-      add(candidateUrl, 'og:video', 'video', {
+      const resolved = absolute(candidateUrl, pageUrl);
+      if (!resolved) continue;
+      let ext: string | undefined;
+      try {
+        ext = urlExtension(new URL(resolved));
+      } catch {}
+      const hasMediaExt = Boolean(ext && OG_VIDEO_MEDIA_EXTENSIONS.has(ext));
+      if (!hasExplicitMediaMime && !hasMediaExt) {
+        addEmbed(resolved, 'og:video', {
+          ...(width ? { width } : {}),
+          ...(height ? { height } : {}),
+        });
+        continue;
+      }
+      add(resolved, 'og:video', 'video', {
         ...(width ? { width } : {}),
         ...(height ? { height } : {}),
         ...(rawType ? { mimeType: rawType } : {}),
@@ -1083,6 +1149,7 @@ export function discoverMedia(html: string, pageUrl: URL): PageMedia {
 
   const scriptCandidates: ScriptCandidate[] = [];
   const seenScriptUrls = new Set<string>();
+  const inlineScripts: string[] = [];
   let totalScriptBytes = 0;
 
   const pushScriptCandidate = (candidate: ScriptCandidate | undefined): void => {
@@ -1190,6 +1257,7 @@ export function discoverMedia(html: string, pageUrl: URL): PageMedia {
     const remaining = MAX_TOTAL_SCRIPT_BYTES - totalScriptBytes;
     const text = rawText.slice(0, Math.min(cap, remaining));
     totalScriptBytes += text.length;
+    inlineScripts.push(text);
 
     if (isJsonScript) {
       try {
@@ -1315,7 +1383,7 @@ export function discoverMedia(html: string, pageUrl: URL): PageMedia {
     absolute(meta('og:image:secure_url') ?? meta('og:image'), pageUrl) ?? fallbackThumbnail;
 
   const hasPlayableMedia = found.some((item) => item.kind === 'video' || item.kind === 'audio');
-  const drmProtected = !hasPlayableMedia && detectStaticDrm(html);
+  const drmProtected = !hasPlayableMedia && detectStaticDrm(inlineScripts);
 
   const finalTitle = title ?? ldTitle;
   return {

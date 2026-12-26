@@ -906,6 +906,7 @@ export async function inspectManifest(
   let drmProtected = parsed.drmProtected;
   let drmSystem = parsed.drmSystem;
   let drmSystems = parsed.drmSystems;
+  let isLive = parsed.isLive;
   let duration = parsed.duration;
 
   if (
@@ -930,6 +931,9 @@ export async function inspectManifest(
         drmSystem = variantParsed.drmSystem;
         drmSystems = variantParsed.drmSystems;
       }
+      if (variantParsed.isLive) {
+        isLive = true;
+      }
       if (duration === undefined && variantParsed.duration !== undefined) {
         duration = variantParsed.duration;
       }
@@ -946,7 +950,7 @@ export async function inspectManifest(
     drmProtected,
     ...(drmSystem ? { drmSystem } : {}),
     ...(drmSystems?.length ? { drmSystems } : {}),
-    isLive: parsed.isLive,
+    isLive,
     isMaster: parsed.isMaster,
     ...(duration !== undefined ? { duration } : {}),
     variants: safeVariants,

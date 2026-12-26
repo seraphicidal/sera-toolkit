@@ -117,11 +117,16 @@ export class GenericProvider implements MediaProvider {
       };
     }
 
+    let sawDrm = false;
     let triedDirectYtdlp = false;
     const urlClassification = classifyEmbedUrl(url);
     if (urlClassification.kind === 'ytdlp-host') {
       triedDirectYtdlp = true;
-      const fastResolved = await this.tryYtdlp(url, context);
+      const fastResolved = await this.tryYtdlp(url, context, {
+        onDrm: () => {
+          sawDrm = true;
+        },
+      });
       if (fastResolved) return sameOriginUrl(fastResolved, url);
     }
 
@@ -155,7 +160,7 @@ export class GenericProvider implements MediaProvider {
       }
     }
 
-    let sawDrm = Boolean(page?.drmProtected);
+    let sawStaticDrmHint = Boolean(page?.drmProtected);
     const pageRefererHeaders: FetchHeaders = { referer: finalUrl.toString() };
     const pageMeta: PageMetadataHints = {
       ...(page?.title ? { title: page.title } : {}),
@@ -189,6 +194,7 @@ export class GenericProvider implements MediaProvider {
         pageMeta,
       );
       if (embedded.sawDrm) sawDrm = true;
+      if (embedded.sawStaticDrm) sawStaticDrmHint = true;
       if (embedded.media) return embedded.media;
     }
 
@@ -205,7 +211,11 @@ export class GenericProvider implements MediaProvider {
     }
 
     if (!triedDirectYtdlp) {
-      const ytdlpResolved = await this.tryYtdlp(url, context);
+      const ytdlpResolved = await this.tryYtdlp(url, context, {
+        onDrm: () => {
+          sawDrm = true;
+        },
+      });
       if (ytdlpResolved) return sameOriginUrl(ytdlpResolved, url);
     }
 
@@ -213,7 +223,7 @@ export class GenericProvider implements MediaProvider {
     if (sniffOutcome.sawDrm) sawDrm = true;
     if (sniffOutcome.media) return sniffOutcome.media;
 
-    if (sawDrm) {
+    if (sawDrm || sawStaticDrmHint) {
       throw seraError('DRM_PROTECTED', {
         detail: `generic: DRM protected media on ${url.hostname}`,
       });
@@ -275,19 +285,25 @@ export class GenericProvider implements MediaProvider {
   private async tryYtdlp(
     url: URL,
     context: ProviderContext,
-    headers?: FetchHeaders,
+    options: { readonly headers?: FetchHeaders; readonly onDrm?: () => void } = {},
   ): Promise<ResolvedMedia | undefined> {
     try {
-      return headers
-        ? await this.delegate.resolveWith(url, context, headers)
+      return options.headers
+        ? await this.delegate.resolveWith(url, context, options.headers)
         : await this.delegate.resolve(url, context);
     } catch (delegateError) {
-      if (
-        delegateError instanceof SeraError &&
-        delegateError.code !== 'UNSUPPORTED_SOURCE' &&
-        delegateError.code !== 'MEDIA_UNAVAILABLE'
-      ) {
-        throw delegateError;
+      if (delegateError instanceof SeraError) {
+        if (delegateError.code === 'DRM_PROTECTED') {
+          options.onDrm?.();
+          return undefined;
+        }
+        if (
+          delegateError.code === 'CANCELLED' ||
+          delegateError.code === 'BLOCKED_ADDRESS' ||
+          delegateError.code === 'TIMEOUT'
+        ) {
+          throw delegateError;
+        }
       }
       return undefined;
     }
@@ -299,8 +315,13 @@ export class GenericProvider implements MediaProvider {
     originalUrl: URL,
     context: ProviderContext,
     baseMeta: PageMetadataHints,
-  ): Promise<{ readonly media?: ResolvedMedia; readonly sawDrm: boolean }> {
+  ): Promise<{
+    readonly media?: ResolvedMedia;
+    readonly sawDrm: boolean;
+    readonly sawStaticDrm: boolean;
+  }> {
     let sawDrm = false;
+    let sawStaticDrm = false;
     let resolvedEmbeds;
     try {
       resolvedEmbeds = await resolveEmbeddedMedia(embeds, parentUrl, {
@@ -321,10 +342,10 @@ export class GenericProvider implements MediaProvider {
       ) {
         throw error;
       }
-      return { sawDrm };
+      return { sawDrm, sawStaticDrm };
     }
 
-    if (resolvedEmbeds.drmProtected) sawDrm = true;
+    if (resolvedEmbeds.drmProtected) sawStaticDrm = true;
 
     const mergedMeta: PageMetadataHints = {
       title: resolvedEmbeds.title ?? baseMeta.title,
@@ -349,6 +370,7 @@ export class GenericProvider implements MediaProvider {
             ...(built.duration !== undefined ? { duration: built.duration } : {}),
           }),
           sawDrm,
+          sawStaticDrm,
         };
       }
     }
@@ -361,10 +383,10 @@ export class GenericProvider implements MediaProvider {
         mergedMeta,
       );
       if (delegated.sawDrm) sawDrm = true;
-      if (delegated.media) return { media: delegated.media, sawDrm };
+      if (delegated.media) return { media: delegated.media, sawDrm, sawStaticDrm };
     }
 
-    return { sawDrm };
+    return { sawDrm, sawStaticDrm };
   }
 
   private async tryResolveDelegatedEmbeds(
@@ -577,7 +599,7 @@ export class GenericProvider implements MediaProvider {
         context,
         sniffMeta,
       );
-      if (embedded.sawDrm) sawDrm = true;
+      if (embedded.sawDrm || embedded.sawStaticDrm) sawDrm = true;
       if (embedded.media) return { media: embedded.media, sawDrm };
     }
 
