@@ -3,7 +3,6 @@ package dev.sera.toolkit.domain
 import dev.sera.toolkit.model.TrimRange
 import dev.sera.toolkit.model.TrimRequest
 import kotlin.math.ceil
-import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToLong
@@ -60,9 +59,8 @@ object TrimValidator {
             return TrimCheckResult.Error("Give a start or an end time to trim.")
         }
 
-        val knownDuration = durationSeconds != null && durationSeconds > 0.0
-        val knownWhole = if (knownDuration) floor(durationSeconds!!).toLong().coerceAtLeast(1L) else 0L
-        if (knownDuration && start >= durationSeconds!!) {
+        val knownDuration = durationSeconds != null && durationSeconds.isFinite() && durationSeconds > 0.0
+        if (knownDuration && start.toDouble() >= durationSeconds!!) {
             return TrimCheckResult.Error(
                 "The start is past the end of the media (${formatTimecode(durationSeconds)}).",
             )
@@ -73,19 +71,19 @@ object TrimValidator {
             )
         }
 
-        val clippedEnd = if (knownDuration && end != null) min(end, knownWhole) else end
-        val effectiveEnd = clippedEnd ?: if (knownDuration) knownWhole else null
+        val clippedEnd = if (knownDuration && end != null) min(end.toDouble(), durationSeconds!!) else end?.toDouble()
+        val effectiveEnd = clippedEnd ?: if (knownDuration) durationSeconds else null
 
-        if (effectiveEnd != null && effectiveEnd - start < MIN_TRIM_SECONDS) {
+        if (effectiveEnd != null && effectiveEnd - start.toDouble() < MIN_TRIM_SECONDS.toDouble()) {
             return TrimCheckResult.Error("The start has to come before the end.")
         }
-        if (start == 0L && (clippedEnd == null || (knownDuration && clippedEnd.toDouble() >= durationSeconds!!))) {
+        if (start == 0L && (clippedEnd == null || (knownDuration && clippedEnd >= durationSeconds!!))) {
             return TrimCheckResult.Error("That keeps the whole thing; there is nothing to trim.")
         }
 
         val finalEnd =
-            if (clippedEnd != null && !(knownDuration && clippedEnd.toDouble() >= durationSeconds!!)) {
-                clippedEnd
+            if (clippedEnd != null && !(knownDuration && clippedEnd >= durationSeconds!!)) {
+                end
             } else {
                 null
             }
