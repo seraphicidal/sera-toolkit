@@ -300,59 +300,58 @@ class SeraApiClient(
         var attempt = 0
         while (true) {
             val outcome = withContext(ioDispatcher) {
-                val response = try {
-                    httpClient.newCall(request).execute()
-                } catch (_: IOException) {
-                    throw SeraApiException(NETWORK_FAILURE)
-                }
-                response.use { res ->
-                    val rawBody = res.body?.string().orEmpty()
-                    val retryAfter = parseRetryAfterSeconds(res.header("Retry-After"))
-                    if (!res.isSuccessful) {
-                        val parsedError = try {
-                            json.decodeFromString<ApiErrorBody>(rawBody).error
-                        } catch (_: Exception) {
-                            null
-                        }
-                        val fallbackCode = when (res.code) {
-                            404 -> ErrorCodes.NOT_FOUND
-                            429 -> ErrorCodes.RATE_LIMITED
-                            403 -> ErrorCodes.FORBIDDEN
-                            413 -> ErrorCodes.TOO_LARGE
-                            else -> ErrorCodes.INTERNAL
-                        }
-                        val error = parsedError ?: JobError(
-                            code = fallbackCode,
-                            message = when (res.code) {
-                                429 -> "Too many requests. Try again in a moment."
-                                404 -> "That download has expired."
-                                else -> "Something went wrong on our side (HTTP ${res.code})."
-                            },
-                            retryable = res.code >= 500 || res.code == 429,
-                        )
-                        HttpJsonOutcome.Error(
-                            SeraApiException(
-                                apiError = error,
-                                httpStatus = res.code,
-                                retryAfterSeconds = retryAfter,
-                            ),
-                        )
-                    } else {
-                        try {
-                            HttpJsonOutcome.Success(json.decodeFromString<T>(rawBody))
-                        } catch (_: Exception) {
+                try {
+                    httpClient.newCall(request).execute().use { res ->
+                        val rawBody = res.body?.string().orEmpty()
+                        val retryAfter = parseRetryAfterSeconds(res.header("Retry-After"))
+                        if (!res.isSuccessful) {
+                            val parsedError = try {
+                                json.decodeFromString<ApiErrorBody>(rawBody).error
+                            } catch (_: Exception) {
+                                null
+                            }
+                            val fallbackCode = when (res.code) {
+                                404 -> ErrorCodes.NOT_FOUND
+                                429 -> ErrorCodes.RATE_LIMITED
+                                403 -> ErrorCodes.FORBIDDEN
+                                413 -> ErrorCodes.TOO_LARGE
+                                else -> ErrorCodes.INTERNAL
+                            }
+                            val error = parsedError ?: JobError(
+                                code = fallbackCode,
+                                message = when (res.code) {
+                                    429 -> "Too many requests. Try again in a moment."
+                                    404 -> "That download has expired."
+                                    else -> "Something went wrong on our side (HTTP ${res.code})."
+                                },
+                                retryable = res.code >= 500 || res.code == 429,
+                            )
                             HttpJsonOutcome.Error(
                                 SeraApiException(
-                                    apiError = JobError(
-                                        code = ErrorCodes.INTERNAL,
-                                        message = "Received an unexpected response from the server.",
-                                        retryable = true,
-                                    ),
+                                    apiError = error,
                                     httpStatus = res.code,
+                                    retryAfterSeconds = retryAfter,
                                 ),
                             )
+                        } else {
+                            try {
+                                HttpJsonOutcome.Success(json.decodeFromString<T>(rawBody))
+                            } catch (_: Exception) {
+                                HttpJsonOutcome.Error(
+                                    SeraApiException(
+                                        apiError = JobError(
+                                            code = ErrorCodes.INTERNAL,
+                                            message = "Received an unexpected response from the server.",
+                                            retryable = true,
+                                        ),
+                                        httpStatus = res.code,
+                                    ),
+                                )
+                            }
                         }
                     }
+                } catch (_: IOException) {
+                    throw SeraApiException(NETWORK_FAILURE)
                 }
             }
 

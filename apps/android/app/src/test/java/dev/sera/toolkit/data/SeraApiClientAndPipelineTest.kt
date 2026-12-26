@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -244,6 +245,29 @@ class SeraApiClientAndPipelineTest {
         assertEquals(ErrorCodes.EXPIRED, failed.error.code)
         assertEquals("Still expired.", failed.error.message)
         assertEquals(3, server.requestCount)
+    }
+
+    @Test(timeout = 15_000)
+    fun executeJsonMapsMidBodyIoFailureToNetworkFailureException() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Length", 4096)
+                .setBody("""{"status":"ok","version":"2.0.0"""")
+                .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY),
+        )
+
+        val client = SeraApiClient(sleeper = {}, streamGraceMs = 200L, pollIntervalMs = 10L)
+        var caught: Throwable? = null
+        try {
+            client.fetchHealth(baseUrl)
+        } catch (t: Throwable) {
+            caught = t
+        }
+        assertTrue(caught is SeraApiException)
+        val apiEx = caught as SeraApiException
+        assertEquals(ErrorCodes.NETWORK_ERROR, apiEx.apiError.code)
+        assertTrue(apiEx.apiError.retryable)
     }
 
     private fun sampleMediaInfoJson(infoId: String, videoOptionId: String): String {
