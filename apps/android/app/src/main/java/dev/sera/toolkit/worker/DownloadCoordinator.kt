@@ -10,6 +10,8 @@ import dev.sera.toolkit.data.DownloadTaskRecord
 import dev.sera.toolkit.data.DownloadTaskStatus
 import dev.sera.toolkit.data.SeraApiClient
 import dev.sera.toolkit.data.SeraPreferences
+import dev.sera.toolkit.data.UserSettings
+import dev.sera.toolkit.domain.HistoryEntry
 import dev.sera.toolkit.model.MediaInfo
 import dev.sera.toolkit.model.MediaKind
 import dev.sera.toolkit.model.PackagingMode
@@ -20,22 +22,81 @@ import kotlinx.coroutines.flow.Flow
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
-class DownloadCoordinator(
-    private val context: Context,
+internal interface DownloadTaskStore {
+    val tasks: Flow<List<DownloadTaskRecord>>
+    suspend fun currentSettings(): UserSettings
+    suspend fun currentDownloadTasks(): List<DownloadTaskRecord>
+    suspend fun updateDownloadTasks(transform: (List<DownloadTaskRecord>) -> List<DownloadTaskRecord>)
+    suspend fun addHistoryEntry(entry: HistoryEntry)
+}
+
+internal class PreferencesDownloadTaskStore(
     private val preferences: SeraPreferences,
+) : DownloadTaskStore {
+    override val tasks: Flow<List<DownloadTaskRecord>> = preferences.downloadTasks
+
+    override suspend fun currentSettings(): UserSettings = preferences.currentSettings()
+
+    override suspend fun currentDownloadTasks(): List<DownloadTaskRecord> = preferences.currentDownloadTasks()
+
+    override suspend fun updateDownloadTasks(
+        transform: (List<DownloadTaskRecord>) -> List<DownloadTaskRecord>,
+    ) = preferences.updateDownloadTasks(transform)
+
+    override suspend fun addHistoryEntry(entry: HistoryEntry) = preferences.addHistoryEntry(entry)
+}
+
+class DownloadCoordinator internal constructor(
+    private val taskStore: DownloadTaskStore,
     private val apiClient: SeraApiClient,
+    private val scheduleWorkerAction: (wifiOnly: Boolean, replaceIfIdle: Boolean) -> Unit,
+    private val cancelWorkAction: () -> Unit,
 ) {
+    constructor(
+        context: Context,
+        preferences: SeraPreferences,
+        apiClient: SeraApiClient,
+    ) : this(
+        taskStore = PreferencesDownloadTaskStore(preferences),
+        apiClient = apiClient,
+        scheduleWorkerAction = { wifiOnly, replaceIfIdle ->
+            enqueueWorkManager(context, wifiOnly, replaceIfIdle)
+        },
+        cancelWorkAction = {
+            WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_WORK_NAME)
+        },
+    )
+
     private val runningJobs = ConcurrentHashMap<String, Job>()
+    private val activeTaskIds = ConcurrentHashMap.newKeySet<String>()
     private val cancelledTaskIds = ConcurrentHashMap.newKeySet<String>()
 
-    val tasks: Flow<List<DownloadTaskRecord>> = preferences.downloadTasks
+    val tasks: Flow<List<DownloadTaskRecord>> = taskStore.tasks
 
-    internal fun registerRunningTask(taskId: String, job: Job) {
-        runningJobs[taskId] = job
+    internal fun markTaskActive(taskId: String) {
+        activeTaskIds.add(taskId)
     }
 
-    internal fun unregisterRunningTask(taskId: String) {
+    internal fun isTaskActive(taskId: String): Boolean {
+        return taskId in activeTaskIds
+    }
+
+    internal fun registerRunningTask(taskId: String, job: Job): Boolean {
+        runningJobs[taskId] = job
+        if (taskId in cancelledTaskIds) {
+            job.cancel()
+            return false
+        }
+        return true
+    }
+
+    internal fun unregisterRunningTask(taskId: String, job: Job) {
+        runningJobs.remove(taskId, job)
+    }
+
+    internal fun finishTask(taskId: String) {
         runningJobs.remove(taskId)
+        activeTaskIds.remove(taskId)
         cancelledTaskIds.remove(taskId)
     }
 
@@ -56,7 +117,7 @@ class DownloadCoordinator(
         subtitles: SubtitleRequest?,
         maxItemsPerJob: Int?,
     ): String {
-        val settings = preferences.currentSettings()
+        val settings = taskStore.currentSettings()
         val taskId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
         val record = DownloadTaskRecord(
@@ -80,7 +141,7 @@ class DownloadCoordinator(
             createdAtEpochMs = now,
             updatedAtEpochMs = now,
         )
-        preferences.updateDownloadTasks { current -> listOf(record) + current }
+        taskStore.updateDownloadTasks { current -> listOf(record) + current }
         scheduleWorker(wifiOnly = settings.wifiOnly, replaceIfIdle = false)
         return taskId
     }
@@ -91,7 +152,7 @@ class DownloadCoordinator(
         maxItemsPerJob: Int? = null,
     ): List<String> {
         if (urls.isEmpty()) return emptyList()
-        val settings = preferences.currentSettings()
+        val settings = taskStore.currentSettings()
         val effectiveKind = preferredKind ?: settings.preferredKind
         val now = System.currentTimeMillis()
         val records = urls.mapIndexed { idx, url ->
@@ -108,35 +169,47 @@ class DownloadCoordinator(
                 updatedAtEpochMs = now + idx,
             )
         }
-        preferences.updateDownloadTasks { current -> records.reversed() + current }
+        taskStore.updateDownloadTasks { current -> records.reversed() + current }
         scheduleWorker(wifiOnly = settings.wifiOnly, replaceIfIdle = false)
         return records.map { it.id }
     }
 
     suspend fun cancelTask(taskId: String) {
         cancelledTaskIds.add(taskId)
-        val existing = preferences.currentDownloadTasks().firstOrNull { it.id == taskId }
-        val activeJob = runningJobs[taskId]
-        preferences.updateDownloadTasks { list -> list.filterNot { it.id == taskId } }
+        var existing: DownloadTaskRecord? = null
+        var remainingActive = false
+        taskStore.updateDownloadTasks { list ->
+            existing = list.firstOrNull { it.id == taskId }
+            val filtered = list.filterNot { it.id == taskId }
+            remainingActive = filtered.any {
+                it.status == DownloadTaskStatus.QUEUED || it.status == DownloadTaskStatus.RUNNING
+            }
+            filtered
+        }
 
+        val activeJob = runningJobs[taskId]
+        val remoteJobId = existing?.remoteJobId
+        val serverUrl = existing?.serverUrl
         if (activeJob != null) {
             activeJob.cancel()
-        } else if (existing?.remoteJobId != null) {
-            apiClient.cancelJob(existing.serverUrl, existing.remoteJobId)
+        } else if (remoteJobId != null && serverUrl != null) {
+            apiClient.cancelJob(serverUrl, remoteJobId)
         }
 
-        val remainingActive = preferences.currentDownloadTasks().any {
-            it.status == DownloadTaskStatus.QUEUED || it.status == DownloadTaskStatus.RUNNING
+        if (activeJob == null && taskId !in activeTaskIds) {
+            cancelledTaskIds.remove(taskId)
         }
-        if (!remainingActive && runningJobs.isEmpty()) {
-            WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_WORK_NAME)
+
+        if (!remainingActive && runningJobs.isEmpty() && activeTaskIds.isEmpty()) {
+            cancelWorkAction()
         }
     }
 
     suspend fun retryTask(taskId: String) {
-        val settings = preferences.currentSettings()
+        cancelledTaskIds.remove(taskId)
+        val settings = taskStore.currentSettings()
         val now = System.currentTimeMillis()
-        preferences.updateDownloadTasks { list ->
+        taskStore.updateDownloadTasks { list ->
             list.map { task ->
                 if (task.id == taskId) {
                     task.copy(
@@ -164,34 +237,38 @@ class DownloadCoordinator(
     }
 
     suspend fun removeTask(taskId: String) {
-        preferences.updateDownloadTasks { list -> list.filterNot { it.id == taskId } }
+        taskStore.updateDownloadTasks { list -> list.filterNot { it.id == taskId } }
     }
 
     suspend fun clearFailedTasks() {
-        preferences.updateDownloadTasks { list ->
+        taskStore.updateDownloadTasks { list ->
             list.filter { it.status == DownloadTaskStatus.QUEUED || it.status == DownloadTaskStatus.RUNNING }
         }
     }
 
     suspend fun onWifiOnlyChanged(wifiOnly: Boolean) {
-        val hasQueued = preferences.currentDownloadTasks().any { it.status == DownloadTaskStatus.QUEUED }
+        val hasQueued = taskStore.currentDownloadTasks().any { it.status == DownloadTaskStatus.QUEUED }
         if (hasQueued && runningJobs.isEmpty()) {
             scheduleWorker(wifiOnly = wifiOnly, replaceIfIdle = true)
         }
     }
 
     internal fun scheduleWorker(wifiOnly: Boolean, replaceIfIdle: Boolean) {
-        val constraints = Constraints.Builder()
-            .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
-            .build()
-        val request = OneTimeWorkRequestBuilder<DownloadWorker>()
-            .setConstraints(constraints)
-            .build()
-        val policy = if (replaceIfIdle) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.APPEND_OR_REPLACE
-        WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_WORK_NAME, policy, request)
+        scheduleWorkerAction(wifiOnly, replaceIfIdle)
     }
 
     companion object {
         const val UNIQUE_WORK_NAME = "sera_download_queue"
+
+        private fun enqueueWorkManager(context: Context, wifiOnly: Boolean, replaceIfIdle: Boolean) {
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+                .build()
+            val request = OneTimeWorkRequestBuilder<DownloadWorker>()
+                .setConstraints(constraints)
+                .build()
+            val policy = if (replaceIfIdle) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.APPEND_OR_REPLACE
+            WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_WORK_NAME, policy, request)
+        }
     }
 }

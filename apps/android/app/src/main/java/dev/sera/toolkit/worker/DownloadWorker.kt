@@ -17,9 +17,13 @@ import dev.sera.toolkit.domain.HistoryEntry
 import dev.sera.toolkit.domain.PipelineProgress
 import dev.sera.toolkit.domain.PipelineResult
 import dev.sera.toolkit.domain.SavedMediaFile
+import dev.sera.toolkit.domain.runCatchingCancellable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.Instant
@@ -56,212 +60,40 @@ class DownloadWorker(
             },
         )
 
-        preferences.updateDownloadTasks { tasks ->
-            tasks.map { task ->
-                if (task.status == DownloadTaskStatus.RUNNING) {
-                    task.copy(status = DownloadTaskStatus.QUEUED, step = "Queued")
-                } else {
-                    task
-                }
-            }
-        }
-
-        while (true) {
-            val nextTask = preferences.currentDownloadTasks()
-                .filter { it.status == DownloadTaskStatus.QUEUED }
-                .minByOrNull { it.createdAtEpochMs }
-                ?: break
-
-            runCatching {
+        return runDownloadQueue(
+            taskStore = PreferencesDownloadTaskStore(preferences),
+            coordinator = coordinator,
+            pipeline = pipeline,
+            onSetForeground = { taskId, title, statusText, percent, indeterminate ->
                 setForeground(
                     buildForegroundInfo(
                         downloadManager = downloadManager,
-                        taskId = nextTask.id,
-                        title = nextTask.title,
-                        statusText = nextTask.step,
-                        percent = 0,
-                        indeterminate = true,
+                        taskId = taskId,
+                        title = title,
+                        statusText = statusText,
+                        percent = percent,
+                        indeterminate = indeterminate,
                     ),
                 )
-            }
-
-            preferences.updateDownloadTasks { tasks ->
-                tasks.map { task ->
-                    if (task.id == nextTask.id) {
-                        task.copy(
-                            status = DownloadTaskStatus.RUNNING,
-                            step = "Starting…",
-                            percent = 0,
-                            indeterminate = true,
-                            updatedAtEpochMs = System.currentTimeMillis(),
-                        )
-                    } else {
-                        task
-                    }
-                }
-            }
-
-            var workerCancelled = false
-            try {
-                executeSingleTask(
-                    task = nextTask,
-                    pipeline = pipeline,
-                    app = app,
-                )
-            } catch (e: CancellationException) {
-                if (!coordinator.isTaskCancelledByUser(nextTask.id)) {
-                    workerCancelled = true
-                    withContext(NonCancellable) {
-                        preferences.updateDownloadTasks { tasks ->
-                            tasks.map { task ->
-                                if (task.id == nextTask.id && task.status == DownloadTaskStatus.RUNNING) {
-                                    task.copy(
-                                        status = DownloadTaskStatus.QUEUED,
-                                        step = "Waiting for connection…",
-                                        updatedAtEpochMs = System.currentTimeMillis(),
-                                    )
-                                } else {
-                                    task
-                                }
-                            }
-                        }
-                    }
-                }
-                if (workerCancelled) {
-                    return Result.retry()
-                }
-            }
-        }
-
-        return Result.success()
-    }
-
-    private suspend fun executeSingleTask(
-        task: DownloadTaskRecord,
-        pipeline: DownloadPipeline,
-        app: SeraApplication,
-    ) {
-        val preferences = app.preferences
-        val downloadManager = app.downloadManager
-        val coordinator = app.downloadCoordinator
-        var lastUpdateAt = 0L
-        var lastPercent = -1
-        var lastStep = ""
-
-        var outcome: PipelineResult? = null
-        coroutineScope {
-            val childJob = launch {
-                outcome = pipeline.execute(task) { progress ->
-                    val now = System.currentTimeMillis()
-                    val stepChanged = progress.step != lastStep
-                    val pctChanged = progress.percent != lastPercent
-                    if (!stepChanged && !pctChanged && now - lastUpdateAt < 300L) {
-                        return@execute
-                    }
-                    lastUpdateAt = now
-                    lastPercent = progress.percent
-                    lastStep = progress.step
-
-                    preferences.updateDownloadTasks { tasks ->
-                        tasks.map { existing ->
-                            if (existing.id == task.id) {
-                                existing.copy(
-                                    remoteJobId = progress.remoteJobId ?: existing.remoteJobId,
-                                    title = progress.title?.ifBlank { existing.title } ?: existing.title,
-                                    providerLabel = progress.providerLabel?.ifBlank { existing.providerLabel }
-                                        ?: existing.providerLabel,
-                                    step = progress.step,
-                                    percent = progress.percent,
-                                    indeterminate = progress.indeterminate,
-                                    speedBytesPerSecond = progress.speedBytesPerSecond,
-                                    etaSeconds = progress.etaSeconds,
-                                    currentFile = progress.currentFile,
-                                    totalFiles = progress.totalFiles,
-                                    updatedAtEpochMs = now,
-                                )
-                            } else {
-                                existing
-                            }
-                        }
-                    }
-
-                    val statusLine = formatNotificationStatus(progress)
-                    runCatching {
-                        setForeground(
-                            buildForegroundInfo(
-                                downloadManager = downloadManager,
-                                taskId = task.id,
-                                title = progress.title ?: task.title,
-                                statusText = statusLine,
-                                percent = progress.percent,
-                                indeterminate = progress.indeterminate,
-                            ),
-                        )
-                    }
-                }
-            }
-            coordinator.registerRunningTask(task.id, childJob)
-            try {
-                childJob.join()
-            } finally {
-                coordinator.unregisterRunningTask(task.id)
-            }
-        }
-
-        when (val result = outcome) {
-            is PipelineResult.Completed -> {
-                val totalBytes = result.files.sumOf { it.sizeBytes }
-                val entry = HistoryEntry(
-                    jobId = result.jobId,
-                    title = result.title,
-                    source = result.providerLabel,
-                    url = task.sourceUrl,
-                    filename = result.primaryFile.filename,
-                    downloadPath = result.downloadPath,
-                    savedAt = Instant.now().toString(),
-                    expiresAt = result.expiresAt,
-                    localUri = result.primaryFile.uriString,
-                    mimeType = result.primaryFile.mimeType,
-                    sizeBytes = totalBytes,
-                    fileCount = result.files.size,
-                )
-                preferences.addHistoryEntry(entry)
-                preferences.updateDownloadTasks { tasks -> tasks.filterNot { it.id == task.id } }
+            },
+            onPostCompletion = { taskId, title, fileCount, uriString, mimeType ->
                 downloadManager.postCompletionNotification(
-                    taskId = task.id,
-                    title = result.title,
-                    fileCount = result.files.size,
-                    uri = android.net.Uri.parse(result.primaryFile.uriString),
-                    mimeType = result.primaryFile.mimeType,
+                    taskId = taskId,
+                    title = title,
+                    fileCount = fileCount,
+                    uri = android.net.Uri.parse(uriString),
+                    mimeType = mimeType,
                 )
-            }
-            is PipelineResult.Failed -> {
-                preferences.updateDownloadTasks { tasks ->
-                    tasks.map { existing ->
-                        if (existing.id == task.id) {
-                            existing.copy(
-                                remoteJobId = result.remoteJobId ?: existing.remoteJobId,
-                                status = DownloadTaskStatus.FAILED,
-                                step = "Failed",
-                                speedBytesPerSecond = null,
-                                etaSeconds = null,
-                                error = result.error,
-                                updatedAtEpochMs = System.currentTimeMillis(),
-                            )
-                        } else {
-                            existing
-                        }
-                    }
-                }
+            },
+            onPostFailure = { taskId, title, message, hint ->
                 downloadManager.postFailureNotification(
-                    taskId = task.id,
-                    title = task.title,
-                    message = result.error.message,
-                    hint = result.error.hint,
+                    taskId = taskId,
+                    title = title,
+                    message = message,
+                    hint = hint,
                 )
-            }
-            null -> Unit
-        }
+            },
+        )
     }
 
     private fun buildForegroundInfo(
@@ -293,19 +125,317 @@ class DownloadWorker(
         }
     }
 
-    private fun formatNotificationStatus(progress: PipelineProgress): String {
-        val parts = mutableListOf(progress.step)
-        if (!progress.indeterminate && progress.percent in 1..100) {
-            parts.add("${progress.percent}%")
+    companion object {
+        internal suspend fun runDownloadQueue(
+            taskStore: DownloadTaskStore,
+            coordinator: DownloadCoordinator,
+            pipeline: DownloadPipeline,
+            onSetForeground: suspend (
+                taskId: String,
+                title: String,
+                statusText: String,
+                percent: Int,
+                indeterminate: Boolean,
+            ) -> Unit,
+            onPostCompletion: (
+                taskId: String,
+                title: String,
+                fileCount: Int,
+                uriString: String,
+                mimeType: String,
+            ) -> Unit,
+            onPostFailure: (
+                taskId: String,
+                title: String,
+                message: String,
+                hint: String?,
+            ) -> Unit,
+        ): Result {
+            taskStore.updateDownloadTasks { tasks ->
+                tasks.map { task ->
+                    if (task.status == DownloadTaskStatus.RUNNING && !coordinator.isTaskActive(task.id)) {
+                        task.copy(status = DownloadTaskStatus.QUEUED, step = "Queued")
+                    } else {
+                        task
+                    }
+                }
+            }
+
+            while (true) {
+                var claimedTask: DownloadTaskRecord? = null
+                try {
+                    taskStore.updateDownloadTasks { tasks ->
+                        claimedTask?.let { coordinator.finishTask(it.id) }
+                        claimedTask = null
+                        val candidate = tasks
+                            .filter {
+                                it.status == DownloadTaskStatus.QUEUED &&
+                                    !coordinator.isTaskCancelledByUser(it.id)
+                            }
+                            .minByOrNull { it.createdAtEpochMs }
+                        if (candidate == null) {
+                            tasks
+                        } else {
+                            val running = candidate.copy(
+                                status = DownloadTaskStatus.RUNNING,
+                                step = "Starting…",
+                                percent = 0,
+                                indeterminate = true,
+                                updatedAtEpochMs = System.currentTimeMillis(),
+                            )
+                            claimedTask = running
+                            coordinator.markTaskActive(candidate.id)
+                            tasks.map { task -> if (task.id == candidate.id) running else task }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    val orphaned = claimedTask
+                    if (orphaned != null) {
+                        val userCancelled = coordinator.isTaskCancelledByUser(orphaned.id)
+                        if (!userCancelled) {
+                            withContext(NonCancellable) {
+                                requeueIfStillRunning(taskStore, orphaned.id)
+                            }
+                        }
+                        coordinator.finishTask(orphaned.id)
+                        if (!userCancelled) {
+                            return Result.retry()
+                        }
+                        return Result.success()
+                    }
+                    throw e
+                }
+
+                val nextTask = claimedTask ?: break
+
+                try {
+                    if (coordinator.isTaskCancelledByUser(nextTask.id)) {
+                        continue
+                    }
+
+                    runCatchingCancellable {
+                        onSetForeground(
+                            nextTask.id,
+                            nextTask.title,
+                            nextTask.step,
+                            0,
+                            true,
+                        )
+                    }
+
+                    if (coordinator.isTaskCancelledByUser(nextTask.id)) {
+                        continue
+                    }
+
+                    executeSingleTask(
+                        task = nextTask,
+                        pipeline = pipeline,
+                        taskStore = taskStore,
+                        coordinator = coordinator,
+                        onSetForeground = onSetForeground,
+                        onPostCompletion = onPostCompletion,
+                        onPostFailure = onPostFailure,
+                    )
+                } catch (e: CancellationException) {
+                    val userCancelled = coordinator.isTaskCancelledByUser(nextTask.id)
+                    if (!userCancelled) {
+                        withContext(NonCancellable) {
+                            requeueIfStillRunning(taskStore, nextTask.id)
+                        }
+                        return Result.retry()
+                    }
+                    if (!currentCoroutineContext().isActive) {
+                        return Result.success()
+                    }
+                } finally {
+                    coordinator.finishTask(nextTask.id)
+                }
+            }
+
+            return Result.success()
         }
-        val speed = Formatters.formatSpeed(progress.speedBytesPerSecond)
-        if (speed.isNotEmpty()) {
-            parts.add(speed)
+
+        private suspend fun requeueIfStillRunning(
+            taskStore: DownloadTaskStore,
+            taskId: String,
+        ) {
+            taskStore.updateDownloadTasks { tasks ->
+                tasks.map { task ->
+                    if (task.id == taskId && task.status == DownloadTaskStatus.RUNNING) {
+                        task.copy(
+                            status = DownloadTaskStatus.QUEUED,
+                            step = "Waiting for connection…",
+                            updatedAtEpochMs = System.currentTimeMillis(),
+                        )
+                    } else {
+                        task
+                    }
+                }
+            }
         }
-        val eta = Formatters.formatEta(progress.etaSeconds)
-        if (eta.isNotEmpty()) {
-            parts.add(eta)
+
+        private suspend fun executeSingleTask(
+            task: DownloadTaskRecord,
+            pipeline: DownloadPipeline,
+            taskStore: DownloadTaskStore,
+            coordinator: DownloadCoordinator,
+            onSetForeground: suspend (
+                taskId: String,
+                title: String,
+                statusText: String,
+                percent: Int,
+                indeterminate: Boolean,
+            ) -> Unit,
+            onPostCompletion: (
+                taskId: String,
+                title: String,
+                fileCount: Int,
+                uriString: String,
+                mimeType: String,
+            ) -> Unit,
+            onPostFailure: (
+                taskId: String,
+                title: String,
+                message: String,
+                hint: String?,
+            ) -> Unit,
+        ) {
+            var lastUpdateAt = 0L
+            var lastPercent = -1
+            var lastStep = ""
+
+            var outcome: PipelineResult? = null
+            coroutineScope {
+                val childJob = launch(start = CoroutineStart.LAZY) {
+                    outcome = pipeline.execute(task) { progress ->
+                        val now = System.currentTimeMillis()
+                        val stepChanged = progress.step != lastStep
+                        val pctChanged = progress.percent != lastPercent
+                        if (!stepChanged && !pctChanged && now - lastUpdateAt < 300L) {
+                            return@execute
+                        }
+                        lastUpdateAt = now
+                        lastPercent = progress.percent
+                        lastStep = progress.step
+
+                        taskStore.updateDownloadTasks { tasks ->
+                            tasks.map { existing ->
+                                if (existing.id == task.id) {
+                                    existing.copy(
+                                        remoteJobId = progress.remoteJobId ?: existing.remoteJobId,
+                                        title = progress.title?.ifBlank { existing.title } ?: existing.title,
+                                        providerLabel = progress.providerLabel?.ifBlank { existing.providerLabel }
+                                            ?: existing.providerLabel,
+                                        step = progress.step,
+                                        percent = progress.percent,
+                                        indeterminate = progress.indeterminate,
+                                        speedBytesPerSecond = progress.speedBytesPerSecond,
+                                        etaSeconds = progress.etaSeconds,
+                                        currentFile = progress.currentFile,
+                                        totalFiles = progress.totalFiles,
+                                        updatedAtEpochMs = now,
+                                    )
+                                } else {
+                                    existing
+                                }
+                            }
+                        }
+
+                        val statusLine = formatNotificationStatus(progress)
+                        runCatchingCancellable {
+                            onSetForeground(
+                                task.id,
+                                progress.title ?: task.title,
+                                statusLine,
+                                progress.percent,
+                                progress.indeterminate,
+                            )
+                        }
+                    }
+                }
+                val shouldStart = coordinator.registerRunningTask(task.id, childJob)
+                try {
+                    if (shouldStart) {
+                        childJob.start()
+                    }
+                    childJob.join()
+                } finally {
+                    coordinator.unregisterRunningTask(task.id, childJob)
+                }
+            }
+
+            when (val result = outcome) {
+                is PipelineResult.Completed -> {
+                    val totalBytes = result.files.sumOf { it.sizeBytes }
+                    val entry = HistoryEntry(
+                        jobId = result.jobId,
+                        title = result.title,
+                        source = result.providerLabel,
+                        url = task.sourceUrl,
+                        filename = result.primaryFile.filename,
+                        downloadPath = result.downloadPath,
+                        savedAt = Instant.now().toString(),
+                        expiresAt = result.expiresAt,
+                        localUri = result.primaryFile.uriString,
+                        mimeType = result.primaryFile.mimeType,
+                        sizeBytes = totalBytes,
+                        fileCount = result.files.size,
+                    )
+                    taskStore.addHistoryEntry(entry)
+                    taskStore.updateDownloadTasks { tasks -> tasks.filterNot { it.id == task.id } }
+                    onPostCompletion(
+                        task.id,
+                        result.title,
+                        result.files.size,
+                        result.primaryFile.uriString,
+                        result.primaryFile.mimeType,
+                    )
+                }
+                is PipelineResult.Failed -> {
+                    if (!coordinator.isTaskCancelledByUser(task.id)) {
+                        taskStore.updateDownloadTasks { tasks ->
+                            tasks.map { existing ->
+                                if (existing.id == task.id) {
+                                    existing.copy(
+                                        remoteJobId = result.remoteJobId ?: existing.remoteJobId,
+                                        status = DownloadTaskStatus.FAILED,
+                                        step = "Failed",
+                                        speedBytesPerSecond = null,
+                                        etaSeconds = null,
+                                        error = result.error,
+                                        updatedAtEpochMs = System.currentTimeMillis(),
+                                    )
+                                } else {
+                                    existing
+                                }
+                            }
+                        }
+                        onPostFailure(
+                            task.id,
+                            task.title,
+                            result.error.message,
+                            result.error.hint,
+                        )
+                    }
+                }
+                null -> Unit
+            }
         }
-        return parts.joinToString(" · ")
+
+        private fun formatNotificationStatus(progress: PipelineProgress): String {
+            val parts = mutableListOf(progress.step)
+            if (!progress.indeterminate && progress.percent in 1..100) {
+                parts.add("${progress.percent}%")
+            }
+            val speed = Formatters.formatSpeed(progress.speedBytesPerSecond)
+            if (speed.isNotEmpty()) {
+                parts.add(speed)
+            }
+            val eta = Formatters.formatEta(progress.etaSeconds)
+            if (eta.isNotEmpty()) {
+                parts.add(eta)
+            }
+            return parts.joinToString(" · ")
+        }
     }
 }

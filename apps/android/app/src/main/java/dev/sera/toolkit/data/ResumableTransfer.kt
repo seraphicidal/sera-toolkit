@@ -3,6 +3,7 @@ package dev.sera.toolkit.data
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -94,83 +95,86 @@ class ResumableDownloader(
             val request = requestBuilder.build()
 
             try {
-                val response = executeCancellable(httpClient.newCall(request))
-                val completed = response.use { res ->
-                    when (res.code) {
-                        404, 410 -> throw DownloadExpiredException("Download expired on server.")
-                        416 -> {
-                            val rangeTotal = parseTotalFromUnsatisfiableRange(res.header("Content-Range"))
-                            if (rangeTotal != null && bytesWritten >= rangeTotal) {
-                                knownTotalBytes = rangeTotal
-                                true
-                            } else if (knownTotalBytes > 0L && bytesWritten >= knownTotalBytes) {
-                                true
-                            } else {
-                                sink.reset()
-                                bytesWritten = 0L
-                                ifRangeValidator = null
-                                false
+                val call = httpClient.newCall(request)
+                val completed = withCallCancellation(call) {
+                    val response = call.awaitResponse()
+                    response.use { res ->
+                        when (res.code) {
+                            404, 410 -> throw DownloadExpiredException("Download expired on server.")
+                            416 -> {
+                                val rangeTotal = parseTotalFromUnsatisfiableRange(res.header("Content-Range"))
+                                if (rangeTotal != null && bytesWritten >= rangeTotal) {
+                                    knownTotalBytes = rangeTotal
+                                    true
+                                } else if (knownTotalBytes > 0L && bytesWritten >= knownTotalBytes) {
+                                    true
+                                } else {
+                                    sink.reset()
+                                    bytesWritten = 0L
+                                    ifRangeValidator = null
+                                    false
+                                }
                             }
-                        }
-                        206 -> {
-                            val rangeInfo = parseContentRange(res.header("Content-Range"))
-                            if (rangeInfo == null || rangeInfo.start != bytesWritten) {
-                                sink.reset()
-                                bytesWritten = 0L
-                                ifRangeValidator = null
-                                false
-                            } else {
-                                if (rangeInfo.total != null && rangeInfo.total > 0L) {
-                                    knownTotalBytes = rangeInfo.total
+                            206 -> {
+                                val rangeInfo = parseContentRange(res.header("Content-Range"))
+                                if (rangeInfo == null || rangeInfo.start != bytesWritten) {
+                                    sink.reset()
+                                    bytesWritten = 0L
+                                    ifRangeValidator = null
+                                    false
+                                } else {
+                                    if (rangeInfo.total != null && rangeInfo.total > 0L) {
+                                        knownTotalBytes = rangeInfo.total
+                                    }
+                                    if (ifRangeValidator == null) {
+                                        ifRangeValidator = extractValidator(res)
+                                    }
+                                    val body = res.body ?: throw IOException("Empty response body.")
+                                    val contentLength = body.contentLength()
+                                    val expectedEnd = if (knownTotalBytes > 0L) {
+                                        knownTotalBytes
+                                    } else if (contentLength > 0L) {
+                                        bytesWritten + contentLength
+                                    } else {
+                                        -1L
+                                    }
+                                    streamBody(
+                                        body = body,
+                                        sink = sink,
+                                        startOffset = bytesWritten,
+                                        totalBytes = expectedEnd,
+                                        onBytesWritten = { bytesWritten = it },
+                                        onProgress = onProgress,
+                                    )
+                                    expectedEnd <= 0L || bytesWritten >= expectedEnd
                                 }
-                                if (ifRangeValidator == null) {
-                                    ifRangeValidator = extractValidator(res)
+                            }
+                            200 -> {
+                                if (bytesWritten > 0L) {
+                                    sink.reset()
+                                    bytesWritten = 0L
                                 }
+                                ifRangeValidator = extractValidator(res)
                                 val body = res.body ?: throw IOException("Empty response body.")
                                 val contentLength = body.contentLength()
-                                val expectedEnd = if (knownTotalBytes > 0L) {
-                                    knownTotalBytes
-                                } else if (contentLength > 0L) {
-                                    bytesWritten + contentLength
-                                } else {
-                                    -1L
+                                if (contentLength > 0L) {
+                                    knownTotalBytes = contentLength
                                 }
                                 streamBody(
                                     body = body,
                                     sink = sink,
-                                    startOffset = bytesWritten,
-                                    totalBytes = expectedEnd,
+                                    startOffset = 0L,
+                                    totalBytes = knownTotalBytes,
                                     onBytesWritten = { bytesWritten = it },
                                     onProgress = onProgress,
                                 )
-                                expectedEnd <= 0L || bytesWritten >= expectedEnd
+                                knownTotalBytes <= 0L || bytesWritten >= knownTotalBytes
                             }
-                        }
-                        200 -> {
-                            if (bytesWritten > 0L) {
-                                sink.reset()
-                                bytesWritten = 0L
-                            }
-                            ifRangeValidator = extractValidator(res)
-                            val body = res.body ?: throw IOException("Empty response body.")
-                            val contentLength = body.contentLength()
-                            if (contentLength > 0L) {
-                                knownTotalBytes = contentLength
-                            }
-                            streamBody(
-                                body = body,
-                                sink = sink,
-                                startOffset = 0L,
-                                totalBytes = knownTotalBytes,
-                                onBytesWritten = { bytesWritten = it },
-                                onProgress = onProgress,
+                            else -> throw DownloadHttpException(
+                                res.code,
+                                "Download failed (HTTP ${res.code}).",
                             )
-                            knownTotalBytes <= 0L || bytesWritten >= knownTotalBytes
                         }
-                        else -> throw DownloadHttpException(
-                            res.code,
-                            "Download failed (HTTP ${res.code}).",
-                        )
                     }
                 }
 
@@ -208,31 +212,6 @@ class ResumableDownloader(
                 resumeAttempts += 1
                 sleeper(backoffMillis(resumeAttempts))
             }
-        }
-    }
-
-    private suspend fun executeCancellable(call: Call): Response {
-        return suspendCancellableCoroutine { cont ->
-            cont.invokeOnCancellation { call.cancel() }
-            call.enqueue(
-                object : Callback {
-                    override fun onFailure(call: Call, e: IOException) {
-                        if (cont.isActive) {
-                            cont.resumeWithException(e)
-                        }
-                    }
-
-                    override fun onResponse(call: Call, response: Response) {
-                        if (cont.isActive) {
-                            cont.resume(response) { _, value, _ ->
-                                value.close()
-                            }
-                        } else {
-                            response.close()
-                        }
-                    }
-                },
-            )
         }
     }
 
@@ -336,5 +315,48 @@ class ResumableDownloader(
         private const val DEFAULT_MAX_RESUME_ATTEMPTS = 5
         private val CONTENT_RANGE_PATTERN = Regex("^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)$", RegexOption.IGNORE_CASE)
         private val UNSATISFIABLE_RANGE_PATTERN = Regex("^bytes\\s+\\*/(\\d+)$", RegexOption.IGNORE_CASE)
+    }
+}
+
+internal suspend fun Call.awaitResponse(): Response {
+    return suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { cancel() }
+        enqueue(
+            object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) {
+                        cont.resumeWithException(e)
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response) { _, value, _ ->
+                            value.close()
+                        }
+                    } else {
+                        response.close()
+                    }
+                }
+            },
+        )
+    }
+}
+
+internal suspend inline fun <T> withCallCancellation(
+    call: Call,
+    block: () -> T,
+): T {
+    val cancelHook = Job(currentCoroutineContext()[Job])
+    val handle = cancelHook.invokeOnCompletion { cause ->
+        if (cause != null) {
+            call.cancel()
+        }
+    }
+    return try {
+        block()
+    } finally {
+        handle.dispose()
+        cancelHook.complete()
     }
 }

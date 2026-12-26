@@ -9,11 +9,14 @@ import dev.sera.toolkit.SeraApplication
 import dev.sera.toolkit.data.DEFAULT_SERVER_URL
 import dev.sera.toolkit.data.DownloadTaskRecord
 import dev.sera.toolkit.data.DownloadTaskStatus
+import dev.sera.toolkit.data.GitHubUpdateChecker
 import dev.sera.toolkit.data.SeraApiClient
 import dev.sera.toolkit.data.SeraApiException
+import dev.sera.toolkit.data.SeraPreferences
 import dev.sera.toolkit.data.ThemePreference
 import dev.sera.toolkit.data.UpdateCheckResult
 import dev.sera.toolkit.data.UserSettings
+import dev.sera.toolkit.worker.DownloadCoordinator
 import dev.sera.toolkit.domain.HealthModel
 import dev.sera.toolkit.domain.HealthObservation
 import dev.sera.toolkit.domain.HealthState
@@ -24,6 +27,7 @@ import dev.sera.toolkit.domain.ShareUrlParser
 import dev.sera.toolkit.domain.SubtitleChoices
 import dev.sera.toolkit.domain.TrimSummary
 import dev.sera.toolkit.domain.TrimValidator
+import dev.sera.toolkit.domain.runCatchingCancellable
 import dev.sera.toolkit.model.ErrorCodes
 import dev.sera.toolkit.model.HealthReport
 import dev.sera.toolkit.model.JobError
@@ -38,6 +42,8 @@ import dev.sera.toolkit.model.SubtitleRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -164,12 +170,60 @@ data class SnackbarEvent(
     val openDownloadsAction: Boolean = false,
 )
 
-class MainViewModel(application: Application) : AndroidViewModel(application) {
-    private val app = application as SeraApplication
-    private val preferences = app.preferences
-    private val apiClient = app.apiClient
-    private val downloadCoordinator = app.downloadCoordinator
-    private val updateChecker get() = app.updateChecker
+internal interface MainViewModelPreferences {
+    val settings: Flow<UserSettings>
+    val history: Flow<List<HistoryEntry>>
+    suspend fun setPreferredKind(kind: MediaKind?)
+    suspend fun removeHistoryEntry(jobId: String)
+    suspend fun clearHistory()
+    suspend fun setServerUrl(url: String)
+    suspend fun resetServerUrl()
+    suspend fun setThemePreference(preference: ThemePreference)
+    suspend fun setQuickDownload(enabled: Boolean)
+    suspend fun setWifiOnly(enabled: Boolean)
+    suspend fun setNotificationsPrompted(prompted: Boolean)
+}
+
+private class SeraMainViewModelPreferences(
+    private val preferences: SeraPreferences,
+) : MainViewModelPreferences {
+    override val settings: Flow<UserSettings> = preferences.settings
+    override val history: Flow<List<HistoryEntry>> = preferences.history
+    override suspend fun setPreferredKind(kind: MediaKind?) = preferences.setPreferredKind(kind)
+    override suspend fun removeHistoryEntry(jobId: String) = preferences.removeHistoryEntry(jobId)
+    override suspend fun clearHistory() = preferences.clearHistory()
+    override suspend fun setServerUrl(url: String) = preferences.setServerUrl(url)
+    override suspend fun resetServerUrl() = preferences.resetServerUrl()
+    override suspend fun setThemePreference(preference: ThemePreference) = preferences.setThemePreference(preference)
+    override suspend fun setQuickDownload(enabled: Boolean) = preferences.setQuickDownload(enabled)
+    override suspend fun setWifiOnly(enabled: Boolean) = preferences.setWifiOnly(enabled)
+    override suspend fun setNotificationsPrompted(prompted: Boolean) = preferences.setNotificationsPrompted(prompted)
+}
+
+class MainViewModel internal constructor(
+    application: Application,
+    private val preferences: MainViewModelPreferences,
+    private val apiClient: SeraApiClient,
+    private val downloadCoordinator: DownloadCoordinator,
+    private val updateCheckerProvider: () -> GitHubUpdateChecker,
+    private val stringProvider: (Int, Array<out Any>) -> String,
+) : AndroidViewModel(application) {
+    constructor(application: Application) : this(application as SeraApplication)
+
+    private constructor(app: SeraApplication) : this(
+        application = app,
+        preferences = SeraMainViewModelPreferences(app.preferences),
+        apiClient = app.apiClient,
+        downloadCoordinator = app.downloadCoordinator,
+        updateCheckerProvider = { app.updateChecker },
+        stringProvider = { resId, args ->
+            if (args.isEmpty()) app.getString(resId) else app.getString(resId, *args)
+        },
+    )
+
+    private val updateChecker get() = updateCheckerProvider()
+
+    private fun resolveString(resId: Int, vararg args: Any): String = stringProvider(resId, args)
 
     val settings: StateFlow<UserSettings> = preferences.settings.stateIn(
         scope = viewModelScope,
@@ -222,6 +276,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var analyzeJob: Job? = null
     private var statusJob: Job? = null
+    private var connectionTestJob: Job? = null
 
     val maxItemsPerJob: Int
         get() = _serviceInfo.value?.limits?.maxItemsPerJob?.coerceIn(1, 200) ?: MAX_SELECTED_ITEMS
@@ -241,10 +296,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         statusJob?.cancel()
         statusJob = viewModelScope.launch {
             val healthDeferred = async {
-                runCatching { apiClient.fetchHealth(serverUrl) }
+                runCatchingCancellable { apiClient.fetchHealth(serverUrl) }
             }
             val infoDeferred = async {
-                runCatching { apiClient.fetchServiceInfo(serverUrl) }
+                runCatchingCancellable { apiClient.fetchServiceInfo(serverUrl) }
             }
             val healthResult = healthDeferred.await()
             val infoResult = infoDeferred.await()
@@ -292,7 +347,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun pasteUrl(rawClipboard: String?) {
         val trimmed = rawClipboard?.trim().orEmpty()
         if (trimmed.isEmpty()) {
-            emitSnackbar(app.getString(R.string.home_clipboard_empty))
+            emitSnackbar(resolveString(R.string.home_clipboard_empty))
             return
         }
         val urls = ShareUrlParser.extractCleanUrls(listOf(trimmed))
@@ -330,7 +385,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     error = JobError(
                         code = ErrorCodes.INVALID_URL,
-                        message = app.getString(R.string.home_no_url_entered),
+                        message = resolveString(R.string.home_no_url_entered),
                         retryable = false,
                     ),
                 )
@@ -519,7 +574,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     error = JobError(
                         code = ErrorCodes.VALIDATION_ERROR,
-                        message = app.getString(R.string.picker_select_at_least_one),
+                        message = resolveString(R.string.picker_select_at_least_one),
                         retryable = false,
                     ),
                 )
@@ -560,7 +615,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 subtitles = state.effectiveSubtitlesRequest,
                 maxItemsPerJob = _serviceInfo.value?.limits?.maxItemsPerJob,
             )
-            emitSnackbar(app.getString(R.string.home_download_started), openDownloadsAction = true)
+            emitSnackbar(resolveString(R.string.home_download_started), openDownloadsAction = true)
         }
     }
 
@@ -575,7 +630,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             _homeState.update { it.copy(batchUrls = emptyList()) }
             emitSnackbar(
-                app.getString(R.string.home_batch_queued, urls.size),
+                resolveString(R.string.home_batch_queued, urls.size),
                 openDownloadsAction = true,
             )
         }
@@ -613,19 +668,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveServerUrl(rawUrl: String) {
+        connectionTestJob?.cancel()
+        connectionTestJob = null
         when (val resolved = resolveServerUrlInput(rawUrl)) {
             is ServerUrlResolution.BlankDefault -> {
                 viewModelScope.launch {
                     preferences.resetServerUrl()
                     _connectionTestState.value = ConnectionTestState.Idle
-                    emitSnackbar(app.getString(R.string.settings_reset_url))
+                    emitSnackbar(resolveString(R.string.settings_reset_url))
                 }
             }
             is ServerUrlResolution.Valid -> {
                 viewModelScope.launch {
                     preferences.setServerUrl(resolved.normalizedUrl)
                     _connectionTestState.value = ConnectionTestState.Idle
-                    emitSnackbar(app.getString(R.string.settings_saved_url))
+                    emitSnackbar(resolveString(R.string.settings_saved_url))
                 }
             }
             is ServerUrlResolution.Invalid -> {
@@ -635,14 +692,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resetServerUrl() {
+        connectionTestJob?.cancel()
+        connectionTestJob = null
         viewModelScope.launch {
             preferences.resetServerUrl()
             _connectionTestState.value = ConnectionTestState.Idle
-            emitSnackbar(app.getString(R.string.settings_reset_url))
+            emitSnackbar(resolveString(R.string.settings_reset_url))
         }
     }
 
     fun testConnection(rawUrl: String) {
+        connectionTestJob?.cancel()
+        connectionTestJob = null
         val target = when (val resolved = resolveServerUrlInput(rawUrl)) {
             is ServerUrlResolution.BlankDefault -> DEFAULT_SERVER_URL
             is ServerUrlResolution.Valid -> resolved.normalizedUrl
@@ -651,13 +712,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return
             }
         }
-        viewModelScope.launch {
+        connectionTestJob = viewModelScope.launch {
             _connectionTestState.value = ConnectionTestState.Testing
             try {
-                val healthDeferred = async { apiClient.fetchHealth(target) }
-                val infoDeferred = async { apiClient.fetchServiceInfo(target) }
-                val health = healthDeferred.await()
-                val info = infoDeferred.await()
+                val (health, info) = coroutineScope {
+                    val healthDeferred = async { apiClient.fetchHealth(target) }
+                    val infoDeferred = async { apiClient.fetchServiceInfo(target) }
+                    healthDeferred.await() to infoDeferred.await()
+                }
                 _connectionTestState.value = ConnectionTestState.Success(health, info)
             } catch (e: CancellationException) {
                 throw e

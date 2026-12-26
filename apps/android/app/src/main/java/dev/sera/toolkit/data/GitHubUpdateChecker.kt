@@ -1,8 +1,11 @@
 package dev.sera.toolkit.data
 
 import dev.sera.toolkit.model.SeraJson
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -41,7 +44,7 @@ class GitHubUpdateChecker(
     suspend fun checkForUpdates(
         currentVersionName: String,
         currentVersionCode: Int,
-    ): UpdateCheckResult = withContext(ioDispatcher) {
+    ): UpdateCheckResult {
         val request = Request.Builder()
             .url(releasesUrl)
             .header("Accept", "application/vnd.github+json")
@@ -49,43 +52,51 @@ class GitHubUpdateChecker(
             .get()
             .build()
 
-        try {
-            httpClient.newCall(request).execute().use { res ->
-                if (!res.isSuccessful) {
-                    return@withContext UpdateCheckResult.Error("Update check failed (HTTP ${res.code}).")
-                }
-                val body = res.body?.string().orEmpty()
-                val releases = try {
-                    SeraJson.decodeFromString<List<GitHubReleaseDto>>(body)
-                } catch (_: Exception) {
-                    return@withContext UpdateCheckResult.Error("Unexpected response from GitHub Releases.")
-                }
+        return try {
+            val call = httpClient.newCall(request)
+            withCallCancellation(call) {
+                call.awaitResponse().use { res ->
+                    withContext(ioDispatcher) {
+                        if (!res.isSuccessful) {
+                            return@withContext UpdateCheckResult.Error("Update check failed (HTTP ${res.code}).")
+                        }
+                        val body = res.body?.string().orEmpty()
+                        val releases = try {
+                            SeraJson.decodeFromString<List<GitHubReleaseDto>>(body)
+                        } catch (_: Exception) {
+                            return@withContext UpdateCheckResult.Error("Unexpected response from GitHub Releases.")
+                        }
 
-                val latest = releases
-                    .asSequence()
-                    .filter { !it.draft && !it.prerelease && it.tagName.startsWith(ANDROID_TAG_PREFIX) }
-                    .mapNotNull { release ->
-                        val parsed = parseTag(release.tagName) ?: return@mapNotNull null
-                        val safeUrl = release.htmlUrl.takeIf {
-                            it.startsWith("https://", ignoreCase = true)
-                        } ?: return@mapNotNull null
-                        CandidateRelease(release, parsed.first, parsed.second, safeUrl)
+                        val latest = releases
+                            .asSequence()
+                            .filter { !it.draft && !it.prerelease && it.tagName.startsWith(ANDROID_TAG_PREFIX) }
+                            .mapNotNull { release ->
+                                val parsed = parseTag(release.tagName) ?: return@mapNotNull null
+                                val safeUrl = release.htmlUrl.takeIf {
+                                    it.startsWith("https://", ignoreCase = true)
+                                } ?: return@mapNotNull null
+                                CandidateRelease(release, parsed.first, parsed.second, safeUrl)
+                            }
+                            .maxWithOrNull(candidateComparator)
+                            ?: return@withContext UpdateCheckResult.UpToDate(currentVersionName)
+
+                        if (isNewer(latest.versionName, latest.versionCode, currentVersionName, currentVersionCode)) {
+                            UpdateCheckResult.UpdateAvailable(
+                                tagName = latest.release.tagName,
+                                versionName = latest.versionName,
+                                versionCode = latest.versionCode,
+                                htmlUrl = latest.htmlUrl,
+                            )
+                        } else {
+                            UpdateCheckResult.UpToDate(currentVersionName)
+                        }
                     }
-                    .maxWithOrNull(candidateComparator)
-                    ?: return@withContext UpdateCheckResult.UpToDate(currentVersionName)
-
-                if (isNewer(latest.versionName, latest.versionCode, currentVersionName, currentVersionCode)) {
-                    UpdateCheckResult.UpdateAvailable(
-                        tagName = latest.release.tagName,
-                        versionName = latest.versionName,
-                        versionCode = latest.versionCode,
-                        htmlUrl = latest.htmlUrl,
-                    )
-                } else {
-                    UpdateCheckResult.UpToDate(currentVersionName)
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: IOException) {
+            currentCoroutineContext().ensureActive()
             UpdateCheckResult.Error("Could not reach GitHub to check for updates.")
         }
     }

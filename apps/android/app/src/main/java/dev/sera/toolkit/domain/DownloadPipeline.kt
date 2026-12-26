@@ -14,6 +14,8 @@ import dev.sera.toolkit.model.JobState
 import dev.sera.toolkit.model.MediaInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import kotlin.math.roundToInt
@@ -142,6 +144,7 @@ class DownloadPipeline(
                 }
 
                 activeRemoteJobId = createdJob.id
+                currentCoroutineContext().ensureActive()
                 if (currentProvider.isBlank()) {
                     currentProvider = createdJob.provider
                 }
