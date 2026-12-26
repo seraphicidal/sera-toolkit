@@ -4,11 +4,14 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.sera.toolkit.SeraApplication
+import dev.sera.toolkit.data.SeraApiClient
 import dev.sera.toolkit.data.SeraApiException
 import dev.sera.toolkit.data.UserSettings
+import dev.sera.toolkit.worker.DownloadCoordinator
 import dev.sera.toolkit.domain.ResolvedSelection
 import dev.sera.toolkit.domain.SelectionLogic
 import dev.sera.toolkit.domain.ShareUrlParser
+import dev.sera.toolkit.domain.runCatchingCancellable
 import dev.sera.toolkit.model.ErrorCodes
 import dev.sera.toolkit.model.JobError
 import dev.sera.toolkit.model.MAX_SELECTED_ITEMS
@@ -19,6 +22,8 @@ import dev.sera.toolkit.model.ServiceInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -75,13 +80,26 @@ sealed interface ShareUiState {
     }
 }
 
-class ShareViewModel(application: Application) : AndroidViewModel(application) {
-    private val app = application as SeraApplication
-    private val preferences = app.preferences
-    private val apiClient = app.apiClient
-    private val downloadCoordinator = app.downloadCoordinator
+class ShareViewModel internal constructor(
+    application: Application,
+    settingsFlow: Flow<UserSettings>,
+    private val loadCurrentSettings: suspend () -> UserSettings,
+    private val apiClient: SeraApiClient,
+    private val downloadCoordinator: DownloadCoordinator,
+    private val markNotificationsPromptedAction: suspend () -> Unit,
+) : AndroidViewModel(application) {
+    constructor(application: Application) : this(application as SeraApplication)
 
-    val settings: StateFlow<UserSettings> = preferences.settings.stateIn(
+    private constructor(app: SeraApplication) : this(
+        application = app,
+        settingsFlow = app.preferences.settings,
+        loadCurrentSettings = { app.preferences.currentSettings() },
+        apiClient = app.apiClient,
+        downloadCoordinator = app.downloadCoordinator,
+        markNotificationsPromptedAction = { app.preferences.setNotificationsPrompted(true) },
+    )
+
+    val settings: StateFlow<UserSettings> = settingsFlow.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
         initialValue = UserSettings(),
@@ -96,7 +114,7 @@ class ShareViewModel(application: Application) : AndroidViewModel(application) {
     fun handleIncomingTexts(texts: List<String?>) {
         resolveJob?.cancel()
         resolveJob = viewModelScope.launch {
-            val currentSettings = preferences.currentSettings()
+            val currentSettings = loadCurrentSettings()
             val extracted = ShareUrlParser.extractFromIntentTexts(texts)
             val cleaned = extracted.map(ShareUrlParser::stripTrackingParams).distinct()
 
@@ -133,13 +151,13 @@ class ShareViewModel(application: Application) : AndroidViewModel(application) {
         val current = _uiState.value as? ShareUiState.SingleError ?: return
         resolveJob?.cancel()
         resolveJob = viewModelScope.launch {
-            val currentSettings = preferences.currentSettings()
+            val currentSettings = loadCurrentSettings()
             resolveSingleUrl(current.url, currentSettings)
         }
     }
 
     private suspend fun fetchServiceInfoQuietly(serverUrl: String) {
-        val loaded = runCatching { apiClient.fetchServiceInfo(serverUrl) }.getOrNull() ?: return
+        val loaded = runCatchingCancellable { apiClient.fetchServiceInfo(serverUrl) }.getOrNull() ?: return
         serviceInfo = loaded
         val offline = loaded.nodeAvailability?.enabled == true && loaded.nodeAvailability.healthyNodes == 0
         _uiState.update { state ->
@@ -156,13 +174,13 @@ class ShareViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun resolveSingleUrl(url: String, currentSettings: UserSettings) {
+    private suspend fun resolveSingleUrl(url: String, currentSettings: UserSettings) = coroutineScope {
         val serverUrl = currentSettings.serverUrl
         val initiallyOffline = serviceInfo?.nodeAvailability?.let { it.enabled && it.healthyNodes == 0 } ?: false
         _uiState.value = ShareUiState.SingleResolving(url = url, nodesOffline = initiallyOffline)
 
-        val infoDeferred = viewModelScope.async {
-            runCatching { apiClient.fetchServiceInfo(serverUrl) }.getOrNull()
+        val infoDeferred = async {
+            runCatchingCancellable { apiClient.fetchServiceInfo(serverUrl) }.getOrNull()
         }
 
         try {
@@ -210,6 +228,8 @@ class ShareViewModel(application: Application) : AndroidViewModel(application) {
                     retryable = true,
                 ),
             )
+        } finally {
+            infoDeferred.cancel()
         }
     }
 
@@ -264,12 +284,12 @@ class ShareViewModel(application: Application) : AndroidViewModel(application) {
 
     fun markNotificationsPrompted() {
         viewModelScope.launch {
-            preferences.setNotificationsPrompted(true)
+            markNotificationsPromptedAction()
         }
     }
 
     suspend fun enqueueQuick(urls: List<String>) {
-        val currentSettings = preferences.currentSettings()
+        val currentSettings = loadCurrentSettings()
         downloadCoordinator.enqueueQuickUrls(
             urls = urls,
             preferredKind = currentSettings.preferredKind,

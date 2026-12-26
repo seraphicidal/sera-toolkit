@@ -14,6 +14,7 @@ import dev.sera.toolkit.model.ResolveRequest
 import dev.sera.toolkit.model.SeraJson
 import dev.sera.toolkit.model.ServiceInfo
 import dev.sera.toolkit.model.SseJobEvent
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
@@ -127,6 +128,8 @@ class SeraApiClient(
                 httpClient.newCall(request).execute().use { response ->
                     response.isSuccessful
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 false
             }
@@ -225,6 +228,8 @@ class SeraApiClient(
                             (currentDelayMs * 2L).coerceAtMost(MAX_POLL_INTERVAL_MS)
                         }
                         sleeper(currentDelayMs)
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (_: Exception) {
                         currentDelayMs = (currentDelayMs * 2L).coerceAtMost(MAX_POLL_INTERVAL_MS)
                         sleeper(currentDelayMs)
