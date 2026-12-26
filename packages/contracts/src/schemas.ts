@@ -27,6 +27,7 @@ import type {
   ProviderSummary,
   RemoteProgress,
   RemoteResolvedBody,
+  RemoteResolvedFetchHeaders,
   RemoteResolvedItem,
   RemoteResolvedMedia,
   RemoteResolvedPlan,
@@ -591,6 +592,21 @@ export const nodeStatusSchema = z.object({
   healthy: z.boolean(),
 });
 
+export const fetchHeadersSchema = z.object({
+  referer: httpUrlSchema.optional(),
+  origin: httpUrlSchema.refine((u) => u.length <= 512, 'Origin URL is too long.').optional(),
+  userAgent: z
+    .string()
+    .min(1)
+    .max(512)
+    .regex(/^[\x20-\x7e]{1,512}$/, 'Invalid user agent header.')
+    .refine(
+      (value) => value.trim().length > 0 && !value.trimStart().startsWith('-'),
+      'User agent cannot be blank or start with -.',
+    )
+    .optional(),
+});
+
 export const resolvedPlanSchema = z.object({
   kind: z.enum(['video', 'audio', 'image', 'gif', 'file']),
   container: containerFormatSchema,
@@ -624,10 +640,12 @@ export const resolvedPlanSchema = z.object({
       extractorArgs: z.array(safeExtractorArgSchema).max(20).optional(),
       target: httpUrlSchema.optional(),
       useExtractors: safeUseExtractorsSchema.optional(),
+      headers: fetchHeadersSchema.optional(),
     }),
     z.object({
       via: z.literal('direct'),
       url: httpUrlSchema,
+      headers: fetchHeadersSchema.optional(),
     }),
   ]),
   convert: z
@@ -863,6 +881,9 @@ type _FailedMatches = Assert<
 >;
 type _NodeStatusMatches = Assert<
   SameShape<z.infer<typeof nodeStatusSchema>, DeepMutable<NodeStatus>>
+>;
+type _FetchHeadersMatches = Assert<
+  SameShape<z.infer<typeof fetchHeadersSchema>, DeepMutable<RemoteResolvedFetchHeaders>>
 >;
 type _ResolvedPlanMatches = Assert<
   SameShape<z.infer<typeof resolvedPlanSchema>, DeepMutable<RemoteResolvedPlan>>

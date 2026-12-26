@@ -1,0 +1,30 @@
+{
+  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$",
+  "maxLength": 40,
+  "valid": [
+    "en",
+    "en-US",
+    "en-orig",
+    "de-DE",
+    "zh_Hans",
+    "pt-BR",
+    "ja",
+    "0",
+    "a1_b2-c3",
+    "abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  ],
+  "invalid": [
+    "",
+    "en.US",
+    "en (auto)",
+    "-leading",
+    "_leading",
+    "zh/Hans",
+    "en,all",
+    "--exec",
+    "en us",
+    "en\r\n",
+    "en\r\nX-Bad",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  ]
+}

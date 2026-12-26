@@ -1,0 +1,385 @@
+{
+  "withHeaders": [
+    {
+      "name": "direct-with-full-headers",
+      "body": {
+        "media": {
+          "provider": "generic",
+          "providerLabel": "Generic",
+          "url": "https://watch.example.com/v/1",
+          "type": "single",
+          "title": "Referer Gated Clip",
+          "items": [
+            {
+              "index": 0,
+              "kind": "video",
+              "title": "Referer Gated Clip",
+              "plans": [
+                {
+                  "kind": "video",
+                  "container": "mp4",
+                  "label": "1080p",
+                  "requiresConversion": false,
+                  "recommended": true,
+                  "fetch": {
+                    "via": "direct",
+                    "url": "https://cdn.example.com/media/1080p.mp4",
+                    "headers": {
+                      "referer": "https://watch.example.com/v/1",
+                      "origin": "https://watch.example.com",
+                      "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Sera/2.0"
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ytdlp-with-full-headers",
+      "body": {
+        "media": {
+          "provider": "generic",
+          "providerLabel": "Generic",
+          "url": "https://player.example.com/watch/42",
+          "type": "single",
+          "title": "HLS Protected Stream",
+          "items": [
+            {
+              "index": 0,
+              "kind": "video",
+              "title": "HLS Protected Stream",
+              "plans": [
+                {
+                  "kind": "video",
+                  "container": "mp4",
+                  "label": "720p",
+                  "requiresConversion": false,
+                  "recommended": true,
+                  "fetch": {
+                    "via": "ytdlp",
+                    "selector": "bestvideo+bestaudio/best",
+                    "merge": "mp4",
+                    "target": "https://cdn.example.com/hls/master.m3u8",
+                    "useExtractors": "default,-generic",
+                    "headers": {
+                      "referer": "https://player.example.com/embed/42",
+                      "origin": "https://player.example.com",
+                      "userAgent": "SeraNode/2.0"
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "direct-referer-only",
+      "body": {
+        "media": {
+          "provider": "generic",
+          "providerLabel": "Generic",
+          "url": "https://watch.example.com/v/2",
+          "type": "single",
+          "title": "Referer Only Clip",
+          "items": [
+            {
+              "index": 0,
+              "kind": "video",
+              "plans": [
+                {
+                  "kind": "video",
+                  "container": "mp4",
+                  "label": "Original",
+                  "requiresConversion": false,
+                  "recommended": true,
+                  "fetch": {
+                    "via": "direct",
+                    "url": "https://cdn.example.com/media/clip2.mp4",
+                    "headers": {
+                      "referer": "https://watch.example.com/v/2"
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ytdlp-user-agent-only",
+      "body": {
+        "media": {
+          "provider": "youtube",
+          "providerLabel": "YouTube",
+          "url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+          "type": "single",
+          "title": "User Agent Only Video",
+          "items": [
+            {
+              "index": 0,
+              "kind": "video",
+              "plans": [
+                {
+                  "kind": "video",
+                  "container": "mp4",
+                  "label": "1080p",
+                  "requiresConversion": false,
+                  "recommended": true,
+                  "fetch": {
+                    "via": "ytdlp",
+                    "selector": "137+140/best",
+                    "headers": {
+                      "userAgent": "SafeAgent/1.0"
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "withoutHeaders": [
+    {
+      "name": "legacy-direct-without-headers",
+      "body": {
+        "media": {
+          "provider": "instagram",
+          "providerLabel": "Instagram",
+          "url": "https://www.instagram.com/p/DcOX3hWFiey",
+          "type": "single",
+          "title": "Legacy Wave 0 Direct Payload",
+          "items": [
+            {
+              "index": 0,
+              "kind": "video",
+              "plans": [
+                {
+                  "kind": "video",
+                  "container": "mp4",
+                  "label": "Original",
+                  "requiresConversion": false,
+                  "recommended": true,
+                  "fetch": {
+                    "via": "direct",
+                    "url": "https://scontent.cdninstagram.com/v/legacy.mp4"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "legacy-ytdlp-without-headers",
+      "body": {
+        "media": {
+          "provider": "youtube",
+          "providerLabel": "YouTube",
+          "url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+          "type": "single",
+          "title": "Legacy Wave 1 Ytdlp Payload",
+          "items": [
+            {
+              "index": 0,
+              "kind": "video",
+              "plans": [
+                {
+                  "kind": "video",
+                  "container": "mp4",
+                  "label": "1080p",
+                  "requiresConversion": false,
+                  "recommended": true,
+                  "fetch": {
+                    "via": "ytdlp",
+                    "selector": "137+140/best",
+                    "merge": "mp4"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "strippedUnknownHeaders": {
+    "name": "strips-cookie-and-authorization",
+    "body": {
+      "media": {
+        "provider": "generic",
+        "providerLabel": "Generic",
+        "url": "https://watch.example.com/v/3",
+        "type": "single",
+        "title": "Unknown Header Stripping",
+        "items": [
+          {
+            "index": 0,
+            "kind": "video",
+            "plans": [
+              {
+                "kind": "video",
+                "container": "mp4",
+                "label": "Original",
+                "requiresConversion": false,
+                "recommended": true,
+                "fetch": {
+                  "via": "direct",
+                  "url": "https://cdn.example.com/media/clip3.mp4",
+                  "headers": {
+                    "referer": "https://watch.example.com/v/3",
+                    "userAgent": "SafeAgent/2.0",
+                    "cookie": "session=secret",
+                    "authorization": "Bearer leak"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "expectedHeaders": {
+      "referer": "https://watch.example.com/v/3",
+      "userAgent": "SafeAgent/2.0"
+    }
+  },
+  "invalidHeaders": [
+    {
+      "name": "crlf-referer",
+      "headers": {
+        "referer": "https://ok.example.com/page\r\nX-Evil: 1"
+      }
+    },
+    {
+      "name": "crlf-origin",
+      "headers": {
+        "origin": "https://ok.example.com\nX-Evil: 1"
+      }
+    },
+    {
+      "name": "crlf-user-agent",
+      "headers": {
+        "userAgent": "Agent/1.0\r\nX-Evil: 1"
+      }
+    },
+    {
+      "name": "non-http-referer",
+      "headers": {
+        "referer": "javascript:alert(1)"
+      }
+    },
+    {
+      "name": "file-origin",
+      "headers": {
+        "origin": "file:///etc/passwd"
+      }
+    },
+    {
+      "name": "credentials-referer",
+      "headers": {
+        "referer": "https://user:pass@example.com/page"
+      }
+    },
+    {
+      "name": "credentials-origin",
+      "headers": {
+        "origin": "https://user:pass@example.com"
+      }
+    },
+    {
+      "name": "flag-user-agent",
+      "headers": {
+        "userAgent": "--exec=id"
+      }
+    },
+    {
+      "name": "leading-space-flag-user-agent",
+      "headers": {
+        "userAgent": " -malicious"
+      }
+    },
+    {
+      "name": "blank-user-agent",
+      "headers": {
+        "userAgent": "   "
+      }
+    },
+    {
+      "name": "empty-user-agent",
+      "headers": {
+        "userAgent": ""
+      }
+    },
+    {
+      "name": "overlong-origin-513",
+      "headers": {
+        "origin": "https://cdn.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "name": "overlong-referer-2049",
+      "headers": {
+        "referer": "https://cdn.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "name": "overlong-user-agent-513",
+      "headers": {
+        "userAgent": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    }
+  ],
+  "unsafeHeaderUrls": [
+    {
+      "name": "loopback-referer",
+      "headers": {
+        "referer": "http://127.0.0.1/watch"
+      }
+    },
+    {
+      "name": "loopback-origin",
+      "headers": {
+        "origin": "http://127.0.0.1"
+      }
+    },
+    {
+      "name": "metadata-referer",
+      "headers": {
+        "referer": "http://169.254.169.254/latest/meta-data"
+      }
+    },
+    {
+      "name": "single-label-referer",
+      "headers": {
+        "referer": "https://intranet/page"
+      }
+    },
+    {
+      "name": "single-label-origin",
+      "headers": {
+        "origin": "https://corp"
+      }
+    },
+    {
+      "name": "nonstandard-port-origin",
+      "headers": {
+        "origin": "https://cdn.example.com:8443"
+      }
+    },
+    {
+      "name": "ipv6-loopback-origin",
+      "headers": {
+        "origin": "http://[::1]"
+      }
+    }
+  ]
+}

@@ -1,0 +1,184 @@
+{
+  "cases": [
+    {
+      "name": "fractional-10.5-full-selection-clipped",
+      "start": "0:00",
+      "end": "0:11",
+      "durationSeconds": 10.5,
+      "ok": false,
+      "rangeStart": null,
+      "rangeEnd": null,
+      "errorMessage": "That keeps the whole thing; there is nothing to trim."
+    },
+    {
+      "name": "fractional-10.5-clipped-end-omitted",
+      "start": "0:05",
+      "end": "0:11",
+      "durationSeconds": 10.5,
+      "ok": true,
+      "rangeStart": 5,
+      "rangeEnd": null,
+      "errorMessage": null
+    },
+    {
+      "name": "fractional-10.5-explicit-end-below-duration",
+      "start": "0:05",
+      "end": "0:10",
+      "durationSeconds": 10.5,
+      "ok": true,
+      "rangeStart": 5,
+      "rangeEnd": 10,
+      "errorMessage": null
+    },
+    {
+      "name": "fractional-10.5-too-close-to-end",
+      "start": "0:10",
+      "end": null,
+      "durationSeconds": 10.5,
+      "ok": false,
+      "rangeStart": null,
+      "rangeEnd": null,
+      "errorMessage": "The start has to come before the end."
+    },
+    {
+      "name": "fractional-10.5-valid-near-end",
+      "start": "0:09",
+      "end": null,
+      "durationSeconds": 10.5,
+      "ok": true,
+      "rangeStart": 9,
+      "rangeEnd": null,
+      "errorMessage": null
+    },
+    {
+      "name": "fractional-10.5-start-past-end",
+      "start": "0:11",
+      "end": null,
+      "durationSeconds": 10.5,
+      "ok": false,
+      "rangeStart": null,
+      "rangeEnd": null,
+      "errorMessage": "The start is past the end of the media (0:11)."
+    },
+    {
+      "name": "fractional-10.5-end-at-tolerance-boundary",
+      "start": "0:05",
+      "end": "0:12",
+      "durationSeconds": 10.5,
+      "ok": true,
+      "rangeStart": 5,
+      "rangeEnd": null,
+      "errorMessage": null
+    },
+    {
+      "name": "fractional-10.5-end-past-tolerance",
+      "start": "0:00",
+      "end": "0:13",
+      "durationSeconds": 10.5,
+      "ok": false,
+      "rangeStart": null,
+      "rangeEnd": null,
+      "errorMessage": "The end is past the end of the media (0:11)."
+    },
+    {
+      "name": "fractional-10.6-full-selection-clipped",
+      "start": "0:00",
+      "end": "0:11",
+      "durationSeconds": 10.6,
+      "ok": false,
+      "rangeStart": null,
+      "rangeEnd": null,
+      "errorMessage": "That keeps the whole thing; there is nothing to trim."
+    },
+    {
+      "name": "fractional-10.6-clipped-end-omitted",
+      "start": "0:05",
+      "end": "0:11",
+      "durationSeconds": 10.6,
+      "ok": true,
+      "rangeStart": 5,
+      "rangeEnd": null,
+      "errorMessage": null
+    },
+    {
+      "name": "fractional-10.6-explicit-end-below",
+      "start": "0:05",
+      "end": "0:10",
+      "durationSeconds": 10.6,
+      "ok": true,
+      "rangeStart": 5,
+      "rangeEnd": 10,
+      "errorMessage": null
+    },
+    {
+      "name": "fractional-10.4-too-close-to-end",
+      "start": "0:10",
+      "end": null,
+      "durationSeconds": 10.4,
+      "ok": false,
+      "rangeStart": null,
+      "rangeEnd": null,
+      "errorMessage": "The start has to come before the end."
+    },
+    {
+      "name": "fractional-10.4-valid-near-end",
+      "start": "0:09",
+      "end": null,
+      "durationSeconds": 10.4,
+      "ok": true,
+      "rangeStart": 9,
+      "rangeEnd": null,
+      "errorMessage": null
+    },
+    {
+      "name": "fractional-0.8-sub-second-media",
+      "start": "0:00",
+      "end": "0:01",
+      "durationSeconds": 0.8,
+      "ok": false,
+      "rangeStart": null,
+      "rangeEnd": null,
+      "errorMessage": "The start has to come before the end."
+    },
+    {
+      "name": "fractional-1.5-one-second-trim",
+      "start": "0:00",
+      "end": "0:01",
+      "durationSeconds": 1.5,
+      "ok": true,
+      "rangeStart": 0,
+      "rangeEnd": 1,
+      "errorMessage": null
+    },
+    {
+      "name": "unknown-duration-accepted",
+      "start": "0:00",
+      "end": "0:10",
+      "durationSeconds": null,
+      "ok": true,
+      "rangeStart": 0,
+      "rangeEnd": 10,
+      "errorMessage": null
+    },
+    {
+      "name": "empty-trim-rejected",
+      "start": null,
+      "end": null,
+      "durationSeconds": 10.5,
+      "ok": false,
+      "rangeStart": null,
+      "rangeEnd": null,
+      "errorMessage": "Give a start or an end time to trim."
+    },
+    {
+      "name": "malformed-timecode-rejected",
+      "start": "10.5",
+      "end": null,
+      "durationSeconds": 10.5,
+      "ok": false,
+      "rangeStart": null,
+      "rangeEnd": null,
+      "errorMessage": "Use m:ss or h:mm:ss for the trim times."
+    }
+  ]
+}

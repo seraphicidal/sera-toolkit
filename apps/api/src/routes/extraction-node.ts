@@ -84,6 +84,8 @@ function validateResolvedMediaPayload(media: RemoteResolvedMedia, engine: SeraEn
       } else if (plan.fetch.target) {
         assertSafeResolvedUrl(plan.fetch.target, engine);
       }
+      if (plan.fetch.headers?.referer) assertSafeResolvedUrl(plan.fetch.headers.referer, engine);
+      if (plan.fetch.headers?.origin) assertSafeResolvedUrl(plan.fetch.headers.origin, engine);
     }
   }
 }
