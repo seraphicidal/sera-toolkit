@@ -26,10 +26,22 @@ import kotlin.coroutines.resumeWithException
 
 private val SHA256_HEX_REGEX = Regex("^[a-f0-9]{64}$")
 
-class YtdlpArchiveUpdater(
+class YtdlpArchiveUpdater internal constructor(
     baseClient: OkHttpClient,
     private val maxArchiveBytes: Long = MAX_YTDLP_BYTES,
+    private val renameFile: (File, File) -> Boolean = { src, dst -> src.renameTo(dst) },
+    private val copyFile: (File, File) -> Unit = { src, dst -> src.copyTo(dst, overwrite = true) },
 ) {
+    constructor(
+        baseClient: OkHttpClient,
+        maxArchiveBytes: Long = MAX_YTDLP_BYTES,
+    ) : this(
+        baseClient = baseClient,
+        maxArchiveBytes = maxArchiveBytes,
+        renameFile = { src, dst -> src.renameTo(dst) },
+        copyFile = { src, dst -> src.copyTo(dst, overwrite = true) },
+    )
+
     private val downloadClient: OkHttpClient = baseClient.newBuilder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.MINUTES)
@@ -45,6 +57,7 @@ class YtdlpArchiveUpdater(
         authToken: String?,
         apiBaseUrl: String?,
         force: Boolean = false,
+        withSwapGate: (suspend (suspend () -> Unit) -> Unit)? = null,
     ): ToolUpdateResult = withContext(Dispatchers.IO) {
         val rawSha = manifest.sha256?.trim()?.ifEmpty { null }
         val manifestSha = rawSha?.let { normalizeSha256(it) }
@@ -121,12 +134,12 @@ class YtdlpArchiveUpdater(
             val call = downloadClient.newCall(reqBuilder.build())
             try {
                 val response = awaitCall(call)
-                val outcome = withImmediateCancelHook(onCancel = { call.cancel() }) {
+                val stagedVerified = withImmediateCancelHook(onCancel = { call.cancel() }) {
                     withContext(Dispatchers.IO) {
                         response.use { res ->
                             if (!res.isSuccessful) {
                                 lastError = "HTTP ${res.code} downloading ${target.url}"
-                                return@use null
+                                return@use false
                             }
                             val sameOriginFinal = baseOriginUrl != null && isSameOrigin(baseOriginUrl, res.request.url)
                             val headerSha = if (target.sendAuthHeader && sameOriginFinal) {
@@ -138,11 +151,11 @@ class YtdlpArchiveUpdater(
                             val expectedSha = manifestSha ?: headerSha
                             if (expectedSha == null) {
                                 lastError = "Missing yt-dlp SHA-256 verification header"
-                                return@use null
+                                return@use false
                             }
                             val body = res.body ?: run {
                                 lastError = "Empty yt-dlp response body"
-                                return@use null
+                                return@use false
                             }
                             val declaredBytes = maxOf(
                                 body.contentLength(),
@@ -152,7 +165,7 @@ class YtdlpArchiveUpdater(
                                 call.cancel()
                                 staging.delete()
                                 lastError = "yt-dlp payload exceeds maximum size ($declaredBytes > $maxArchiveBytes bytes)"
-                                return@use null
+                                return@use false
                             }
                             val digest = MessageDigest.getInstance("SHA-256")
                             val buffer = ByteArray(65_536)
@@ -179,53 +192,48 @@ class YtdlpArchiveUpdater(
                             if (totalBytes < 100_000L) {
                                 staging.delete()
                                 lastError = "Downloaded yt-dlp payload too small ($totalBytes bytes)"
-                                return@use null
+                                return@use false
                             }
 
                             if (!looksLikeZipappOrExecutable(staging)) {
                                 staging.delete()
                                 lastError = "Downloaded yt-dlp payload is not a valid zipapp"
-                                return@use null
+                                return@use false
                             }
 
                             val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                             if (actualSha != expectedSha) {
                                 staging.delete()
                                 lastError = "SHA-256 mismatch for yt-dlp (expected $expectedSha, got $actualSha)"
-                                return@use null
+                                return@use false
                             }
-
-                            staging.setExecutable(true, true)
-                            backup.delete()
-                            if (targetBinaryFile.exists()) {
-                                if (!targetBinaryFile.renameTo(backup)) {
-                                    targetBinaryFile.delete()
-                                }
-                            }
-                            if (!staging.renameTo(targetBinaryFile)) {
-                                staging.copyTo(targetBinaryFile, overwrite = true)
-                                staging.delete()
-                            }
-                            targetBinaryFile.setExecutable(true, true)
-                            backup.delete()
-                            versionMarkerFile.writeText("${manifest.version}\n", Charsets.UTF_8)
-
-                            ToolUpdateResult(
-                                updated = true,
-                                previousVersion = knownCurrent,
-                                currentVersion = manifest.version,
-                                sha256Verified = true,
-                                message = if (knownCurrent != null) {
-                                    "Updated yt-dlp $knownCurrent -> ${manifest.version}"
-                                } else {
-                                    "Installed yt-dlp ${manifest.version}"
-                                },
-                            )
+                            true
                         }
                     }
                 }
-                if (outcome != null) {
-                    return@withContext outcome
+                if (stagedVerified) {
+                    val performSwap: suspend () -> Unit = {
+                        withContext(Dispatchers.IO) {
+                            installStagedBinary(staging, targetBinaryFile, backup)
+                            versionMarkerFile.writeText("${manifest.version}\n", Charsets.UTF_8)
+                        }
+                    }
+                    if (withSwapGate != null) {
+                        withSwapGate(performSwap)
+                    } else {
+                        performSwap()
+                    }
+                    return@withContext ToolUpdateResult(
+                        updated = true,
+                        previousVersion = knownCurrent,
+                        currentVersion = manifest.version,
+                        sha256Verified = true,
+                        message = if (knownCurrent != null) {
+                            "Updated yt-dlp $knownCurrent -> ${manifest.version}"
+                        } else {
+                            "Installed yt-dlp ${manifest.version}"
+                        },
+                    )
                 }
             } catch (cancelled: CancellationException) {
                 call.cancel()
@@ -244,6 +252,43 @@ class YtdlpArchiveUpdater(
             sha256Verified = false,
             message = lastError,
         )
+    }
+
+    internal fun installStagedBinary(
+        staging: File,
+        targetBinaryFile: File,
+        backup: File,
+    ) {
+        staging.setExecutable(true, true)
+        backup.delete()
+        var movedToBackup = false
+        if (targetBinaryFile.exists()) {
+            if (renameFile(targetBinaryFile, backup)) {
+                movedToBackup = true
+            } else {
+                targetBinaryFile.delete()
+            }
+        }
+        try {
+            if (!renameFile(staging, targetBinaryFile)) {
+                copyFile(staging, targetBinaryFile)
+                staging.delete()
+            }
+            targetBinaryFile.setExecutable(true, true)
+            backup.delete()
+        } catch (error: Throwable) {
+            if (movedToBackup && backup.exists()) {
+                runCatching {
+                    if (targetBinaryFile.exists()) targetBinaryFile.delete()
+                    if (!renameFile(backup, targetBinaryFile)) {
+                        copyFile(backup, targetBinaryFile)
+                        backup.delete()
+                    }
+                    targetBinaryFile.setExecutable(true, true)
+                }
+            }
+            throw error
+        }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

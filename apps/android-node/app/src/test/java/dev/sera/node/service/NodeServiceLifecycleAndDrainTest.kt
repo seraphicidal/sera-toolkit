@@ -1,0 +1,348 @@
+package dev.sera.node.service
+
+import dev.sera.node.SeraNodeApplication
+import dev.sera.node.OrphanWorkReaper
+import dev.sera.node.extractor.ToolSwapDrainGate
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class NodeServiceLifecycleAndDrainTest {
+
+    @Test
+    fun defersServerDisconnectWhileActiveTasksRunAndFlushesWhenLastTaskFinishes() {
+        val controller = DisconnectDrainController()
+        controller.markConnected()
+        controller.onTaskStarted("task-1")
+        controller.onTaskStarted("task-2")
+
+        assertFalse(controller.shouldDisconnectNowOnPauseOrBlock())
+        assertTrue(controller.hasPendingDisconnect())
+        assertTrue(controller.isConnected())
+
+        assertFalse(controller.onTaskFinished("task-1"))
+        assertTrue(controller.hasPendingDisconnect())
+        assertTrue(controller.isConnected())
+
+        assertTrue(controller.onTaskFinished("task-2"))
+        assertFalse(controller.hasPendingDisconnect())
+        assertFalse(controller.isConnected())
+
+        assertFalse(controller.shouldDisconnectNowOnPauseOrBlock())
+    }
+
+    @Test
+    fun cancelsDeferredDisconnectIfResumedBeforeActiveTaskFinishes() {
+        val controller = DisconnectDrainController()
+        controller.markConnected()
+        controller.onTaskStarted("task-1")
+
+        assertFalse(controller.shouldDisconnectNowOnPauseOrBlock())
+        assertTrue(controller.hasPendingDisconnect())
+
+        controller.cancelDeferredDisconnect()
+        assertFalse(controller.hasPendingDisconnect())
+
+        assertFalse(controller.onTaskFinished("task-1"))
+        assertTrue(controller.isConnected())
+    }
+
+    @Test
+    fun disconnectsImmediatelyWhenIdleAndDoesNotDoubleDisconnect() {
+        val controller = DisconnectDrainController()
+        controller.markConnected()
+
+        assertTrue(controller.shouldDisconnectNowOnPauseOrBlock())
+        assertFalse(controller.isConnected())
+        assertFalse(controller.shouldDisconnectNowOnPauseOrBlock())
+    }
+
+    @Test
+    fun wakeLockRenewalTrackerRenewsPeriodicallyAcrossLongTasksAndStopsWhenIdle() {
+        assertTrue(NodeForegroundService.WAKE_LOCK_RENEW_INTERVAL_MS > 0L)
+        assertTrue(NodeForegroundService.WAKE_LOCK_RENEW_INTERVAL_MS < 30L * 60L * 1000L)
+
+        val tracker = WakeLockRenewalTracker(renewIntervalMs = 10L * 60L * 1000L)
+        var now = 1_000L
+        tracker.recordSynced(hasActiveTasks = true, nowMs = now)
+
+        var renewals = 0
+        for (minute in 1..45) {
+            now += 60L * 1000L
+            if (tracker.shouldRenew(hasActiveTasks = true, nowMs = now)) {
+                renewals += 1
+                tracker.recordSynced(hasActiveTasks = true, nowMs = now)
+            }
+        }
+
+        assertEquals(4, renewals)
+        assertFalse(tracker.shouldRenew(hasActiveTasks = false, nowMs = now + 20L * 60L * 1000L))
+
+        tracker.recordSynced(hasActiveTasks = false, nowMs = now)
+        assertTrue(tracker.shouldRenew(hasActiveTasks = true, nowMs = now + 1_000L))
+    }
+
+    @Test
+    fun serializesStartCommandsSequentiallyAndAbortsSupersededStop() = runTest {
+        val stopEntered = CompletableDeferred<Unit>()
+        val stopDisconnectHold = CompletableDeferred<Unit>()
+        val stopCancelled = AtomicBoolean(false)
+        val stopSelfIds = mutableListOf<Int>()
+        val events = mutableListOf<String>()
+
+        val serializer = ServiceCommandSerializer(this) { cmd, isStopSuperseded ->
+            when (cmd.action) {
+                NodeForegroundService.ACTION_STOP -> {
+                    if (isStopSuperseded(cmd.startId)) return@ServiceCommandSerializer
+                    events.add("stop-begin:${cmd.startId}")
+                    stopEntered.complete(Unit)
+                    try {
+                        stopDisconnectHold.await()
+                    } catch (cancelled: CancellationException) {
+                        stopCancelled.set(true)
+                        throw cancelled
+                    }
+                    if (!isStopSuperseded(cmd.startId)) {
+                        stopSelfIds.add(cmd.startId)
+                        events.add("stop-self:${cmd.startId}")
+                    }
+                }
+
+                NodeForegroundService.ACTION_START -> {
+                    events.add("start:${cmd.startId}")
+                }
+            }
+        }
+
+        serializer.enqueue(NodeForegroundService.ACTION_STOP, startId = 1)
+        runCurrent()
+        assertTrue(stopEntered.isCompleted)
+
+        serializer.enqueue(NodeForegroundService.ACTION_START, startId = 2)
+        advanceUntilIdle()
+
+        assertTrue(stopCancelled.get())
+        assertTrue(stopSelfIds.isEmpty())
+        assertEquals(listOf("stop-begin:1", "start:2"), events)
+        assertFalse(serializer.hasPendingStart())
+        serializer.close()
+    }
+
+    @Test
+    fun skipsQueuedStopAlreadySupersededByStartAndExecutesNonSupersededStopWithStartId() = runTest {
+        val pauseGate = CompletableDeferred<Unit>()
+        val stopSelfIds = mutableListOf<Int>()
+        val events = mutableListOf<String>()
+
+        val serializer = ServiceCommandSerializer(this) { cmd, isStopSuperseded ->
+            when (cmd.action) {
+                NodeForegroundService.ACTION_PAUSE -> {
+                    events.add("pause-begin:${cmd.startId}")
+                    pauseGate.await()
+                    events.add("pause-end:${cmd.startId}")
+                }
+
+                NodeForegroundService.ACTION_STOP -> {
+                    if (isStopSuperseded(cmd.startId)) return@ServiceCommandSerializer
+                    events.add("stop:${cmd.startId}")
+                    stopSelfIds.add(cmd.startId)
+                }
+
+                NodeForegroundService.ACTION_START -> {
+                    events.add("start:${cmd.startId}")
+                }
+
+                else -> {
+                    if (isStopSuperseded(cmd.startId)) return@ServiceCommandSerializer
+                    events.add("sticky-stop:${cmd.startId}")
+                    stopSelfIds.add(cmd.startId)
+                }
+            }
+        }
+
+        serializer.enqueue(NodeForegroundService.ACTION_PAUSE, startId = 1)
+        runCurrent()
+        serializer.enqueue(NodeForegroundService.ACTION_STOP, startId = 2)
+        serializer.enqueue(null, startId = 3)
+        serializer.enqueue(NodeForegroundService.ACTION_START, startId = 4)
+        assertTrue(serializer.hasPendingStart())
+
+        pauseGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(listOf("pause-begin:1", "pause-end:1", "start:4"), events)
+        assertTrue(stopSelfIds.isEmpty())
+        assertFalse(serializer.hasPendingStart())
+
+        serializer.enqueue(NodeForegroundService.ACTION_STOP, startId = 5)
+        advanceUntilIdle()
+
+        assertEquals(listOf(5), stopSelfIds)
+        assertEquals(listOf("pause-begin:1", "pause-end:1", "start:4", "stop:5"), events)
+        serializer.close()
+    }
+
+    @Test
+    fun orphanWorkReaperRunsSinglePassGatingMainLoopAndSkipsActiveTaskDirs() = runTest {
+        val tempRoot = Files.createTempDirectory("sera-orphan-reap-test").toFile()
+        try {
+            val workDir = File(tempRoot, "work").apply { mkdirs() }
+            val seraWorkDir = File(tempRoot, "sera-work").apply { mkdirs() }
+            val staleWork = File(workDir, "stale_task").apply {
+                mkdirs()
+                File(this, "file.bin").writeText("stale")
+            }
+            val activeWork = File(workDir, "active_task_1").apply {
+                mkdirs()
+                File(this, "part.mp4").writeText("active")
+            }
+            val staleRunner = File(seraWorkDir, "job-stale_task").apply {
+                mkdirs()
+                File(this, "tmp.bin").writeText("stale")
+            }
+            val activeRunner = File(seraWorkDir, "job-active_task_2").apply {
+                mkdirs()
+                File(this, "out.mp4").writeText("active")
+            }
+
+            val reapProceed = CompletableDeferred<Unit>()
+            val reapInvocations = AtomicInteger(0)
+            val mainLoopEntered = AtomicBoolean(false)
+            val reaper = OrphanWorkReaper()
+            val dispatcher = StandardTestDispatcher(testScheduler)
+
+            val firstDeferred = reaper.ensureStarted(
+                scope = this,
+                cacheRoot = tempRoot,
+                activeTaskIdsProvider = { setOf("active_task_1", "active_task_2") },
+                dispatcher = dispatcher,
+                reapBlock = { root, activeProvider ->
+                    reapInvocations.incrementAndGet()
+                    SeraNodeApplication.reapOrphanedWorkDirectories(root, activeProvider)
+                },
+            )
+            val secondDeferred = reaper.ensureStarted(
+                scope = this,
+                cacheRoot = tempRoot,
+                activeTaskIdsProvider = { setOf("active_task_1", "active_task_2") },
+                dispatcher = dispatcher,
+            )
+            assertSame(firstDeferred, secondDeferred)
+
+            val mainLoopJob = launch(dispatcher) {
+                reapProceed.await()
+                firstDeferred.await()
+                mainLoopEntered.set(true)
+            }
+
+            assertFalse(mainLoopEntered.get())
+            reapProceed.complete(Unit)
+            advanceUntilIdle()
+            mainLoopJob.join()
+
+            assertTrue(mainLoopEntered.get())
+            assertEquals(1, reapInvocations.get())
+            assertFalse(staleWork.exists())
+            assertFalse(staleRunner.exists())
+            assertTrue(activeWork.exists())
+            assertTrue(File(activeWork, "part.mp4").isFile)
+            assertTrue(activeRunner.exists())
+            assertTrue(File(activeRunner, "out.mp4").isFile)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun toolSwapDrainGatePausesClaimsWaitsForActiveTasksAndResumesAfterSwap() = runTest {
+        val gate = ToolSwapDrainGate()
+        val listenerCalls = AtomicInteger(0)
+        gate.setStateChangeListener { listenerCalls.incrementAndGet() }
+
+        assertTrue(gate.tryBeginClaim())
+        gate.promoteClaimToTask("task-1")
+        assertTrue(gate.tryBeginClaim())
+
+        val swapStarted = AtomicBoolean(false)
+        val swapCompleted = AtomicBoolean(false)
+        val swapJob = async {
+            gate.withDrainedTasks {
+                swapStarted.set(true)
+                assertEquals(0, gate.activeTaskCount())
+                assertFalse(gate.tryBeginClaim())
+                swapCompleted.set(true)
+                "swapped"
+            }
+        }
+
+        runCurrent()
+        assertTrue(gate.isDrainRequested())
+        assertFalse(gate.tryBeginClaim())
+        assertFalse(swapStarted.get())
+        assertTrue(listenerCalls.get() >= 1)
+
+        gate.endClaim()
+        runCurrent()
+        assertFalse(swapStarted.get())
+
+        gate.onTaskFinished("task-1")
+        assertEquals("swapped", swapJob.await())
+        assertTrue(swapCompleted.get())
+        assertFalse(gate.isDrainRequested())
+        assertTrue(gate.tryBeginClaim())
+        gate.endClaim()
+    }
+
+    @Test
+    fun toolSwapDrainGateResumesClaimsOnCancellationOrSwapFailure() = runTest {
+        val gate = ToolSwapDrainGate()
+        gate.onTaskStarted("task-1")
+
+        val waitingSwap = launch {
+            gate.withDrainedTasks {
+                throw AssertionError("Swap must not execute while task-1 is active")
+            }
+        }
+        runCurrent()
+        assertTrue(gate.isDrainRequested())
+        assertFalse(gate.tryBeginClaim())
+
+        waitingSwap.cancel()
+        waitingSwap.join()
+        assertFalse(gate.isDrainRequested())
+        assertTrue(gate.tryBeginClaim())
+        gate.endClaim()
+
+        gate.onTaskFinished("task-1")
+        var failed = false
+        try {
+            gate.withDrainedTasks<Unit> {
+                throw IOException("swap failed")
+            }
+        } catch (_: IOException) {
+            failed = true
+        }
+        assertTrue(failed)
+        assertFalse(gate.isDrainRequested())
+        assertTrue(gate.tryBeginClaim())
+        gate.endClaim()
+    }
+}
