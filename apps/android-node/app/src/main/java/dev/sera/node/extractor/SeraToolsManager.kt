@@ -257,6 +257,7 @@ class SeraToolsManager internal constructor(
                     initError = null
                     ready = true
                 } catch (error: Throwable) {
+                    if (error is CancellationException) throw error
                     val causeDetail = formatInitFailure(error)
                     initError = causeDetail
                     throw seraError(
@@ -314,7 +315,7 @@ class SeraToolsManager internal constructor(
 
     override suspend fun getToolsVersions(): ToolsVersionInfo {
         if (!ready) {
-            runCatching { ensureReady() }
+            runCatchingCancellable { ensureReady() }
         }
         return coroutineScope {
             val ytdlpDeferred = async { readYtdlpVersion() }
@@ -454,7 +455,7 @@ class SeraToolsManager internal constructor(
                             },
                         ) {
                             withContext(Dispatchers.IO) {
-                                runCatching {
+                                runCatchingCancellable {
                                     val req = YoutubeDLRequest(emptyList()).addOption("--version")
                                     val res = ytdlp.execute(req, processId, false, null)
                                     res.out.trim().lineSequence().firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
@@ -464,12 +465,12 @@ class SeraToolsManager internal constructor(
                     }
                 } finally {
                     finished.set(true)
-                    runCatching { ytdlp.destroyProcessById(processId) }
+                    runCatchingCancellable { ytdlp.destroyProcessById(processId) }
                 }
                 (
                     probed
                         ?: ytdlpVersionMarkerFile.takeIf { it.isFile }?.readText()?.trim()?.ifEmpty { null }
-                        ?: runCatching { ytdlp.version(appContext) }.getOrNull()?.trim()?.ifEmpty { null }
+                        ?: runCatchingCancellable { ytdlp.version(appContext) }.getOrNull()?.trim()?.ifEmpty { null }
                     )?.take(64)
             }
             val ttl = if (resolved != null) VERSION_CACHE_TTL_MS else NEGATIVE_VERSION_CACHE_TTL_MS
@@ -535,7 +536,7 @@ class SeraToolsManager internal constructor(
                     },
                 ) {
                     val readerDeferred = async(Dispatchers.IO) {
-                        runCatching {
+                        runCatchingCancellable {
                             BufferedReader(InputStreamReader(started.inputStream, Charsets.UTF_8)).use { it.readText() }
                         }.getOrNull()
                     }

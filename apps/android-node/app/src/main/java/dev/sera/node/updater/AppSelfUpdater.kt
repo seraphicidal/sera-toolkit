@@ -340,6 +340,7 @@ class AppSelfUpdater(
                     session.openWrite("sera-node.apk", 0, apkFile.length()).use { output ->
                         val buffer = ByteArray(65_536)
                         while (true) {
+                            currentCoroutineContext().ensureActive()
                             val read = input.read(buffer)
                             if (read <= 0) break
                             output.write(buffer, 0, read)
@@ -364,6 +365,11 @@ class AppSelfUpdater(
                 logStore.info("UPDATER", "Committed PackageInstaller session $sessionId for v$expectedVersionCode")
             }
             true
+        } catch (cancelled: CancellationException) {
+            if (sessionId != -1) {
+                runCatching { installer.abandonSession(sessionId) }
+            }
+            throw cancelled
         } catch (error: Exception) {
             if (sessionId != -1) {
                 runCatching { installer.abandonSession(sessionId) }

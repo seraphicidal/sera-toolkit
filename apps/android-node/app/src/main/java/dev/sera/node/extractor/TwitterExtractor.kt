@@ -6,6 +6,7 @@ import dev.sera.node.model.ResolvedItem
 import dev.sera.node.model.ResolvedMedia
 import dev.sera.node.model.ResolvedPlan
 import dev.sera.node.model.SeraJson
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl
@@ -269,6 +270,7 @@ class TwitterExtractor(
         val tweet = try {
             readSyndicatedTweet(url, context)
         } catch (error: Throwable) {
+            if (error is CancellationException) throw error
             if (context.isCancelled()) throw seraError(SeraErrorCode.CANCELLED, cause = error)
             if (error is SeraException && (error.code == SeraErrorCode.CANCELLED || error.code == SeraErrorCode.BLOCKED_ADDRESS)) {
                 throw error
@@ -313,7 +315,7 @@ class TwitterExtractor(
             timeoutMs = context.resolveTimeoutMs,
             isCancelled = context.isCancelled,
         )
-        val parsed = runCatching {
+        val parsed = runCatchingCancellable {
             SeraJson.decodeFromString(SyndicatedTweet.serializer(), response.body)
         }.getOrNull()
         return if (!parsed?.id_str.isNullOrBlank()) parsed else null
@@ -371,6 +373,7 @@ class TwitterExtractor(
         val parsed = try {
             SeraJson.decodeFromString(FxTweetResponse.serializer(), response.body)
         } catch (cause: Exception) {
+            if (cause is CancellationException) throw cause
             throw seraError(SeraErrorCode.UNSUPPORTED_SOURCE, detail = "fxtwitter: invalid json", cause = cause)
         }
         if (parsed.code == 404) {

@@ -25,6 +25,7 @@ import dev.sera.node.data.TaskActivityStore
 import dev.sera.node.data.TaskCancelledException
 import dev.sera.node.data.UploadOffsetMismatchException
 import dev.sera.node.extractor.ToolSwapDrainGate
+import dev.sera.node.extractor.runCatchingCancellable
 import dev.sera.node.model.ClaimRequest
 import dev.sera.node.model.FailedRequest
 import dev.sera.node.model.NetworkTransport
@@ -351,13 +352,7 @@ class NodeForegroundService : Service() {
                 activeClaimCall.get()?.cancel()
                 startupStateReady.complete(Unit)
                 val prefs = ServiceLocator.preferences(this@NodeForegroundService)
-                val current = latestSettingsRef.get() ?: try {
-                    prefs.current()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Throwable) {
-                    null
-                }
+                val current = latestSettingsRef.get() ?: runCatchingCancellable { prefs.current() }.getOrNull()
                 if (isStopSuperseded(command.startId)) return
                 prefs.setServiceEnabled(enabled = false, explicitStop = true)
                 prefs.setServicePaused(false)
@@ -373,13 +368,7 @@ class NodeForegroundService : Service() {
                 activeClaimCall.get()?.cancel()
                 startupStateReady.complete(Unit)
                 val prefs = ServiceLocator.preferences(this@NodeForegroundService)
-                val current = latestSettingsRef.get() ?: try {
-                    prefs.current()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Throwable) {
-                    null
-                }
+                val current = latestSettingsRef.get() ?: runCatchingCancellable { prefs.current() }.getOrNull()
                 prefs.setServicePaused(true)
                 notifyServerDisconnectIfConnected(current)
                 syncPowerLocks()
@@ -554,7 +543,7 @@ class NodeForegroundService : Service() {
         val tracker = ServiceLocator.runtimeTracker()
 
         periodicUpdateJob = serviceScope.launch {
-            runCatching { toolsManager.ensureReady() }
+            runCatchingCancellable { toolsManager.ensureReady() }
             updateCoordinator.refreshToolsStatus()
             val settings = preferences.current()
             if (settings.autoUpdateTools || settings.autoUpdateApp) {
@@ -572,9 +561,8 @@ class NodeForegroundService : Service() {
         mainLoopJob = serviceScope.launch {
             startupStateReady.await()
             orphanReapReady.await()
-            runCatching { toolsManager.ensureReady() }
+            runCatchingCancellable { toolsManager.ensureReady() }
                 .onFailure {
-                    if (it is CancellationException) throw it
                     logStore.warn("YTDLP", "Initial tool setup warning: ${it.message}")
                 }
 
@@ -636,13 +624,7 @@ class NodeForegroundService : Service() {
 
                 disconnectController.cancelDeferredDisconnect()
 
-                val toolsInfo = try {
-                    toolsManager.getToolsVersions()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Throwable) {
-                    null
-                }
+                val toolsInfo = runCatchingCancellable { toolsManager.getToolsVersions() }.getOrNull()
                 val activeProviders = settings.activeProviders()
                 if (activeProviders.isEmpty()) {
                     tracker.update {
@@ -1092,7 +1074,7 @@ class NodeForegroundService : Service() {
                         } finally {
                             outcome.cleanupDirPath?.let { path ->
                                 withContext(NonCancellable + Dispatchers.IO) {
-                                    runCatching { File(path).deleteRecursively() }
+                                    runCatchingCancellable { File(path).deleteRecursively() }
                                 }
                             }
                         }
@@ -1108,7 +1090,7 @@ class NodeForegroundService : Service() {
                             errorCode = outcome.code,
                             errorMessage = outcome.message,
                         )
-                        runCatching {
+                        runCatchingCancellable {
                             apiClient.failTask(
                                 baseUrl = settings.apiBaseUrl,
                                 token = settings.nodeToken,
@@ -1132,7 +1114,7 @@ class NodeForegroundService : Service() {
                             durationMs = System.currentTimeMillis() - taskStartedAtMs,
                         )
                         if (!cancelledByServer.get()) {
-                            runCatching {
+                            runCatchingCancellable {
                                 apiClient.failTask(
                                     baseUrl = settings.apiBaseUrl,
                                     token = settings.nodeToken,
@@ -1158,7 +1140,7 @@ class NodeForegroundService : Service() {
                 if (!cancelledByServer.get()) {
                     withContext(NonCancellable) {
                         withTimeoutOrNull(3_000L) {
-                            runCatching {
+                            runCatchingCancellable {
                                 apiClient.failTask(
                                     baseUrl = settings.apiBaseUrl,
                                     token = settings.nodeToken,
@@ -1192,7 +1174,7 @@ class NodeForegroundService : Service() {
                     errorCode = "PROVIDER_UNAVAILABLE",
                     errorMessage = error.message ?: "Task failed",
                 )
-                runCatching {
+                runCatchingCancellable {
                     apiClient.failTask(
                         baseUrl = settings.apiBaseUrl,
                         token = settings.nodeToken,
@@ -1208,7 +1190,7 @@ class NodeForegroundService : Service() {
             } finally {
                 heartbeatJob.cancel()
                 withContext(NonCancellable + Dispatchers.IO) {
-                    runCatching { workRoot.deleteRecursively() }
+                    runCatchingCancellable { workRoot.deleteRecursively() }
                 }
                 tracker.removeTask(task.id)
                 activeTasks.remove(task.id, selfJob)
@@ -1259,7 +1241,7 @@ class NodeForegroundService : Service() {
         for (attempt in 1..NodeServicePolicy.MAX_UPLOAD_RETRIES) {
             if (isCancelled()) throw TaskCancelledException()
             if (attempt > 1) {
-                val status = runCatching {
+                val status = runCatchingCancellable {
                     apiClient.queryFileStatus(settings.apiBaseUrl, settings.nodeToken, taskId, produced.name)
                 }.getOrNull()
                 if (status != null) {
@@ -1300,6 +1282,8 @@ class NodeForegroundService : Service() {
                     },
                 )
                 return
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (mismatch: UploadOffsetMismatchException) {
                 lastError = mismatch
                 nextOffset = mismatch.receivedBytes.coerceIn(0L, fileSize)
@@ -1385,11 +1369,8 @@ class NodeForegroundService : Service() {
         val apiClient = ServiceLocator.apiClient(this)
         val nodeId = current.nodeId.trim().ifBlank { "android-node" }.take(64)
         withTimeoutOrNull(3_000L) {
-            try {
+            runCatchingCancellable {
                 apiClient.disconnect(current.apiBaseUrl, current.nodeToken, nodeId)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Throwable) {
             }
         }
     }

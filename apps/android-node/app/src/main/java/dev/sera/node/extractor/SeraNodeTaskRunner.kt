@@ -995,7 +995,7 @@ class SeraNodeTaskRunner(
                 )
                 watcher.cancel()
                 val cut = withContext(Dispatchers.IO) { findSingleFile(itemScratch) }
-                val probed = runCatching {
+                val probed = runCatchingCancellable {
                     executor.probeMedia(cut, timeoutMs = 30_000L, isCancelled = isCancelled)
                 }.getOrNull()
                 if (sectionIsUsable(probed, trim, item.duration)) cut else null
@@ -1114,7 +1114,8 @@ class SeraNodeTaskRunner(
                 ffmpegProcessor.squareCover(source, cover, isCancelled = isCancelled)
                 coverPath = cover
                 break
-            } catch (_: Throwable) {
+            } catch (error: Throwable) {
+                if (error is CancellationException) throw error
                 coverPath = null
             }
         }
@@ -1131,7 +1132,8 @@ class SeraNodeTaskRunner(
                 isCancelled = isCancelled,
             )
             output
-        } catch (_: Throwable) {
+        } catch (error: Throwable) {
+            if (error is CancellationException) throw error
             input
         }
     }
@@ -1244,7 +1246,7 @@ class SeraNodeTaskRunner(
                 }
             }
             if (ext in VALIDATED_AUDIO_VIDEO_EXTS) {
-                val probed = runCatching {
+                val probed = runCatchingCancellable {
                     executor.probeMedia(file, timeoutMs = 30_000L, isCancelled = isCancelled)
                 }.getOrNull()
                 if (isCancelled()) throw seraError(SeraErrorCode.CANCELLED)
