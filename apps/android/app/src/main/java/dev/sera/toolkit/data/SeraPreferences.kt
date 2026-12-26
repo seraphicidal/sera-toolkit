@@ -60,7 +60,11 @@ class SeraPreferences(private val context: Context) {
 
     val settings: Flow<UserSettings> = context.seraDataStore.data.map { prefs ->
         val rawUrl = prefs[Keys.SERVER_URL]?.trim()
-        val serverUrl = if (!rawUrl.isNullOrEmpty()) SeraApiClient.normalizeBaseUrl(rawUrl) else DEFAULT_SERVER_URL
+        val serverUrl = if (!rawUrl.isNullOrEmpty()) {
+            SeraApiClient.parseBaseUrlOrNull(rawUrl) ?: DEFAULT_SERVER_URL
+        } else {
+            DEFAULT_SERVER_URL
+        }
         val theme = ThemePreference.fromStorage(prefs[Keys.THEME])
         val kind = when (prefs[Keys.PREFERRED_KIND]) {
             "video" -> MediaKind.VIDEO
@@ -103,7 +107,13 @@ class SeraPreferences(private val context: Context) {
     suspend fun currentSettings(): UserSettings = settings.first()
 
     suspend fun setServerUrl(url: String) {
-        val normalized = SeraApiClient.normalizeBaseUrl(url)
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) {
+            resetServerUrl()
+            return
+        }
+        val normalized = SeraApiClient.parseBaseUrlOrNull(trimmed)
+            ?: throw IllegalArgumentException("Invalid server URL.")
         context.seraDataStore.edit { prefs ->
             prefs[Keys.SERVER_URL] = normalized
         }

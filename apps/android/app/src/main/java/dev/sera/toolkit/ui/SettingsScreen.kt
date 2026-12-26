@@ -49,9 +49,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import dev.sera.toolkit.R
 import dev.sera.toolkit.data.DEFAULT_SERVER_URL
+import dev.sera.toolkit.data.SeraApiClient
 import dev.sera.toolkit.data.ThemePreference
 import dev.sera.toolkit.data.UserSettings
 import dev.sera.toolkit.domain.Formatters
+import dev.sera.toolkit.model.ErrorCodes
 import dev.sera.toolkit.model.MediaKind
 import dev.sera.toolkit.ui.components.ErrorCard
 import dev.sera.toolkit.ui.theme.LocalSeraPalette
@@ -80,10 +82,16 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         SettingsCard(title = stringResource(R.string.settings_server_section)) {
+            val hasInvalidUrlError = (connectionTestState as? ConnectionTestState.Failure)
+                ?.error
+                ?.code == ErrorCodes.INVALID_URL &&
+                urlDraft.isNotBlank() &&
+                SeraApiClient.parseBaseUrlOrNull(urlDraft) == null
             OutlinedTextField(
                 value = urlDraft,
                 onValueChange = { urlDraft = it },
                 singleLine = true,
+                isError = hasInvalidUrlError,
                 label = { Text(text = stringResource(R.string.settings_server_url_label)) },
                 supportingText = {
                     Text(text = stringResource(R.string.settings_server_url_supporting, DEFAULT_SERVER_URL))

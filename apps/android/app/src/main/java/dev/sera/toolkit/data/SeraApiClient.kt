@@ -68,7 +68,7 @@ class SeraApiClient(
 
     suspend fun fetchHealth(baseUrl: String): HealthReport {
         val request = Request.Builder()
-            .url("${normalizeBaseUrl(baseUrl)}/health")
+            .url("${requireBaseUrl(baseUrl)}/health")
             .header("Cache-Control", "no-store")
             .get()
             .build()
@@ -77,7 +77,7 @@ class SeraApiClient(
 
     suspend fun fetchServiceInfo(baseUrl: String): ServiceInfo {
         val request = Request.Builder()
-            .url("${normalizeBaseUrl(baseUrl)}/api/info")
+            .url("${requireBaseUrl(baseUrl)}/api/info")
             .get()
             .build()
         return executeJson(request)
@@ -86,7 +86,7 @@ class SeraApiClient(
     suspend fun resolveMedia(baseUrl: String, url: String): MediaInfo {
         val body = json.encodeToString(ResolveRequest(url = url)).toRequestBody(jsonMediaType)
         val request = Request.Builder()
-            .url("${normalizeBaseUrl(baseUrl)}/api/media/info")
+            .url("${requireBaseUrl(baseUrl)}/api/media/info")
             .post(body)
             .build()
         return executeJson(request)
@@ -95,7 +95,7 @@ class SeraApiClient(
     suspend fun createJob(baseUrl: String, createRequest: CreateJobRequest): Job {
         val body = json.encodeToString(createRequest).toRequestBody(jsonMediaType)
         val request = Request.Builder()
-            .url("${normalizeBaseUrl(baseUrl)}/api/jobs")
+            .url("${requireBaseUrl(baseUrl)}/api/jobs")
             .post(body)
             .build()
         return executeJson(request)
@@ -104,7 +104,7 @@ class SeraApiClient(
     suspend fun getJob(baseUrl: String, jobId: String): Job {
         val safeJobId = requireValidJobId(jobId)
         val request = Request.Builder()
-            .url("${normalizeBaseUrl(baseUrl)}/api/jobs/$safeJobId")
+            .url("${requireBaseUrl(baseUrl)}/api/jobs/$safeJobId")
             .header("Cache-Control", "no-store")
             .get()
             .build()
@@ -113,9 +113,14 @@ class SeraApiClient(
 
     suspend fun cancelJob(baseUrl: String, jobId: String): Boolean {
         val safeJobId = jobId.takeIf { JOB_ID_PATTERN.matches(it) } ?: return false
+        val resolvedBase = if (baseUrl.isBlank()) {
+            DEFAULT_SERVER_URL
+        } else {
+            parseBaseUrlOrNull(baseUrl) ?: return false
+        }
         return withContext(ioDispatcher) {
             val request = Request.Builder()
-                .url("${normalizeBaseUrl(baseUrl)}/api/jobs/$safeJobId")
+                .url("$resolvedBase/api/jobs/$safeJobId")
                 .delete()
                 .build()
             try {
@@ -229,7 +234,7 @@ class SeraApiClient(
         }
 
         val request = Request.Builder()
-            .url("${normalizeBaseUrl(baseUrl)}/api/jobs/$safeJobId/events")
+            .url("${requireBaseUrl(baseUrl)}/api/jobs/$safeJobId/events")
             .header("Accept", "text/event-stream")
             .build()
 
@@ -386,6 +391,16 @@ class SeraApiClient(
         private const val MAX_AUTO_RETRY_AFTER_SECONDS = 60L
         private const val MAX_RETRY_AFTER_MS = 60_000L
         private val JOB_ID_PATTERN = Regex("^[A-Za-z0-9_-]{1,64}$")
+        private val SCHEME_PREFIX_PATTERN = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
+        private val HOST_LABEL_PATTERN = Regex("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+        private val DIGITS_ONLY_PATTERN = Regex("^\\d+$")
+
+        val INVALID_SERVER_URL = JobError(
+            code = ErrorCodes.INVALID_URL,
+            message = "Enter a valid http:// or https:// server URL without credentials.",
+            hint = "Example: https://sera.example.com",
+            retryable = false,
+        )
 
         private val NETWORK_FAILURE = JobError(
             code = ErrorCodes.NETWORK_ERROR,
@@ -433,20 +448,40 @@ class SeraApiClient(
                 .build()
         }
 
-        fun normalizeBaseUrl(raw: String): String {
-            val trimmed = raw.trim().trimEnd('/')
-            if (trimmed.isEmpty()) return DEFAULT_SERVER_URL
-            val withScheme = if (trimmed.startsWith("http://", ignoreCase = true) ||
+        fun parseBaseUrlOrNull(raw: String): String? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            if (trimmed.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f }) return null
+            if (trimmed.contains('\\')) return null
+
+            val hasHttpScheme = trimmed.startsWith("http://", ignoreCase = true) ||
                 trimmed.startsWith("https://", ignoreCase = true)
-            ) {
+
+            val candidate = if (hasHttpScheme) {
+                val afterScheme = trimmed.substring(trimmed.indexOf("://") + 3)
+                if (afterScheme.isEmpty() || afterScheme.startsWith('/')) return null
+                val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+                if (authority.isEmpty() || authority.contains('@')) return null
                 trimmed
             } else {
+                if (trimmed.contains("://") || trimmed.startsWith('/')) return null
+                val beforeQuery = trimmed.substringBefore('?').substringBefore('#')
+                if (beforeQuery.contains("//")) return null
+                val authority = beforeQuery.substringBefore('/')
+                if (authority.isEmpty() || authority.contains('@')) return null
+                if (SCHEME_PREFIX_PATTERN.containsMatchIn(trimmed) && !authority.startsWith('[')) {
+                    val colonIdx = authority.indexOf(':')
+                    val afterColon = if (colonIdx >= 0) authority.substring(colonIdx + 1) else ""
+                    if (!DIGITS_ONLY_PATTERN.matches(afterColon)) return null
+                }
                 "https://$trimmed"
             }
-            val parsed = withScheme.toHttpUrlOrNull() ?: return DEFAULT_SERVER_URL
-            if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
-                return DEFAULT_SERVER_URL
-            }
+
+            val parsed = candidate.toHttpUrlOrNull() ?: return null
+            if (parsed.scheme != "http" && parsed.scheme != "https") return null
+            if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return null
+            if (!isValidHost(parsed.host, allowSingleLabel = hasHttpScheme)) return null
+
             return parsed.newBuilder()
                 .query(null)
                 .fragment(null)
@@ -455,9 +490,42 @@ class SeraApiClient(
                 .trimEnd('/')
         }
 
+        private fun isValidHost(host: String, allowSingleLabel: Boolean): Boolean {
+            if (host.isEmpty() || host.length > 253) return false
+            if (host.contains(':')) return true
+            if (host.startsWith('.') || host.endsWith('.') || host.contains("..")) return false
+            val labels = host.split('.')
+            if (labels.any { !HOST_LABEL_PATTERN.matches(it) }) return false
+            val lastLabel = labels.last()
+            if (DIGITS_ONLY_PATTERN.matches(lastLabel)) {
+                if (labels.size != 4) return false
+                if (labels.any { (it.toIntOrNull() ?: -1) !in 0..255 }) return false
+                return true
+            }
+            if (!allowSingleLabel && labels.size < 2 && !host.equals("localhost", ignoreCase = true)) {
+                return false
+            }
+            return true
+        }
+
+        private fun requireBaseUrl(baseUrl: String): String {
+            if (baseUrl.isBlank()) return DEFAULT_SERVER_URL
+            return parseBaseUrlOrNull(baseUrl) ?: throw SeraApiException(INVALID_SERVER_URL)
+        }
+
+        fun normalizeBaseUrl(raw: String): String {
+            if (raw.isBlank()) return DEFAULT_SERVER_URL
+            return parseBaseUrlOrNull(raw) ?: DEFAULT_SERVER_URL
+        }
+
         fun resolveApiPath(baseUrl: String, path: String?): String? {
             if (!Formatters.isSafeDownloadPath(path)) return null
-            return "${normalizeBaseUrl(baseUrl)}$path"
+            val resolvedBase = if (baseUrl.isBlank()) {
+                DEFAULT_SERVER_URL
+            } else {
+                parseBaseUrlOrNull(baseUrl) ?: return null
+            }
+            return "$resolvedBase$path"
         }
     }
 }

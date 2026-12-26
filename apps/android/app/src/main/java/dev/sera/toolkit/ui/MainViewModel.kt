@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import dev.sera.toolkit.BuildConfig
 import dev.sera.toolkit.R
 import dev.sera.toolkit.SeraApplication
+import dev.sera.toolkit.data.DEFAULT_SERVER_URL
 import dev.sera.toolkit.data.DownloadTaskRecord
 import dev.sera.toolkit.data.DownloadTaskStatus
 import dev.sera.toolkit.data.SeraApiClient
@@ -144,6 +145,12 @@ sealed interface ConnectionTestState {
         val serviceInfo: ServiceInfo,
     ) : ConnectionTestState
     data class Failure(val error: JobError) : ConnectionTestState
+}
+
+sealed interface ServerUrlResolution {
+    data object BlankDefault : ServerUrlResolution
+    data class Valid(val normalizedUrl: String) : ServerUrlResolution
+    data class Invalid(val error: JobError) : ServerUrlResolution
 }
 
 sealed interface UpdateCheckState {
@@ -606,10 +613,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveServerUrl(rawUrl: String) {
-        viewModelScope.launch {
-            preferences.setServerUrl(rawUrl)
-            _connectionTestState.value = ConnectionTestState.Idle
-            emitSnackbar(app.getString(R.string.settings_saved_url))
+        when (val resolved = resolveServerUrlInput(rawUrl)) {
+            is ServerUrlResolution.BlankDefault -> {
+                viewModelScope.launch {
+                    preferences.resetServerUrl()
+                    _connectionTestState.value = ConnectionTestState.Idle
+                    emitSnackbar(app.getString(R.string.settings_reset_url))
+                }
+            }
+            is ServerUrlResolution.Valid -> {
+                viewModelScope.launch {
+                    preferences.setServerUrl(resolved.normalizedUrl)
+                    _connectionTestState.value = ConnectionTestState.Idle
+                    emitSnackbar(app.getString(R.string.settings_saved_url))
+                }
+            }
+            is ServerUrlResolution.Invalid -> {
+                _connectionTestState.value = ConnectionTestState.Failure(resolved.error)
+            }
         }
     }
 
@@ -622,7 +643,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun testConnection(rawUrl: String) {
-        val target = SeraApiClient.normalizeBaseUrl(rawUrl)
+        val target = when (val resolved = resolveServerUrlInput(rawUrl)) {
+            is ServerUrlResolution.BlankDefault -> DEFAULT_SERVER_URL
+            is ServerUrlResolution.Valid -> resolved.normalizedUrl
+            is ServerUrlResolution.Invalid -> {
+                _connectionTestState.value = ConnectionTestState.Failure(resolved.error)
+                return
+            }
+        }
         viewModelScope.launch {
             _connectionTestState.value = ConnectionTestState.Testing
             try {
@@ -692,5 +720,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun emitSnackbar(message: String, openDownloadsAction: Boolean = false) {
         _snackbarEvents.tryEmit(SnackbarEvent(message, openDownloadsAction))
+    }
+
+    companion object {
+        fun resolveServerUrlInput(rawUrl: String): ServerUrlResolution {
+            if (rawUrl.isBlank()) return ServerUrlResolution.BlankDefault
+            val normalized = SeraApiClient.parseBaseUrlOrNull(rawUrl)
+            return if (normalized != null) {
+                ServerUrlResolution.Valid(normalized)
+            } else {
+                ServerUrlResolution.Invalid(SeraApiClient.INVALID_SERVER_URL)
+            }
+        }
     }
 }
