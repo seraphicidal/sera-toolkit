@@ -837,6 +837,20 @@ export async function resolveEmbeddedMedia(
       const finalUrl = validateEmbedUrl(response.url || validatedUrl, options);
       if (!finalUrl) continue;
 
+      if (
+        options.checkRobots &&
+        (finalUrl.origin !== validatedUrl.origin ||
+          finalUrl.pathname !== validatedUrl.pathname ||
+          finalUrl.search !== validatedUrl.search)
+      ) {
+        try {
+          await options.checkRobots(finalUrl);
+        } catch (error) {
+          if (error instanceof SeraError && error.code === 'CANCELLED') throw error;
+          continue;
+        }
+      }
+
       const finalKey = normalizeVisitedKey(finalUrl);
       if (finalKey !== key) {
         if (visited.has(finalKey)) continue;

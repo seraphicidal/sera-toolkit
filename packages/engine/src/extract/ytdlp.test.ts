@@ -913,4 +913,108 @@ describe('GenericProvider universal extraction waterfall', () => {
       provider.resolve(new URL('https://site.example/true-static-drm'), nothingFoundContext),
     ).rejects.toMatchObject({ code: 'DRM_PROTECTED' });
   });
+
+  it('marks delegated multi-item collections with isCollectionTarget so playlist items stay addressable', async () => {
+    const context: ProviderContext = {
+      config: baseCfg,
+      logger: silentLogger(),
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: '', url: target.toString() });
+        }
+        return Promise.resolve({
+          body: '<html><body><iframe src="https://www.youtube.com/embed/videoseries?list=PL99"></iframe></body></html>',
+          url: target.toString(),
+        });
+      },
+      resolveEmbedded: () =>
+        Promise.resolve({
+          provider: 'youtube',
+          providerLabel: 'YouTube',
+          url: 'https://www.youtube.com/playlist?list=PL99',
+          type: 'collection',
+          title: 'Embedded Playlist',
+          items: [
+            {
+              index: 0,
+              kind: 'video',
+              plans: [
+                {
+                  kind: 'video',
+                  container: 'mp4',
+                  label: '720p',
+                  height: 720,
+                  requiresConversion: false,
+                  recommended: true,
+                  fetch: { via: 'ytdlp', selector: '22' },
+                },
+              ],
+            },
+            {
+              index: 1,
+              kind: 'video',
+              plans: [
+                {
+                  kind: 'video',
+                  container: 'mp4',
+                  label: '720p',
+                  height: 720,
+                  requiresConversion: false,
+                  recommended: true,
+                  fetch: { via: 'ytdlp', selector: '22' },
+                },
+              ],
+            },
+          ],
+        }),
+      probe: () => Promise.reject(new Error('unused')),
+      head: () => Promise.reject(new Error('unused')),
+    };
+
+    const media = await provider.resolve(new URL('https://blog.example/playlist-embed'), context);
+    expect(media.metadata?.isCollectionTarget).toBe(true);
+    expect(media.items[1]?.plans[0]?.fetch).toMatchObject({
+      via: 'ytdlp',
+      target: 'https://www.youtube.com/playlist?list=PL99',
+    });
+  });
+
+  it('validates candidate URLs with validateProviderUrl when context.allowUrl is omitted', async () => {
+    const strictCfg = loadConfig({
+      NODE_ENV: 'test',
+      LOG_LEVEL: 'silent',
+      SERA_ALLOW_PRIVATE_ADDRESSES: 'false',
+      SERA_BLOCKED_HOSTS: 'banned-media.example',
+    });
+
+    const context: ProviderContext = {
+      config: strictCfg,
+      logger: silentLogger(),
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: '', url: target.toString() });
+        }
+        return Promise.resolve({
+          body: [
+            '<html><head><meta property="og:image" content="http://169.254.169.254/latest.jpg"></head><body>',
+            '<video src="http://127.0.0.1/internal.mp4"></video>',
+            '<video src="https://banned-media.example/nope.mp4"></video>',
+            '<video src="https://public-cdn.example/good.mp4"></video>',
+            '</body></html>',
+          ].join(''),
+          url: target.toString(),
+        });
+      },
+      probe: () => Promise.reject(seraError('UNSUPPORTED_SOURCE', { detail: 'no' })),
+      head: () => Promise.reject(new Error('unused')),
+    };
+
+    const media = await provider.resolve(new URL('https://public-site.example/page'), context);
+    expect(media.items).toHaveLength(1);
+    expect(media.items[0]?.plans[0]?.fetch).toMatchObject({
+      via: 'direct',
+      url: 'https://public-cdn.example/good.mp4',
+    });
+    expect(media.thumbnailUrl).toBeUndefined();
+  });
 });

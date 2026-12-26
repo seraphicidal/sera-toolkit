@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../config.js';
+import { seraError } from '../errors.js';
 import { silentLogger } from '../logging.js';
 import * as ytdlpModule from '../extract/ytdlp.js';
 import type { DownloadPlan, ResolvedItem, ResolvedMedia } from '../providers/types.js';
@@ -337,4 +338,199 @@ describe('same-height stream fallback', () => {
     expect(formatsTried[0]).toBe('311+140-13');
     expect(formatsTried[1]).toContain('bestvideo[height=720]');
   }, 60_000);
+});
+
+describe('collection target playlist selection and trim policy errors', () => {
+  it('passes playlistItem for delegated multi-item collections sharing target and suppresses it for distinct per-item targets', async () => {
+    const calls: { url: string; playlistItem?: number }[] = [];
+    vi.spyOn(ytdlpModule, 'download').mockImplementation(async (req) => {
+      calls.push({
+        url: req.url,
+        ...(req.playlistItem !== undefined ? { playlistItem: req.playlistItem } : {}),
+      });
+      await realVideo(req.workdir, 'media.mp4');
+    });
+
+    const delegatedCollection: ResolvedMedia = {
+      provider: 'generic',
+      providerLabel: 'Web page',
+      url: 'https://blog.example/embedded-playlist',
+      type: 'collection',
+      title: 'Embedded Playlist',
+      metadata: { discoveredFrom: 'embed', embeddedProvider: 'youtube', isCollectionTarget: true },
+      items: [
+        {
+          index: 0,
+          kind: 'image',
+          plans: [
+            {
+              kind: 'image',
+              container: 'jpg',
+              label: 'Original',
+              requiresConversion: false,
+              recommended: true,
+              fetch: { via: 'direct', url: 'https://cdn.example/slide1.jpg' },
+            },
+          ],
+        },
+        {
+          index: 1,
+          kind: 'video',
+          plans: [
+            {
+              kind: 'video',
+              container: 'mp4',
+              label: '720p',
+              height: 720,
+              requiresConversion: false,
+              recommended: true,
+              fetch: {
+                via: 'ytdlp',
+                selector: 'best',
+                target: 'https://www.instagram.com/p/CAROUSEL',
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const collectionRunner = new JobRunner({
+      config: { ...config, dataDir },
+      logger: silentLogger(),
+      resolver: {
+        resolveCanonical: () => Promise.resolve(delegatedCollection),
+        dispatcher: undefined,
+      } as never,
+      workspaces,
+    });
+
+    await collectionRunner.run(
+      {
+        jobId: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+        provider: 'generic',
+        url: delegatedCollection.url,
+        selections: [{ itemIndex: 1, planKey: 'video/mp4/720p' }],
+        packaging: 'auto',
+      },
+      () => undefined,
+    );
+
+    const distinctTargetsMedia: ResolvedMedia = {
+      provider: 'generic',
+      providerLabel: 'Web page',
+      url: 'https://blog.example/two-streams',
+      type: 'collection',
+      title: 'Two Streams',
+      items: [
+        {
+          index: 0,
+          kind: 'video',
+          plans: [
+            {
+              kind: 'video',
+              container: 'mp4',
+              label: 'Original',
+              requiresConversion: false,
+              recommended: true,
+              fetch: {
+                via: 'ytdlp',
+                selector: 'best',
+                target: 'https://cdn.example/stream-a.m3u8',
+              },
+            },
+          ],
+        },
+        {
+          index: 1,
+          kind: 'video',
+          plans: [
+            {
+              kind: 'video',
+              container: 'mp4',
+              label: 'Original',
+              requiresConversion: false,
+              recommended: true,
+              fetch: {
+                via: 'ytdlp',
+                selector: 'best',
+                target: 'https://cdn.example/stream-b.m3u8',
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const distinctRunner = new JobRunner({
+      config: { ...config, dataDir },
+      logger: silentLogger(),
+      resolver: {
+        resolveCanonical: () => Promise.resolve(distinctTargetsMedia),
+        dispatcher: undefined,
+      } as never,
+      workspaces,
+    });
+
+    await distinctRunner.run(
+      {
+        jobId: 'ffffffffffffffffffffffffffffffff',
+        provider: 'generic',
+        url: distinctTargetsMedia.url,
+        selections: [{ itemIndex: 1, planKey: 'video/mp4/Original' }],
+        packaging: 'auto',
+      },
+      () => undefined,
+    );
+
+    expect(calls).toEqual([
+      { url: 'https://www.instagram.com/p/CAROUSEL', playlistItem: 2 },
+      { url: 'https://cdn.example/stream-b.m3u8' },
+    ]);
+  }, 60_000);
+
+  it.each([
+    ['TOO_LARGE', '11111111111111111111111111111111'],
+    ['BLOCKED_ADDRESS', '22222222222222222222222222222222'],
+    ['DRM_PROTECTED', '33333333333333333333333333333333'],
+    ['PRIVATE_CONTENT', '44444444444444444444444444444444'],
+    ['LOGIN_REQUIRED', '55555555555555555555555555555555'],
+    ['AGE_RESTRICTED', '66666666666666666666666666666666'],
+    ['GEO_RESTRICTED', '77777777777777777777777777777777'],
+  ] as const)(
+    'rethrows definitive/policy error %s in section-trim catch without falling back to full download',
+    async (code, jobId) => {
+      let downloadCalls = 0;
+      vi.spyOn(ytdlpModule, 'download').mockImplementation(async () => {
+        downloadCalls += 1;
+        throw seraError(code, { detail: `section ${code}` });
+      });
+
+      const runner = new JobRunner({
+        config: { ...config, dataDir },
+        logger: silentLogger(),
+        resolver: {
+          resolveCanonical: () => Promise.resolve(media),
+          dispatcher: undefined,
+        } as never,
+        workspaces,
+      });
+
+      await expect(
+        runner.run(
+          {
+            jobId,
+            provider: 'youtube',
+            url: media.url,
+            selections: [{ itemIndex: 0, planKey: 'video/mp4/1080p' }],
+            packaging: 'auto',
+            trim: { start: 0, end: 5 },
+          },
+          () => undefined,
+        ),
+      ).rejects.toMatchObject({ code });
+
+      expect(downloadCalls).toBe(1);
+    },
+  );
 });

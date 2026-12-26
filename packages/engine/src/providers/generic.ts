@@ -27,6 +27,7 @@ import {
   MEDIA_EXTENSIONS,
   parseUserUrl,
   urlExtension,
+  validateProviderUrl,
   type ProviderUrlValidationOptions,
 } from '../security/url.js';
 import { codecLabel, formatBytes, qualityLabel, truncate } from '../util/format.js';
@@ -274,12 +275,20 @@ export class GenericProvider implements MediaProvider {
     const parsed = parseUserUrl(resolvedUrl, {
       allowPrivateAddresses: context.config.allowPrivateAddresses,
     });
-    if (hostMatchesAny(parsed.url.hostname, context.config.blockedHosts)) {
+    const finalUrl = parsed.url;
+    if (hostMatchesAny(finalUrl.hostname, context.config.blockedHosts)) {
       throw seraError('BLOCKED_ADDRESS', {
-        detail: `redirect to blocked host ${parsed.url.hostname}`,
+        detail: `redirect to blocked host ${finalUrl.hostname}`,
       });
     }
-    return { page: discoverMedia(response.body, parsed.url), finalUrl: parsed.url };
+    if (
+      finalUrl.origin !== url.origin ||
+      finalUrl.pathname !== url.pathname ||
+      finalUrl.search !== url.search
+    ) {
+      await assertRobotsAllows(finalUrl, context);
+    }
+    return { page: discoverMedia(response.body, finalUrl), finalUrl };
   }
 
   private async tryYtdlp(
@@ -614,11 +623,17 @@ export class GenericProvider implements MediaProvider {
     context: ProviderContext,
     fallbackHeaders?: FetchHeaders,
   ): ResolvedMedia {
+    let inheritedCollectionTarget = false;
+    const isMultiItemCollection =
+      embedded.items.length > 1 || embedded.items.some((item) => item.index > 0);
     const items: ResolvedItem[] = embedded.items.map((item) => ({
       ...item,
       plans: item.plans.map((plan) => {
         if (plan.fetch.via === 'ytdlp') {
           const headers = plan.fetch.headers ?? fallbackHeaders;
+          if (!plan.fetch.target && isMultiItemCollection) {
+            inheritedCollectionTarget = true;
+          }
           return {
             ...plan,
             fetch: {
@@ -665,6 +680,7 @@ export class GenericProvider implements MediaProvider {
         ...embedded.metadata,
         discoveredFrom: 'embed',
         embeddedProvider,
+        ...(inheritedCollectionTarget ? { isCollectionTarget: true } : {}),
       },
     };
   }
@@ -1247,6 +1263,9 @@ function getRobotsCache(
 }
 
 export async function assertRobotsAllows(url: URL, context: ProviderContext): Promise<void> {
+  if (context.signal?.aborted) {
+    throw seraError('CANCELLED');
+  }
   const allowPrivateAddresses = context.config.allowPrivateAddresses;
   parseUserUrl(url.toString(), { allowPrivateAddresses });
   if (hostMatchesAny(url.hostname, context.config.blockedHosts)) {
@@ -1266,14 +1285,28 @@ export async function assertRobotsAllows(url: URL, context: ProviderContext): Pr
     try {
       response = await context.fetchText(robotsUrl, 512 * 1024);
     } catch (error) {
-      if (error instanceof SeraError && error.code === 'BLOCKED_ADDRESS') {
+      if (
+        error instanceof SeraError &&
+        (error.code === 'BLOCKED_ADDRESS' || error.code === 'CANCELLED')
+      ) {
         throw error;
       }
-      if (originCache.size >= ROBOTS_CACHE_MAX_ORIGINS) {
-        const oldest = originCache.keys().next().value;
-        if (oldest !== undefined) originCache.delete(oldest);
+      if (context.signal?.aborted) {
+        throw seraError('CANCELLED', { cause: error });
       }
-      originCache.set(url.origin, { rules: null, expiresAt: now + ROBOTS_CACHE_TTL_MS });
+      const isMissingRobots =
+        error instanceof SeraError
+          ? error.code === 'MEDIA_UNAVAILABLE' ||
+            error.code === 'NOT_FOUND' ||
+            (error.code === 'NETWORK_ERROR' && /\b(?:404|410)\b/.test(error.detail ?? ''))
+          : error instanceof Error && /\b(?:404|410)\b/.test(error.message);
+      if (isMissingRobots) {
+        if (originCache.size >= ROBOTS_CACHE_MAX_ORIGINS) {
+          const oldest = originCache.keys().next().value;
+          if (oldest !== undefined) originCache.delete(oldest);
+        }
+        originCache.set(url.origin, { rules: null, expiresAt: now + ROBOTS_CACHE_TTL_MS });
+      }
       return;
     }
 
@@ -1311,11 +1344,7 @@ function validateCandidateUrl(
   context: ProviderContext,
 ): string | undefined {
   if (!rawUrl) return undefined;
-  try {
-    return context.allowUrl ? context.allowUrl(rawUrl).toString() : rawUrl;
-  } catch {
-    return undefined;
-  }
+  return validateProviderUrl(rawUrl, urlValidationOptions(context));
 }
 
 function safeExtension(rawUrl: string): string {

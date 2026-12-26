@@ -751,7 +751,7 @@ export class JobRunner {
       ? await this.deps.resolver.egressProxy(target, config.proxyFor(args.resolved.provider))
       : config.proxyFor(args.resolved.provider);
 
-    const usePlaylistItem = !fetchPlan.target && (args.resolved.items.length > 1 || item.index > 0);
+    const usePlaylistItem = shouldUsePlaylistItem(args.resolved, item, fetchPlan.target);
     const effectiveExtractorArgs = localExtractorArgs(
       args.resolved.provider,
       fetchPlan.extractorArgs,
@@ -916,6 +916,13 @@ export class JobRunner {
     } catch (error) {
       stopWatching();
       if (signal?.aborted) throw error;
+      if (
+        error instanceof SeraError &&
+        (NON_FALLBACK_TRIM_CODES.has(error.code) ||
+          (!stalled.signal.aborted && error.code === 'CANCELLED'))
+      ) {
+        throw error;
+      }
       this.deps.logger.warn(
         {
           jobId: workspace.jobId,
@@ -1054,7 +1061,7 @@ export class JobRunner {
     ) {
       throw seraError('UNSUPPORTED_SOURCE', { detail: 'This URL has been blocked' });
     }
-    const usePlaylistItem = !fetchTarget && (args.resolved.items.length > 1 || args.item.index > 0);
+    const usePlaylistItem = shouldUsePlaylistItem(args.resolved, args.item, fetchTarget);
     const effectiveExtractorArgs = localExtractorArgs(
       args.resolved.provider,
       ytdlpFetch?.via === 'ytdlp' ? ytdlpFetch.extractorArgs : undefined,
@@ -1712,6 +1719,41 @@ const FORMAT_FALLBACK_ANSWERS = new Set([
   'CDN_DOWNLOAD_FAILURE',
   'SOURCE_ERROR',
 ]);
+
+const NON_FALLBACK_TRIM_CODES = new Set([
+  'TOO_LARGE',
+  'BLOCKED_ADDRESS',
+  'DRM_PROTECTED',
+  'PRIVATE_CONTENT',
+  'LOGIN_REQUIRED',
+  'AGE_RESTRICTED',
+  'GEO_RESTRICTED',
+]);
+
+function shouldUsePlaylistItem(
+  resolved: ResolvedMedia,
+  item: ResolvedItem,
+  fetchTarget: string | undefined,
+): boolean {
+  if (resolved.items.length <= 1 && item.index <= 0) return false;
+  if (!fetchTarget || fetchTarget === resolved.url) return true;
+  const distinctTargets = new Set<string>();
+  let itemsWithThisTarget = 0;
+  for (const candidate of resolved.items) {
+    const itemTargets = new Set<string>();
+    for (const candidatePlan of candidate.plans) {
+      if (candidatePlan.fetch.via === 'ytdlp' && candidatePlan.fetch.target) {
+        itemTargets.add(candidatePlan.fetch.target);
+        distinctTargets.add(candidatePlan.fetch.target);
+      }
+    }
+    if (itemTargets.has(fetchTarget)) itemsWithThisTarget += 1;
+  }
+  if (resolved.metadata?.isCollectionTarget === true) {
+    return distinctTargets.size <= 1;
+  }
+  return itemsWithThisTarget > 1 && distinctTargets.size === 1;
+}
 
 function genericFallbackSelector(plan: DownloadPlan): string | undefined {
   if (plan.fetch.via !== 'ytdlp') return undefined;
