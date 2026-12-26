@@ -567,6 +567,12 @@ export interface NodeStatus {
   readonly healthy: boolean;
 }
 
+export interface RemoteResolvedFetchHeaders {
+  readonly referer?: string;
+  readonly origin?: string;
+  readonly userAgent?: string;
+}
+
 export type RemoteResolvedFetchPlan =
   | {
       readonly via: 'ytdlp';
@@ -580,10 +586,12 @@ export type RemoteResolvedFetchPlan =
       readonly extractorArgs?: readonly string[];
       readonly target?: string;
       readonly useExtractors?: string;
+      readonly headers?: RemoteResolvedFetchHeaders;
     }
   | {
       readonly via: 'direct';
       readonly url: string;
+      readonly headers?: RemoteResolvedFetchHeaders;
     };
 
 export type RemoteResolvedConvertSpec =
