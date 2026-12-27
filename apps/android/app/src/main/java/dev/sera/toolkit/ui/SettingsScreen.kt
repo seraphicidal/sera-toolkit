@@ -302,6 +302,7 @@ fun SettingsScreen(
                 MediaKind.AUDIO,
                 MediaKind.IMAGE,
                 MediaKind.GIF,
+                MediaKind.FILE,
             )
             Row(
                 modifier = Modifier

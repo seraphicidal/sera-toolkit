@@ -93,6 +93,7 @@ sealed interface ConnectionTestResult {
 private data class GithubReleaseResponse(
     val tag_name: String = "",
     val draft: Boolean = false,
+    val prerelease: Boolean = false,
     val body: String? = null,
     val assets: List<GithubAsset> = emptyList(),
 )
@@ -136,7 +137,16 @@ class SeraNodeApiClient(
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val octetStreamMediaType = "application/octet-stream".toMediaType()
 
+    private val enforceHttpsForRemoteInterceptor = okhttp3.Interceptor { chain ->
+        val reqUrl = chain.request().url
+        if (reqUrl.scheme.equals("http", ignoreCase = true) && !isLoopbackHost(reqUrl.host)) {
+            throw IOException("CLEARTEXT communication to ${reqUrl.host} not permitted")
+        }
+        chain.proceed(chain.request())
+    }
+
     private val claimClient: OkHttpClient = baseHttpClient.newBuilder()
+        .addInterceptor(enforceHttpsForRemoteInterceptor)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(65, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
@@ -144,6 +154,7 @@ class SeraNodeApiClient(
         .build()
 
     private val apiClient: OkHttpClient = baseHttpClient.newBuilder()
+        .addInterceptor(enforceHttpsForRemoteInterceptor)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
@@ -151,6 +162,7 @@ class SeraNodeApiClient(
         .build()
 
     private val uploadClient: OkHttpClient = baseHttpClient.newBuilder()
+        .addInterceptor(enforceHttpsForRemoteInterceptor)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.MINUTES)
         .writeTimeout(10, TimeUnit.MINUTES)
@@ -159,6 +171,7 @@ class SeraNodeApiClient(
         .build()
 
     private val testClient: OkHttpClient = baseHttpClient.newBuilder()
+        .addInterceptor(enforceHttpsForRemoteInterceptor)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
@@ -705,11 +718,11 @@ class SeraNodeApiClient(
                 runCatching { SeraJson.decodeFromString<GithubReleaseResponse>(raw) }.getOrNull()
             }
         }
-        if (latestRelease != null && !latestRelease.draft) {
+        if (latestRelease != null && !latestRelease.draft && !latestRelease.prerelease) {
             extractAndroidUpdateFromRelease(latestRelease)?.let { return it }
         }
 
-        val listUrl = "${githubApiBaseUrl.trimEnd('/')}/repos/$cleanRepo/releases?per_page=10"
+        val listUrl = "${githubApiBaseUrl.trimEnd('/')}/repos/$cleanRepo/releases?per_page=50"
         val listResponse = awaitCall(
             apiClient.newCall(
                 Request.Builder()
@@ -727,10 +740,15 @@ class SeraNodeApiClient(
             }
         }
         for (release in releases) {
-            if (release.draft) continue
+            if (release.draft || release.prerelease) continue
             extractAndroidUpdateFromRelease(release)?.let { return it }
         }
         return null
+    }
+
+    private fun isAndroidNodeApkName(name: String): Boolean {
+        val lower = name.lowercase()
+        return lower.endsWith(".apk") && (lower.contains("sera-node") || lower.contains("android-node"))
     }
 
     private suspend fun extractAndroidUpdateFromRelease(release: GithubReleaseResponse): AndroidAppUpdateInfo? {
@@ -752,8 +770,11 @@ class SeraNodeApiClient(
                 val apkAsset = (parsed.assetName?.let { target ->
                     release.assets.firstOrNull { it.name == target }
                 }) ?: release.assets.firstOrNull {
-                    it.name.endsWith(".apk", ignoreCase = true) && it.name.contains("arm64", ignoreCase = true)
-                } ?: release.assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
+                    isAndroidNodeApkName(it.name) && it.name.contains("arm64", ignoreCase = true)
+                } ?: release.assets.firstOrNull { isAndroidNodeApkName(it.name) }
+                    ?: release.assets.firstOrNull {
+                        it.name.endsWith(".apk", ignoreCase = true) && it.name.contains("arm64", ignoreCase = true)
+                    } ?: release.assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
                 val resolvedApkUrl = parsed.apkUrl?.takeIf { it.isNotBlank() } ?: apkAsset?.browser_download_url
                 if (!resolvedApkUrl.isNullOrBlank() && isTrustedGithubUrl(resolvedApkUrl)) {
                     return AndroidAppUpdateInfo(
@@ -770,8 +791,8 @@ class SeraNodeApiClient(
         }
 
         val apkAsset = release.assets.firstOrNull {
-            it.name.endsWith(".apk", ignoreCase = true) && it.name.contains("arm64", ignoreCase = true)
-        } ?: release.assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) } ?: return null
+            isAndroidNodeApkName(it.name) && it.name.contains("arm64", ignoreCase = true)
+        } ?: release.assets.firstOrNull { isAndroidNodeApkName(it.name) } ?: return null
         if (!isTrustedGithubUrl(apkAsset.browser_download_url)) return null
 
         val checksumAsset = release.assets.firstOrNull {
@@ -938,6 +959,15 @@ class SeraNodeApiClient(
                 return null
             }
             return clean
+        }
+
+        fun isLoopbackHost(host: String): Boolean {
+            val lower = host.trim().trim('[', ']').lowercase()
+            return lower == "localhost" ||
+                lower == "127.0.0.1" ||
+                lower == "10.0.2.2" ||
+                lower == "::1" ||
+                lower.startsWith("127.")
         }
 
         fun buildEndpointUrl(baseUrl: String, path: String): String {

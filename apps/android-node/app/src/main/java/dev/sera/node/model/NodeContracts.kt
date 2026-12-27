@@ -101,6 +101,7 @@ data class ClaimRequest(
     val appVersion: String? = null,
     val ytdlpVersion: String? = null,
     val ffmpegVersion: String? = null,
+    val platform: String? = null,
 )
 
 @Serializable
@@ -227,6 +228,13 @@ data class AudioExtractSpec(
     val quality: String? = null,
 )
 
+@Serializable
+data class FetchHeaders(
+    val referer: String? = null,
+    val origin: String? = null,
+    val userAgent: String? = null,
+)
+
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 @JsonClassDiscriminator("via")
@@ -241,12 +249,14 @@ sealed class FetchPlan {
         val extractorArgs: List<String>? = null,
         val target: String? = null,
         val useExtractors: String? = null,
+        val headers: FetchHeaders? = null,
     ) : FetchPlan()
 
     @Serializable
     @SerialName("direct")
     data class Direct(
         val url: String,
+        val headers: FetchHeaders? = null,
     ) : FetchPlan()
 }
 

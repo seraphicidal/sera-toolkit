@@ -1,5 +1,7 @@
 package dev.sera.toolkit.model
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -9,7 +11,11 @@ import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.longOrNull
+import kotlin.math.roundToLong
 
 const val SERA_APP_VERSION = "2.0.0"
 
@@ -18,6 +24,26 @@ val SeraJson: Json = Json {
     encodeDefaults = false
     explicitNulls = false
     coerceInputValues = true
+}
+
+object FlexibleLongSerializer : KSerializer<Long> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("dev.sera.toolkit.model.FlexibleLong", PrimitiveKind.LONG)
+
+    override fun serialize(encoder: Encoder, value: Long) {
+        encoder.encodeLong(value)
+    }
+
+    override fun deserialize(decoder: Decoder): Long {
+        if (decoder is JsonDecoder) {
+            val element = decoder.decodeJsonElement() as? JsonPrimitive
+            if (element != null) {
+                element.longOrNull?.let { return it }
+                element.doubleOrNull?.takeIf { it.isFinite() }?.let { return it.roundToLong() }
+            }
+        }
+        return decoder.decodeLong()
+    }
 }
 
 open class FallbackEnumSerializer<T : Enum<T>>(
@@ -243,6 +269,7 @@ data class DownloadOption(
     val audioBitrateKbps: Double? = null,
     val videoCodec: String? = null,
     val audioCodec: String? = null,
+    @Serializable(with = FlexibleLongSerializer::class)
     val filesizeBytes: Long? = null,
     val filesizeIsApproximate: Boolean? = null,
     val requiresConversion: Boolean = false,
@@ -267,6 +294,7 @@ data class MediaItem(
     val height: Int? = null,
     val duration: Double? = null,
     val container: String? = null,
+    @Serializable(with = FlexibleLongSerializer::class)
     val filesizeBytes: Long? = null,
     val isLive: Boolean? = null,
     val subtitles: List<SubtitleTrack>? = null,
@@ -295,7 +323,9 @@ data class MediaInfo(
 @Serializable
 data class JobProgress(
     val percent: Double = 0.0,
+    @Serializable(with = FlexibleLongSerializer::class)
     val bytesDownloaded: Long? = null,
+    @Serializable(with = FlexibleLongSerializer::class)
     val bytesTotal: Long? = null,
     val speedBytesPerSecond: Double? = null,
     val etaSeconds: Double? = null,
@@ -473,6 +503,7 @@ data class ApiErrorBody(
     val error: JobError,
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class LegalReportRequest(
     val targetUrl: String,
@@ -481,6 +512,7 @@ data class LegalReportRequest(
     val notifierName: String,
     val notifierOrganization: String? = null,
     val notifierEmail: String,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
     val goodFaithConfirmed: Boolean = true,
 )
 

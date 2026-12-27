@@ -223,6 +223,24 @@ describe('toUsableFormats', () => {
     ]);
     expect(format).toMatchObject({ hasVideo: true, hasAudio: false });
   });
+
+  it('rounds fractional filesize_approx and dimension numbers to safe integers', () => {
+    const [format] = toUsableFormats([
+      {
+        format_id: 'f1',
+        ext: 'mp4',
+        vcodec: 'avc1.64001f',
+        acodec: 'mp4a.40.2',
+        width: 1280.4,
+        height: 720.6,
+        filesize_approx: 1234567.6,
+      },
+    ]);
+    expect(format?.filesize).toBe(1234568);
+    expect(Number.isInteger(format?.filesize)).toBe(true);
+    expect(format?.width).toBe(1280);
+    expect(format?.height).toBe(721);
+  });
 });
 
 describe('entryFormats', () => {

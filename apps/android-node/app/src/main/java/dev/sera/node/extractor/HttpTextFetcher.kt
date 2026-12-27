@@ -167,7 +167,7 @@ class OkHttpFetcher(
         ) {
             withContext(Dispatchers.IO) {
                 response.use { resp ->
-                    val bodyText = readBoundedText(resp, maxBytes, isCancelled)
+                    val bodyText = readBoundedText(resp, maxBytes, isCancelled, truncateOnLimit = true)
                     HttpTextResponse(
                         body = bodyText,
                         url = url.toString(),
@@ -224,17 +224,50 @@ class OkHttpFetcher(
         allowUrl: (HttpUrl) -> Boolean,
         isCancelled: () -> Boolean,
         onProgress: (DirectDownloadProgress) -> Unit,
+    ): DirectDownloadResult = downloadDirectWithHeaders(
+        url = url,
+        destination = destination,
+        maxBytes = maxBytes,
+        timeoutMs = timeoutMs,
+        headers = emptyMap(),
+        allowPrivateAddresses = allowPrivateAddresses,
+        allowUrl = allowUrl,
+        isCancelled = isCancelled,
+        onProgress = onProgress,
+    )
+
+    override suspend fun downloadDirectWithHeaders(
+        url: String,
+        destination: File,
+        maxBytes: Long,
+        timeoutMs: Long,
+        headers: Map<String, String>,
+        allowPrivateAddresses: Boolean,
+        allowUrl: (HttpUrl) -> Boolean,
+        isCancelled: () -> Boolean,
+        onProgress: (DirectDownloadProgress) -> Unit,
     ): DirectDownloadResult = withContext(Dispatchers.IO) {
         val parsed = url.toHttpUrlOrNull()
             ?: throw seraError(SeraErrorCode.INVALID_URL, detail = "invalid url: $url")
 
+        val mergedHeaders = LinkedHashMap<String, String>()
+        mergedHeaders["Accept-Encoding"] = "identity"
+        var customUa: String? = null
+        for ((k, v) in headers) {
+            if (k.equals("user-agent", ignoreCase = true)) {
+                customUa = v
+            } else {
+                mergedHeaders[k] = v
+            }
+        }
+
         val opened = openWithRedirects(
             initialUrl = parsed,
-            headers = mapOf("Accept-Encoding" to "identity"),
+            headers = mergedHeaders,
             keepCookies = false,
             allowPrivateAddresses = allowPrivateAddresses,
             timeoutMs = timeoutMs,
-            userAgent = dev.sera.node.model.DEFAULT_INSTAGRAM_USER_AGENT,
+            userAgent = customUa ?: dev.sera.node.model.DEFAULT_INSTAGRAM_USER_AGENT,
             allowUrl = allowUrl,
             isCancelled = isCancelled,
         )
@@ -517,10 +550,15 @@ class OkHttpFetcher(
             throw seraError(SeraErrorCode.NETWORK_ERROR, detail = error.message, cause = error)
         }
 
-    private suspend fun readBoundedText(response: Response, maxBytes: Long, isCancelled: () -> Boolean): String {
+    private suspend fun readBoundedText(
+        response: Response,
+        maxBytes: Long,
+        isCancelled: () -> Boolean,
+        truncateOnLimit: Boolean = false,
+    ): String {
         val body = response.body ?: return ""
         val declared = body.contentLength()
-        if (declared > maxBytes) {
+        if (!truncateOnLimit && declared > maxBytes) {
             throw seraError(SeraErrorCode.TOO_LARGE, detail = "content-length $declared > $maxBytes")
         }
         val initialSize = if (declared > 0L) min(declared, min(maxBytes, 65_536L)).toInt() else 8192
@@ -532,10 +570,18 @@ class OkHttpFetcher(
                 if (isCancelled() || !currentCoroutineContext().isActive) throw seraError(SeraErrorCode.CANCELLED)
                 val read = stream.read(buf)
                 if (read < 0) break
-                total += read
-                if (total > maxBytes) {
+                val nextTotal = total + read
+                if (nextTotal > maxBytes) {
+                    if (truncateOnLimit) {
+                        val remaining = (maxBytes - total).toInt()
+                        if (remaining > 0) {
+                            out.write(buf, 0, remaining)
+                        }
+                        break
+                    }
                     throw seraError(SeraErrorCode.TOO_LARGE, detail = "body exceeded $maxBytes bytes")
                 }
+                total = nextTotal
                 out.write(buf, 0, read)
             }
         }

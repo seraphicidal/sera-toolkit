@@ -797,19 +797,40 @@ class SeraNodeTaskRunner(
                 } else {
                     null
                 }
+                val directHeaders = buildMap<String, String> {
+                    plan.fetch.headers?.referer?.takeIf { it.isNotBlank() }?.let { put("Referer", it) }
+                    plan.fetch.headers?.origin?.takeIf { it.isNotBlank() }?.let { put("Origin", it) }
+                    plan.fetch.headers?.userAgent?.takeIf { it.isNotBlank() }?.let { put("User-Agent", it) }
+                }
                 try {
-                    httpFetcher.downloadDirect(
-                        url = plan.fetch.url,
-                        destination = destination,
-                        maxBytes = config.maxFilesizeBytes,
-                        timeoutMs = timeoutMs,
-                        allowPrivateAddresses = config.allowPrivateAddresses,
-                        allowUrl = { candidate ->
-                            allowedHosts == null || hostMatchesAny(candidate.host, allowedHosts)
-                        },
-                        isCancelled = isCancelled,
-                        onProgress = { progress -> resultRef.set(progress) },
-                    )
+                    if (directHeaders.isEmpty()) {
+                        httpFetcher.downloadDirect(
+                            url = plan.fetch.url,
+                            destination = destination,
+                            maxBytes = config.maxFilesizeBytes,
+                            timeoutMs = timeoutMs,
+                            allowPrivateAddresses = config.allowPrivateAddresses,
+                            allowUrl = { candidate ->
+                                allowedHosts == null || hostMatchesAny(candidate.host, allowedHosts)
+                            },
+                            isCancelled = isCancelled,
+                            onProgress = { progress -> resultRef.set(progress) },
+                        )
+                    } else {
+                        httpFetcher.downloadDirectWithHeaders(
+                            url = plan.fetch.url,
+                            destination = destination,
+                            maxBytes = config.maxFilesizeBytes,
+                            timeoutMs = timeoutMs,
+                            headers = directHeaders,
+                            allowPrivateAddresses = config.allowPrivateAddresses,
+                            allowUrl = { candidate ->
+                                allowedHosts == null || hostMatchesAny(candidate.host, allowedHosts)
+                            },
+                            isCancelled = isCancelled,
+                            onProgress = { progress -> resultRef.set(progress) },
+                        )
+                    }
                 } finally {
                     pumpJob.cancel()
                 }
@@ -903,6 +924,7 @@ class SeraNodeTaskRunner(
                             extraArgs = youtubeExtra,
                             remoteComponents = youtubeRemoteComponents,
                             useExtractors = fetchPlan.useExtractors,
+                            headers = fetchPlan.headers,
                             mergeContainer = fetchPlan.merge,
                             remuxContainer = fetchPlan.remux,
                             audioFormat = fetchPlan.audio?.format,
@@ -1630,6 +1652,27 @@ private fun shortHash(value: String): String {
     return digest.take(8).joinToString("") { "%02x".format(it) }
 }
 
+private val SAFE_USER_AGENT = Regex("""^[\x20-\x7e]{1,512}$""")
+
+private fun sanitizeFetchHeaders(
+    headers: dev.sera.node.model.FetchHeaders?,
+    allowPrivateAddresses: Boolean,
+): dev.sera.node.model.FetchHeaders? {
+    if (headers == null) return null
+    val referer = validateProviderUrl(headers.referer, allowPrivateAddresses = allowPrivateAddresses)
+    val origin = validateProviderUrl(headers.origin, allowPrivateAddresses = allowPrivateAddresses)
+        ?.takeIf { it.length <= 512 }
+    val userAgent = headers.userAgent?.trim()?.takeIf {
+        it.isNotEmpty() && !it.startsWith("-") && SAFE_USER_AGENT.matches(it)
+    }
+    if (referer == null && origin == null && userAgent == null) return null
+    return dev.sera.node.model.FetchHeaders(
+        referer = referer,
+        origin = origin,
+        userAgent = userAgent,
+    )
+}
+
 fun sanitizeResolvedMedia(
     media: ResolvedMedia,
     allowPrivateAddresses: Boolean = false,
@@ -1671,6 +1714,7 @@ fun sanitizeResolvedMedia(
                     } else {
                         null
                     }
+                    val safeHeaders = sanitizeFetchHeaders(fetch.headers, allowPrivateAddresses)
                     fetch.copy(
                         selector = cleanSelector,
                         extractorArgs = fetch.extractorArgs
@@ -1680,6 +1724,7 @@ fun sanitizeResolvedMedia(
                             ?.ifEmpty { null },
                         target = cleanTarget,
                         useExtractors = fetch.useExtractors?.trim()?.takeIf { SAFE_WIRE_USE_EXTRACTORS.matches(it) },
+                        headers = safeHeaders,
                     )
                 }
                 is FetchPlan.Direct -> {
@@ -1687,7 +1732,10 @@ fun sanitizeResolvedMedia(
                         fetch.url,
                         allowPrivateAddresses = allowPrivateAddresses,
                     ) ?: return@mapNotNull null
-                    fetch.copy(url = safeDirectUrl)
+                    fetch.copy(
+                        url = safeDirectUrl,
+                        headers = sanitizeFetchHeaders(fetch.headers, allowPrivateAddresses),
+                    )
                 }
             }
             plan.copy(

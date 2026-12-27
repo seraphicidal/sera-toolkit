@@ -111,7 +111,14 @@ fun HomeScreen(
             ) {
                 OutlinedTextField(
                     value = state.urlInput,
-                    onValueChange = onUrlChange,
+                    onValueChange = { raw ->
+                        val normalized = if ('\n' in raw || '\r' in raw) {
+                            raw.replace(Regex("[\\r\\n]+"), " ")
+                        } else {
+                            raw
+                        }
+                        onUrlChange(normalized)
+                    },
                     singleLine = true,
                     enabled = !state.analyzing,
                     label = { Text(text = stringResource(R.string.home_url_label)) },

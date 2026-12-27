@@ -159,6 +159,8 @@ export function toUsableFormats(formats: readonly YtdlpFormat[] | undefined): Us
 
     const exact = num(format.filesize);
     const approx = num(format.filesize_approx);
+    const rawFilesize = exact ?? approx;
+    const filesize = rawFilesize !== undefined ? Math.round(rawFilesize) : undefined;
     const languagePreference = num(format.language_preference);
 
     const usable: UsableFormat = {
@@ -167,13 +169,13 @@ export function toUsableFormats(formats: readonly YtdlpFormat[] | undefined): Us
       protocol,
       ...(vcodec ? { vcodec } : {}),
       ...(acodec ? { acodec } : {}),
-      ...(num(format.width) ? { width: num(format.width)! } : {}),
-      ...(num(format.height) ? { height: num(format.height)! } : {}),
+      ...(num(format.width) ? { width: Math.round(num(format.width)!) } : {}),
+      ...(num(format.height) ? { height: Math.round(num(format.height)!) } : {}),
       ...(num(format.fps) ? { fps: Math.round(num(format.fps)!) } : {}),
       ...(num(format.tbr) ? { tbr: num(format.tbr)! } : {}),
       ...(num(format.abr) ? { abr: num(format.abr)! } : {}),
       ...(num(format.asr) ? { asr: num(format.asr)! } : {}),
-      ...((exact ?? approx) ? { filesize: exact ?? approx! } : {}),
+      ...(filesize !== undefined ? { filesize } : {}),
       filesizeIsApproximate: exact === undefined,
       hasVideo,
       hasAudio,
@@ -196,7 +198,7 @@ export function toUsableFormats(formats: readonly YtdlpFormat[] | undefined): Us
 }
 
 export function estimateSize(format: UsableFormat, durationSeconds?: number): number | undefined {
-  if (format.filesize) return format.filesize;
+  if (format.filesize) return Math.round(format.filesize);
   const bitrate = format.tbr ?? format.abr;
   if (!bitrate || !durationSeconds) return undefined;
   return Math.round((bitrate * 1000 * durationSeconds) / 8);

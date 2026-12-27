@@ -31,6 +31,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
+
+sealed interface PendingShareAction {
+    data class Quick(val urls: List<String>) : PendingShareAction
+    data class Multiple(val urls: List<String>, val preferredKind: MediaKind?) : PendingShareAction
+    data class Single(val state: ShareUiState.SingleReady) : PendingShareAction
+}
 
 sealed interface ShareUiState {
     data object Initializing : ShareUiState
@@ -99,6 +106,12 @@ class ShareViewModel internal constructor(
         markNotificationsPromptedAction = { app.preferences.setNotificationsPrompted(true) },
     )
 
+    val loadedSettings: StateFlow<UserSettings?> = settingsFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = null,
+    )
+
     val settings: StateFlow<UserSettings> = settingsFlow.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
@@ -110,8 +123,36 @@ class ShareViewModel internal constructor(
 
     private var serviceInfo: ServiceInfo? = null
     private var resolveJob: Job? = null
+    private var initialIntentHandled = false
+    private var pendingAction: PendingShareAction? = null
+    private val submitting = AtomicBoolean(false)
+
+    fun handleInitialTexts(texts: List<String?>) {
+        if (initialIntentHandled) return
+        initialIntentHandled = true
+        handleIncomingTexts(texts)
+    }
+
+    fun setPendingAction(action: PendingShareAction?) {
+        pendingAction = action
+    }
+
+    fun consumePendingAction(): PendingShareAction? {
+        val current = pendingAction
+        pendingAction = null
+        return current
+    }
+
+    fun tryBeginSubmit(): Boolean = submitting.compareAndSet(false, true)
+
+    fun resetSubmit() {
+        submitting.set(false)
+    }
 
     fun handleIncomingTexts(texts: List<String?>) {
+        initialIntentHandled = true
+        submitting.set(false)
+        pendingAction = null
         resolveJob?.cancel()
         resolveJob = viewModelScope.launch {
             val currentSettings = loadCurrentSettings()
@@ -293,7 +334,7 @@ class ShareViewModel internal constructor(
         downloadCoordinator.enqueueQuickUrls(
             urls = urls,
             preferredKind = currentSettings.preferredKind,
-            maxItemsPerJob = serviceInfo?.limits?.maxItemsPerJob,
+            maxItemsPerJob = serviceInfo?.limits?.maxItemsPerJob ?: MAX_SELECTED_ITEMS,
         )
     }
 
@@ -301,7 +342,7 @@ class ShareViewModel internal constructor(
         downloadCoordinator.enqueueQuickUrls(
             urls = urls,
             preferredKind = kind,
-            maxItemsPerJob = serviceInfo?.limits?.maxItemsPerJob,
+            maxItemsPerJob = serviceInfo?.limits?.maxItemsPerJob ?: MAX_SELECTED_ITEMS,
         )
     }
 
@@ -322,7 +363,7 @@ class ShareViewModel internal constructor(
             filename = null,
             trim = null,
             subtitles = null,
-            maxItemsPerJob = serviceInfo?.limits?.maxItemsPerJob,
+            maxItemsPerJob = serviceInfo?.limits?.maxItemsPerJob ?: MAX_SELECTED_ITEMS,
         )
         return true
     }

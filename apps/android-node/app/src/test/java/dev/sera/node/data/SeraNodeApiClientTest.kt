@@ -538,4 +538,64 @@ class SeraNodeApiClientTest {
         assertFalse(customClient.isTrustedGithubUrl("https://other.ghe.example.org/app.apk"))
         assertFalse(customClient.isTrustedGithubUrl("http://ghe.example.org/app.apk"))
     }
+
+    @Test
+    fun githubLookupSkipsPrereleasesAndNonNodePhoneApks() = runTest {
+        val phoneSha = "1".repeat(64)
+        val nodeSha = "2".repeat(64)
+        val phoneLatest = """
+            {
+              "tag_name": "android-v2.0.0+10",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                { "name": "sera-toolkit-2.0.0-universal.apk", "browser_download_url": "$baseUrl/phone.apk" },
+                { "name": "SHA2-256SUMS", "browser_download_url": "$baseUrl/phone.sha256" }
+              ]
+            }
+        """.trimIndent()
+        val releaseList = """
+            [
+              $phoneLatest,
+              {
+                "tag_name": "android-node-v1.9.0-rc1+40",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                  { "name": "sera-node-1.9.0-rc1-arm64-v8a.apk", "browser_download_url": "$baseUrl/rc.apk" },
+                  { "name": "SHA2-256SUMS", "browser_download_url": "$baseUrl/rc.sha256" }
+                ]
+              },
+              {
+                "tag_name": "android-node-v1.8.5+39",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                  { "name": "sera-node-1.8.5-arm64-v8a.apk", "browser_download_url": "$baseUrl/node.apk" },
+                  { "name": "SHA2-256SUMS", "browser_download_url": "$baseUrl/node.sha256" }
+                ]
+              }
+            ]
+        """.trimIndent()
+        server.enqueue(MockResponse().setResponseCode(200).setBody(phoneLatest))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(releaseList))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("$nodeSha  sera-node-1.8.5-arm64-v8a.apk\n"))
+
+        val update = client.fetchGithubLatestAndroidUpdate("seraphicidal/sera-toolkit")
+        assertEquals(39, update?.versionCode)
+        assertEquals("1.8.5", update?.versionName)
+        assertEquals(nodeSha, update?.sha256)
+        assertFalse(phoneSha == update?.sha256)
+    }
+
+    @Test
+    fun blocksRemoteCleartextApiUrlWhileAllowingLoopback() = runTest {
+        val result = client.testConnection("http://remote.example.com", "tok")
+        assertTrue(result is ConnectionTestResult.Failure)
+        assertTrue((result as ConnectionTestResult.Failure).message.contains("Cleartext HTTP blocked"))
+        assertTrue(SeraNodeApiClient.isLoopbackHost("127.0.0.1"))
+        assertTrue(SeraNodeApiClient.isLoopbackHost("localhost"))
+        assertTrue(SeraNodeApiClient.isLoopbackHost("10.0.2.2"))
+        assertFalse(SeraNodeApiClient.isLoopbackHost("remote.example.com"))
+    }
 }

@@ -52,10 +52,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,8 +64,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.sera.toolkit.data.DeviceDownloadManager
 import dev.sera.toolkit.domain.Formatters
+import dev.sera.toolkit.domain.ShareUrlParser
 import dev.sera.toolkit.domain.TrimSummary
 import dev.sera.toolkit.model.MediaKind
+import dev.sera.toolkit.ui.PendingShareAction
 import dev.sera.toolkit.ui.ShareUiState
 import dev.sera.toolkit.ui.ShareViewModel
 import dev.sera.toolkit.ui.components.CollectionItemPicker
@@ -89,9 +89,10 @@ class ShareActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        viewModel.handleIncomingTexts(extractIntentTexts(intent))
+        viewModel.handleInitialTexts(extractIntentTexts(intent))
 
         setContent {
+            val loadedSettings by viewModel.loadedSettings.collectAsStateWithLifecycle()
             val settings by viewModel.settings.collectAsStateWithLifecycle()
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
             val useDark = isSeraDarkTheme(settings.themePreference)
@@ -112,7 +113,8 @@ class ShareActivity : ComponentActivity() {
             SeraTheme(preference = settings.themePreference) {
                 ShareSheetHost(
                     uiState = uiState,
-                    notificationsPrompted = settings.notificationsPrompted,
+                    settingsLoaded = loadedSettings != null,
+                    notificationsPrompted = loadedSettings?.notificationsPrompted ?: true,
                     onMarkNotificationsPrompted = viewModel::markNotificationsPrompted,
                     viewModel = viewModel,
                     onFinish = { finish() },
@@ -148,7 +150,7 @@ class ShareActivity : ComponentActivity() {
                 for (index in 0 until clip.itemCount) {
                     val item = clip.getItemAt(index)
                     item.text?.let { texts.add(it.toString()) }
-                    item.htmlText?.let { texts.add(it) }
+                    item.htmlText?.let { texts.add(ShareUrlParser.unescapeHtml(it)) }
                     item.uri?.toString()?.takeIf { it.startsWith("http", ignoreCase = true) }?.let {
                         texts.add(it)
                     }
@@ -162,6 +164,7 @@ class ShareActivity : ComponentActivity() {
 @Composable
 private fun ShareSheetHost(
     uiState: ShareUiState,
+    settingsLoaded: Boolean,
     notificationsPrompted: Boolean,
     onMarkNotificationsPrompted: () -> Unit,
     viewModel: ShareViewModel,
@@ -170,17 +173,61 @@ private fun ShareSheetHost(
     val context = LocalContext.current
     val palette = LocalSeraPalette.current
     val scope = rememberCoroutineScope()
-    var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    fun executeAction(action: PendingShareAction) {
+        if (!viewModel.tryBeginSubmit()) return
+        scope.launch {
+            try {
+                when (action) {
+                    is PendingShareAction.Quick -> {
+                        viewModel.enqueueQuick(action.urls)
+                        val toastText = if (action.urls.size > 1) {
+                            context.getString(R.string.share_quick_toast_multiple, action.urls.size)
+                        } else {
+                            context.getString(R.string.share_quick_toast_single)
+                        }
+                        Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
+                        onFinish()
+                    }
+                    is PendingShareAction.Multiple -> {
+                        viewModel.enqueueMultiple(action.urls, action.preferredKind)
+                        Toast.makeText(
+                            context,
+                            context.getString(R.string.share_quick_toast_multiple, action.urls.size),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                        onFinish()
+                    }
+                    is PendingShareAction.Single -> {
+                        val queued = viewModel.enqueueSingleReady(action.state)
+                        if (queued) {
+                            Toast.makeText(
+                                context,
+                                context.getString(R.string.share_started_toast),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            onFinish()
+                        } else {
+                            viewModel.resetSubmit()
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                viewModel.resetSubmit()
+            }
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) {
-        val action = pendingAction
-        pendingAction = null
-        action?.invoke()
+        val action = viewModel.consumePendingAction()
+        if (action != null) {
+            executeAction(action)
+        }
     }
 
-    fun runWithPermissions(action: () -> Unit) {
+    fun runWithPermissions(action: PendingShareAction) {
         val needed = buildList {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 !notificationsPrompted &&
@@ -193,31 +240,19 @@ private fun ShareSheetHost(
             }
         }
         if (needed.isEmpty()) {
-            action()
+            executeAction(action)
         } else {
             if (Manifest.permission.POST_NOTIFICATIONS in needed) {
                 onMarkNotificationsPrompted()
             }
-            pendingAction = action
+            viewModel.setPendingAction(action)
             permissionLauncher.launch(needed.toTypedArray())
         }
     }
 
-    LaunchedEffect(uiState) {
-        if (uiState is ShareUiState.QuickPending) {
-            val urls = uiState.urls
-            runWithPermissions {
-                scope.launch {
-                    viewModel.enqueueQuick(urls)
-                    val toastText = if (urls.size > 1) {
-                        context.getString(R.string.share_quick_toast_multiple, urls.size)
-                    } else {
-                        context.getString(R.string.share_quick_toast_single)
-                    }
-                    Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
-                    onFinish()
-                }
-            }
+    LaunchedEffect(uiState, settingsLoaded) {
+        if (settingsLoaded && uiState is ShareUiState.QuickPending) {
+            runWithPermissions(PendingShareAction.Quick(uiState.urls))
         }
     }
 
@@ -365,17 +400,7 @@ private fun ShareSheetHost(
                             }
                             Button(
                                 onClick = {
-                                    runWithPermissions {
-                                        scope.launch {
-                                            viewModel.enqueueMultiple(uiState.urls, uiState.preferredKind)
-                                            Toast.makeText(
-                                                context,
-                                                context.getString(R.string.share_quick_toast_multiple, uiState.urls.size),
-                                                Toast.LENGTH_SHORT,
-                                            ).show()
-                                            onFinish()
-                                        }
-                                    }
+                                    runWithPermissions(PendingShareAction.Multiple(uiState.urls, uiState.preferredKind))
                                 },
                                 shape = RoundedCornerShape(12.dp),
                                 colors = ButtonDefaults.buttonColors(
@@ -474,19 +499,7 @@ private fun ShareSheetHost(
                                 trimSummary = TrimSummary.None,
                                 subtitlesRequest = null,
                                 onClick = {
-                                    runWithPermissions {
-                                        scope.launch {
-                                            val queued = viewModel.enqueueSingleReady(uiState)
-                                            if (queued) {
-                                                Toast.makeText(
-                                                    context,
-                                                    context.getString(R.string.share_started_toast),
-                                                    Toast.LENGTH_SHORT,
-                                                ).show()
-                                                onFinish()
-                                            }
-                                        }
-                                    }
+                                    runWithPermissions(PendingShareAction.Single(uiState))
                                 },
                             )
                         }

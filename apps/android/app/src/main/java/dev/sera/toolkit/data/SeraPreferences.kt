@@ -2,9 +2,11 @@ package dev.sera.toolkit.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dev.sera.toolkit.BuildConfig
@@ -39,7 +41,10 @@ data class UserSettings(
     val notificationsPrompted: Boolean = false,
 )
 
-private val Context.seraDataStore: DataStore<Preferences> by preferencesDataStore(name = "sera_prefs")
+private val Context.seraDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "sera_prefs",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+)
 
 val DEFAULT_SERVER_URL: String
     get() = BuildConfig.DEFAULT_SERVER_URL

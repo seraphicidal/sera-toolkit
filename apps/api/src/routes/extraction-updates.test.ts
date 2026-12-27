@@ -232,7 +232,7 @@ describe('extraction update endpoints', () => {
         typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       calls.push(url);
 
-      if (url === 'https://api.github.com/repos/seraphicidal/sera-toolkit/releases?per_page=10') {
+      if (url === 'https://api.github.com/repos/seraphicidal/sera-toolkit/releases?per_page=50') {
         return new Response(
           JSON.stringify([
             {
@@ -563,7 +563,7 @@ describe('extraction update endpoints', () => {
     const mockFetch: typeof globalThis.fetch = async (input) => {
       const url =
         typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes('/releases?per_page=10')) {
+      if (url.includes('/releases?per_page=50')) {
         return new Response(
           JSON.stringify([
             {
@@ -756,5 +756,101 @@ describe('extraction update endpoints', () => {
     expect(validRes.json<NodeUpdateManifest>().providerConfig.youtube.potProviderUrl).toBe(
       'https://override-pot.example.com',
     );
+  });
+
+  it('skips prerelease and non-node phone app APKs during GitHub Android Node lookup', async () => {
+    const phoneSha = '1'.repeat(64);
+    const nodeSha = '2'.repeat(64);
+    const mockFetch: typeof globalThis.fetch = async (input) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/releases?per_page=50')) {
+        return new Response(
+          JSON.stringify([
+            {
+              tag_name: 'android-v2.0.0+10',
+              draft: false,
+              prerelease: false,
+              assets: [
+                {
+                  name: 'sera-toolkit-2.0.0-universal.apk',
+                  browser_download_url:
+                    'https://github.com/seraphicidal/sera-toolkit/releases/download/android-v2.0.0+10/sera-toolkit-2.0.0-universal.apk',
+                },
+                {
+                  name: 'SHA2-256SUMS',
+                  browser_download_url:
+                    'https://github.com/seraphicidal/sera-toolkit/releases/download/android-v2.0.0+10/SHA2-256SUMS',
+                },
+              ],
+            },
+            {
+              tag_name: 'android-node-v1.9.0-rc1+40',
+              draft: false,
+              prerelease: true,
+              assets: [
+                {
+                  name: 'sera-node-1.9.0-rc1-arm64-v8a.apk',
+                  browser_download_url:
+                    'https://github.com/seraphicidal/sera-toolkit/releases/download/android-node-v1.9.0-rc1+40/sera-node-1.9.0-rc1-arm64-v8a.apk',
+                },
+                {
+                  name: 'SHA2-256SUMS',
+                  browser_download_url:
+                    'https://github.com/seraphicidal/sera-toolkit/releases/download/android-node-v1.9.0-rc1+40/SHA2-256SUMS',
+                },
+              ],
+            },
+            {
+              tag_name: 'android-node-v1.8.5+39',
+              draft: false,
+              prerelease: false,
+              assets: [
+                {
+                  name: 'sera-node-1.8.5-arm64-v8a.apk',
+                  browser_download_url:
+                    'https://github.com/seraphicidal/sera-toolkit/releases/download/android-node-v1.8.5+39/sera-node-1.8.5-arm64-v8a.apk',
+                },
+                {
+                  name: 'SHA2-256SUMS',
+                  browser_download_url:
+                    'https://github.com/seraphicidal/sera-toolkit/releases/download/android-node-v1.8.5+39/SHA2-256SUMS',
+                },
+              ],
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url.includes('android-v2.0.0+10/SHA2-256SUMS')) {
+        return new Response(`${phoneSha}  sera-toolkit-2.0.0-universal.apk\n`, { status: 200 });
+      }
+      if (url.includes('android-node-v1.8.5+39/SHA2-256SUMS')) {
+        return new Response(`${nodeSha}  sera-node-1.8.5-arm64-v8a.apk\n`, { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const { app, engine, dataDir } = await createUpdatesApp(
+      {},
+      { fetch: mockFetch, enableRemoteLookup: true },
+    );
+    cleanups.push(async () => {
+      await app.close();
+      await engine.close();
+      await rm(dataDir, { recursive: true, force: true });
+    });
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/internal/extraction/updates/manifest?refresh=1',
+      headers: { authorization: `Bearer ${NODE_TOKEN}` },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json<NodeUpdateManifest>().androidNodeApp).toMatchObject({
+      versionCode: 39,
+      versionName: '1.8.5',
+      sha256: nodeSha,
+    });
   });
 });

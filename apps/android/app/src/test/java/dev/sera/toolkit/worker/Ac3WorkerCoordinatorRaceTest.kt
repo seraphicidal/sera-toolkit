@@ -323,6 +323,72 @@ class Ac3WorkerCoordinatorRaceTest {
         assertEquals(DownloadTaskStatus.QUEUED, stored?.status)
     }
 
+    @Test(timeout = 10_000)
+    fun retryTaskIgnoresRunningAndQueuedTasksAndRequeuesFailed() = runBlocking {
+        val running = sampleTask("task-running").copy(status = DownloadTaskStatus.RUNNING)
+        val failed = sampleTask("task-failed").copy(status = DownloadTaskStatus.FAILED)
+        val store = InMemoryDownloadTaskStore(
+            initialSettings = UserSettings(serverUrl = baseUrl),
+            initialTasks = listOf(running, failed),
+        )
+        val client = SeraApiClient(sleeper = {}, streamGraceMs = 200L, pollIntervalMs = 10L)
+        val scheduleCalls = AtomicInteger(0)
+        val coordinator = DownloadCoordinator(
+            taskStore = store,
+            apiClient = client,
+            scheduleWorkerAction = { _, _ -> scheduleCalls.incrementAndGet() },
+            cancelWorkAction = {},
+        )
+
+        coordinator.retryTask(running.id)
+        assertEquals(0, scheduleCalls.get())
+        assertEquals(DownloadTaskStatus.RUNNING, store.snapshotTasks().first { it.id == running.id }.status)
+
+        coordinator.retryTask(failed.id)
+        assertEquals(1, scheduleCalls.get())
+        assertEquals(DownloadTaskStatus.QUEUED, store.snapshotTasks().first { it.id == failed.id }.status)
+    }
+
+    @Test(timeout = 10_000)
+    fun workerStopsClaimingQueuedTasksWhenWifiOnlyEnabledOnMeteredNetwork() = runBlocking {
+        val queued = sampleTask("task-metered-stop")
+        val store = InMemoryDownloadTaskStore(
+            initialSettings = UserSettings(serverUrl = baseUrl, wifiOnly = true),
+            initialTasks = listOf(queued),
+        )
+        val client = SeraApiClient(sleeper = {}, streamGraceMs = 200L, pollIntervalMs = 10L)
+        val rescheduledWifiOnly = AtomicBoolean(false)
+        val coordinator = DownloadCoordinator(
+            taskStore = store,
+            apiClient = client,
+            scheduleWorkerAction = { wifiOnly, replace ->
+                if (wifiOnly && replace) rescheduledWifiOnly.set(true)
+            },
+            cancelWorkAction = {},
+        )
+        val pipeline = DownloadPipeline(
+            apiClient = client,
+            fileSaver = DeviceFileSaver { _, _, filename, mimeType, _, _ ->
+                SavedMediaFile("content://downloads/1", filename, mimeType, 1024L)
+            },
+        )
+
+        val result = DownloadWorker.runDownloadQueue(
+            taskStore = store,
+            coordinator = coordinator,
+            pipeline = pipeline,
+            isNetworkMetered = { true },
+            onSetForeground = { _, _, _, _, _ -> },
+            onPostCompletion = { _, _, _, _, _ -> },
+            onPostFailure = { _, _, _, _ -> },
+        )
+
+        assertEquals(ListenableWorker.Result.success(), result)
+        assertTrue(rescheduledWifiOnly.get())
+        assertEquals(DownloadTaskStatus.QUEUED, store.snapshotTasks().single().status)
+        assertEquals(0, server.requestCount)
+    }
+
     private fun sampleTask(id: String): DownloadTaskRecord {
         return DownloadTaskRecord(
             id = id,

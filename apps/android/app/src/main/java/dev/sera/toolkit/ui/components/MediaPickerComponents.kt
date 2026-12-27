@@ -380,7 +380,11 @@ fun QualityOptionList(
                     null
                 }
             }
-            val sizeBytes = aggregated?.totalBytes ?: option?.filesizeBytes
+            val sizeBytes = if (effectiveIds.size > 1) {
+                aggregated?.totalBytes
+            } else {
+                option?.filesizeBytes
+            }
             val approximate = aggregated?.anyApproximate ?: (option?.filesizeIsApproximate == true)
             val badges = remember(option) { option?.let { Formatters.optionBadges(it) }.orEmpty() }
             val isSelected = candidate == activeLabel

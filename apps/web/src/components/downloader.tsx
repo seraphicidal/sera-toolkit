@@ -669,6 +669,16 @@ export function Downloader({
         },
       });
     }
+    if (!importMode && error.code === 'EXPIRED' && info) {
+      actions.push({
+        label: 'Refresh formats',
+        primary: !error.retryable,
+        onClick: () => {
+          setError(undefined);
+          void analyze(info.url, batchQueue.length > 1 ? batchIndex : undefined);
+        },
+      });
+    }
     if (!importMode && error.code === 'PROVIDER_AUTH_REQUIRED') {
       actions.push({
         label: 'Download from your browser',
@@ -682,7 +692,9 @@ export function Downloader({
         onClick: handleNextInBatch,
       });
     }
-    if (info) actions.push({ label: 'Change format', onClick: () => setError(undefined) });
+    if (info && error.code !== 'EXPIRED') {
+      actions.push({ label: 'Change format', onClick: () => setError(undefined) });
+    }
     actions.push({ label: info ? 'Start over' : 'Clear', onClick: clearAll });
     return actions;
   }, [

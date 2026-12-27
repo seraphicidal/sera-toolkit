@@ -2,6 +2,7 @@ package dev.sera.toolkit.worker
 
 import android.content.Context
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
 import android.os.Build
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
@@ -60,10 +61,12 @@ class DownloadWorker(
             },
         )
 
+        val connectivityManager = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         return runDownloadQueue(
             taskStore = PreferencesDownloadTaskStore(preferences),
             coordinator = coordinator,
             pipeline = pipeline,
+            isNetworkMetered = { connectivityManager?.isActiveNetworkMetered == true },
             onSetForeground = { taskId, title, statusText, percent, indeterminate ->
                 setForeground(
                     buildForegroundInfo(
@@ -130,6 +133,7 @@ class DownloadWorker(
             taskStore: DownloadTaskStore,
             coordinator: DownloadCoordinator,
             pipeline: DownloadPipeline,
+            isNetworkMetered: () -> Boolean = { false },
             onSetForeground: suspend (
                 taskId: String,
                 title: String,
@@ -162,6 +166,16 @@ class DownloadWorker(
             }
 
             while (true) {
+                val currentSettings = taskStore.currentSettings()
+                if (currentSettings.wifiOnly && isNetworkMetered()) {
+                    val hasQueued = taskStore.currentDownloadTasks().any {
+                        it.status == DownloadTaskStatus.QUEUED && !coordinator.isTaskCancelledByUser(it.id)
+                    }
+                    if (hasQueued) {
+                        coordinator.scheduleWorker(wifiOnly = true, replaceIfIdle = true)
+                    }
+                    return Result.success()
+                }
                 var claimedTask: DownloadTaskRecord? = null
                 try {
                     taskStore.updateDownloadTasks { tasks ->

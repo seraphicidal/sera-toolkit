@@ -50,6 +50,7 @@ data class YtdlpDownloadOptions(
     val extraArgs: List<String> = emptyList(),
     val remoteComponents: List<String> = emptyList(),
     val useExtractors: String? = null,
+    val headers: dev.sera.node.model.FetchHeaders? = null,
     val mergeContainer: String? = null,
     val remuxContainer: String? = null,
     val audioFormat: String? = null,
@@ -237,4 +238,25 @@ interface HttpFetcher {
         isCancelled: () -> Boolean = { false },
         onProgress: (DirectDownloadProgress) -> Unit = {},
     ): DirectDownloadResult
+
+    suspend fun downloadDirectWithHeaders(
+        url: String,
+        destination: File,
+        maxBytes: Long,
+        timeoutMs: Long,
+        headers: Map<String, String> = emptyMap(),
+        allowPrivateAddresses: Boolean = false,
+        allowUrl: (HttpUrl) -> Boolean = { true },
+        isCancelled: () -> Boolean = { false },
+        onProgress: (DirectDownloadProgress) -> Unit = {},
+    ): DirectDownloadResult = downloadDirect(
+        url = url,
+        destination = destination,
+        maxBytes = maxBytes,
+        timeoutMs = timeoutMs,
+        allowPrivateAddresses = allowPrivateAddresses,
+        allowUrl = allowUrl,
+        isCancelled = isCancelled,
+        onProgress = onProgress,
+    )
 }

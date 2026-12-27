@@ -1,6 +1,6 @@
 package dev.sera.toolkit.domain
 
-import java.net.URI
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 
@@ -104,22 +104,46 @@ object ShareUrlParser {
         return validateHttpUrl(candidate)
     }
 
+    private val htmlEntityRegex = Regex("&(?:#(\\d+)|#x([0-9a-fA-F]+)|([a-zA-Z]+));")
+
+    fun unescapeHtml(raw: String): String {
+        if ('&' !in raw) return raw
+        return htmlEntityRegex.replace(raw) { match ->
+            val dec = match.groupValues[1]
+            val hex = match.groupValues[2]
+            val named = match.groupValues[3]
+            when {
+                dec.isNotEmpty() -> dec.toIntOrNull()?.takeIf { it in 1..0x10FFFF }?.let {
+                    String(Character.toChars(it))
+                } ?: match.value
+                hex.isNotEmpty() -> hex.toIntOrNull(16)?.takeIf { it in 1..0x10FFFF }?.let {
+                    String(Character.toChars(it))
+                } ?: match.value
+                else -> when (named.lowercase()) {
+                    "amp" -> "&"
+                    "lt" -> "<"
+                    "gt" -> ">"
+                    "quot" -> "\""
+                    "apos" -> "'"
+                    "nbsp" -> " "
+                    else -> match.value
+                }
+            }
+        }
+    }
+
     private fun validateHttpUrl(candidate: String): String? {
         if (candidate.length > MAX_URL_LENGTH) return null
-        return try {
-            val uri = URI(candidate)
-            val scheme = uri.scheme?.lowercase()
-            if (
-                (scheme == "http" || scheme == "https") &&
-                !uri.host.isNullOrBlank() &&
-                uri.userInfo.isNullOrEmpty()
-            ) {
-                uri.toASCIIString()
-            } else {
-                null
-            }
-        } catch (_: Exception) {
-            null
+        val parsed = candidate.toHttpUrlOrNull() ?: return null
+        val scheme = parsed.scheme.lowercase()
+        if (
+            (scheme == "http" || scheme == "https") &&
+            parsed.host.isNotBlank() &&
+            parsed.encodedUsername.isEmpty() &&
+            parsed.encodedPassword.isEmpty()
+        ) {
+            return parsed.toString()
         }
+        return null
     }
 }

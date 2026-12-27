@@ -102,4 +102,24 @@ class ShareUrlParserTest {
         assertNull(ShareUrlParser.firstHttpUrl("javascript:alert(1)"))
         assertNull(ShareUrlParser.firstHttpUrl("just plain text without a link"))
     }
+
+    @Test
+    fun acceptsUnderscoreSubdomainsIdnAndUnencodedQueryChars() {
+        assertEquals(
+            "https://media_cdn.example.com/clip.mp4?filter[0]=hd|mp4",
+            ShareUrlParser.firstHttpUrl("https://media_cdn.example.com/clip.mp4?filter[0]=hd|mp4"),
+        )
+        assertEquals(
+            "https://xn--mnchen-3ya.de/video",
+            ShareUrlParser.firstHttpUrl("https://münchen.de/video"),
+        )
+    }
+
+    @Test
+    fun unescapesHtmlEntitiesSoRichTextClipDeduplicates() {
+        val plain = "https://www.youtube.com/watch?v=abc123&t=30"
+        val html = "<a href=\"https://www.youtube.com/watch?v=abc123&amp;t=30\">link</a>"
+        val extracted = ShareUrlParser.extractCleanUrls(listOf(plain, ShareUrlParser.unescapeHtml(html)))
+        assertEquals(listOf("https://www.youtube.com/watch?v=abc123&t=30"), extracted)
+    }
 }

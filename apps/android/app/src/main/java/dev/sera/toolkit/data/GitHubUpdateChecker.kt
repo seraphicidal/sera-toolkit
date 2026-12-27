@@ -111,7 +111,7 @@ class GitHubUpdateChecker(
     companion object {
         const val ANDROID_TAG_PREFIX = "android-v"
         const val DEFAULT_RELEASES_URL =
-            "https://api.github.com/repos/seraphicidal/sera-toolkit/releases?per_page=20"
+            "https://api.github.com/repos/seraphicidal/sera-toolkit/releases?per_page=50"
         const val SOURCE_REPO_URL = "https://github.com/seraphicidal/sera-toolkit"
 
         private val candidateComparator = Comparator<CandidateRelease> { a, b ->

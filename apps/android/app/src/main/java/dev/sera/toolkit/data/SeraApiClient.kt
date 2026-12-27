@@ -18,11 +18,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -65,7 +67,7 @@ class SeraApiClient(
 ) {
     private val sseClient: OkHttpClient by lazy {
         httpClient.newBuilder()
-            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .readTimeout(SSE_IDLE_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(false)
             .build()
     }
@@ -178,6 +180,7 @@ class SeraApiClient(
         val eventSourceRef = AtomicReference<EventSource?>(null)
         val pollJobRef = AtomicReference<kotlinx.coroutines.Job?>(null)
         val graceJobRef = AtomicReference<kotlinx.coroutines.Job?>(null)
+        val deadlineJobRef = AtomicReference<kotlinx.coroutines.Job?>(null)
         val observeStartedAtMs = nowMillis()
         val failureCap = maxConsecutivePollFailures.coerceAtLeast(1)
         val durationCapMs = maxObserveDurationMs.coerceAtLeast(1L)
@@ -196,6 +199,7 @@ class SeraApiClient(
             if (stopped.compareAndSet(false, true)) {
                 eventSourceRef.getAndSet(null)?.cancel()
                 graceJobRef.getAndSet(null)?.cancel()
+                deadlineJobRef.getAndSet(null)?.cancel()
                 pollJobRef.getAndSet(null)?.cancel()
                 close()
             }
@@ -372,13 +376,31 @@ class SeraApiClient(
             }
         }
 
+        if (!stopped.get()) {
+            val launchedDeadline = launch(ioDispatcher) {
+                while (isActive && !stopped.get()) {
+                    val remaining = durationCapMs - (nowMillis() - observeStartedAtMs)
+                    if (remaining <= 0L) {
+                        emitTerminalFailure(POLL_TIMEOUT_FAILURE)
+                        return@launch
+                    }
+                    delay(remaining.coerceAtMost(5_000L))
+                }
+            }
+            deadlineJobRef.set(launchedDeadline)
+            if (stopped.get()) {
+                deadlineJobRef.getAndSet(null)?.cancel()
+            }
+        }
+
         awaitClose {
             stopped.set(true)
             eventSourceRef.getAndSet(null)?.cancel()
             graceJobRef.getAndSet(null)?.cancel()
+            deadlineJobRef.getAndSet(null)?.cancel()
             pollJobRef.getAndSet(null)?.cancel()
         }
-    }
+    }.buffer(Channel.UNLIMITED)
 
     private suspend inline fun <reified T> executeJson(
         request: Request,
@@ -446,8 +468,11 @@ class SeraApiClient(
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: IOException) {
+            } catch (e: IOException) {
                 currentCoroutineContext().ensureActive()
+                if (e.message?.contains("CLEARTEXT", ignoreCase = true) == true) {
+                    throw SeraApiException(CLEARTEXT_BLOCKED_FAILURE)
+                }
                 throw SeraApiException(NETWORK_FAILURE)
             }
 
@@ -476,6 +501,7 @@ class SeraApiClient(
     companion object {
         const val STREAM_GRACE_MS = 6_000L
         const val POLL_INTERVAL_MS = 1_500L
+        const val SSE_IDLE_READ_TIMEOUT_MS = 90_000L
         const val DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES = 12
         const val DEFAULT_MAX_OBSERVE_DURATION_MS = 30L * 60L * 1_000L
         private const val MAX_POLL_INTERVAL_MS = 4_000L
@@ -500,6 +526,13 @@ class SeraApiClient(
             message = "We couldn't reach the server.",
             hint = "Check your connection and server URL, then try again.",
             retryable = true,
+        )
+
+        private val CLEARTEXT_BLOCKED_FAILURE = JobError(
+            code = ErrorCodes.INVALID_URL,
+            message = "Cleartext http:// connections to remote servers are blocked.",
+            hint = "Use https:// for remote servers (http:// is allowed only for local addresses).",
+            retryable = false,
         )
 
         private val POLL_TIMEOUT_FAILURE = JobError(

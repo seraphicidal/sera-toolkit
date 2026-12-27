@@ -913,4 +913,113 @@ class ExtractorLadderAndTaskRunnerTest {
         val matchedSparse = matchSelection(targetedMedia, TaskSelection(itemIndex = 2, sourceId = null, planKey = "video/mp4/MP4"))
         assertEquals(2, matchedSparse.item.index)
     }
+
+    @Test
+    fun genericExtractorPrefersYtdlpOverOgImageAndCapturesRawJsonForSingleStrategy() = runTest {
+        var ytdlpCalled = false
+        val rawJson = """
+            {
+              "id": "vid1",
+              "title": "Real Video",
+              "webpage_url": "https://video.example.com/watch/1",
+              "ext": "mp4",
+              "formats": [
+                { "format_id": "mp4-720", "ext": "mp4", "protocol": "https", "vcodec": "avc1", "acodec": "mp4a", "height": 720 }
+              ]
+            }
+        """.trimIndent()
+        val executor = object : MediaCommandExecutor {
+            override suspend fun dumpInfo(url: String, options: YtdlpProbeOptions): ParsedYtdlpOutput {
+                ytdlpCalled = true
+                return parseYtdlpInfo(rawJson)
+            }
+
+            override suspend fun download(options: YtdlpDownloadOptions) = Unit
+            override suspend fun downloadSubtitles(options: YtdlpSubtitleOptions): File = File(tempDir, "sub.srt")
+            override suspend fun probeMedia(path: File, timeoutMs: Long, isCancelled: () -> Boolean) = FfprobeResult()
+            override suspend fun keyframeAtOrBefore(path: File, seconds: Double, timeoutMs: Long, isCancelled: () -> Boolean): Double? = null
+            override suspend fun runFfmpeg(args: List<String>, workDir: File, timeoutMs: Long, onStdoutLine: ((String) -> Unit)?, isCancelled: () -> Boolean) = CommandOutput(0, "", "")
+        }
+
+        val fetcher = object : HttpFetcher {
+            override suspend fun fetchText(
+                url: HttpUrl,
+                maxBytes: Long,
+                headers: Map<String, String>,
+                keepCookies: Boolean,
+                allowPrivateAddresses: Boolean,
+                timeoutMs: Long,
+                userAgent: String,
+                isCancelled: () -> Boolean,
+            ): HttpTextResponse {
+                if (url.encodedPath == "/robots.txt") {
+                    return HttpTextResponse(body = "User-agent: *\nAllow: /\n", url = url.toString(), status = 200)
+                }
+                return HttpTextResponse(
+                    body = """<html><head><meta property="og:image" content="https://cdn.example.com/thumb.jpg" /><title>Video Page</title></head><body></body></html>""",
+                    url = url.toString(),
+                    status = 200,
+                )
+            }
+
+            override suspend fun downloadDirect(
+                url: String,
+                destination: File,
+                maxBytes: Long,
+                timeoutMs: Long,
+                allowPrivateAddresses: Boolean,
+                allowUrl: (HttpUrl) -> Boolean,
+                isCancelled: () -> Boolean,
+                onProgress: (DirectDownloadProgress) -> Unit,
+            ) = DirectDownloadResult(0L, null, url)
+        }
+
+        val context = ExtractionExecutionContext(
+            runtimeConfig = NodeRuntimeConfig(apiBaseUrl = "https://api.example.com", nodeToken = "tok", workDirPath = tempDir.absolutePath),
+            hotConfig = null,
+        )
+        val genericResult = GenericExtractor(executor, fetcher).resolve("https://video.example.com/watch/1".toHttpUrl(), context)
+        assertTrue(ytdlpCalled)
+        assertEquals("video", genericResult.media.items.first().kind)
+        assertTrue(!genericResult.rawInfoJson.isNullOrBlank())
+
+        val tiktokResult = TiktokExtractor(executor).resolve("https://www.tiktok.com/@u/video/123".toHttpUrl(), context)
+        assertTrue(!tiktokResult.rawInfoJson.isNullOrBlank())
+    }
+
+    @Test
+    fun ytdlpDownloadArgsIncludeProtocolWhitelistAndHeaders() {
+        val args = YtdlpCommandBuilder.buildDownloadArgs(
+            options = YtdlpDownloadOptions(
+                url = "https://cdn.example.com/stream.m3u8",
+                format = "bestvideo+bestaudio/best",
+                workdir = tempDir,
+                outputTemplate = "media.%(ext)s",
+                timeoutMs = 30_000L,
+                headers = dev.sera.node.model.FetchHeaders(referer = "https://page.example.com/watch"),
+            ),
+            runtimePaths = YtdlpRuntimePaths(),
+        )
+        val dlArgsIdx = args.indexOf("--downloader-args")
+        assertTrue(dlArgsIdx >= 0)
+        assertEquals("ffmpeg_i:-protocol_whitelist http,https,tls,tcp,httpproxy", args[dlArgsIdx + 1])
+        val addHeaderIdx = args.indexOf("--add-header")
+        assertTrue(addHeaderIdx >= 0)
+        assertEquals("Referer:https://page.example.com/watch", args[addHeaderIdx + 1])
+    }
+
+    @Test
+    fun fetchNoFollowTruncatesOversizedHtmlInsteadOfThrowingTooLarge() = runTest {
+        val hugeBody = """<html><head><link rel="canonical" href="https://www.instagram.com/reel/ABC123/" /></head><body>${"x".repeat(128 * 1024)}</body></html>"""
+        server.enqueue(MockResponse().setResponseCode(200).setBody(hugeBody))
+        val fetcher = OkHttpFetcher(OkHttpClient())
+        val response = fetcher.fetchNoFollow(
+            url = server.url("/share/reel/xyz"),
+            maxBytes = 4096L,
+            allowPrivateAddresses = true,
+        )
+        assertEquals(200, response.status)
+        assertTrue(response.body.contains("https://www.instagram.com/reel/ABC123/"))
+        assertTrue(response.body.toByteArray().size <= 4096)
+    }
 }

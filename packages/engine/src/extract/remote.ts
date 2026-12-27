@@ -201,6 +201,7 @@ function defaultPrimaryGraceMs(): number {
 
 export interface RemoteExtraction {
   status(): NodeStatus[];
+  refreshStatus?(): Promise<void>;
   availableProviders(networkClass?: NetworkClass): string[];
   hasHealthyNode(networkClass?: NetworkClass): boolean;
   networkClasses(): NetworkClass[];
@@ -308,6 +309,14 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
       seen: Date.now(),
     };
     this.nodes.set(nodeId, record);
+    const topologyChanged =
+      known !== undefined &&
+      (known.role !== record.role ||
+        known.networkClass !== record.networkClass ||
+        known.providers.join() !== record.providers.join() ||
+        known.features.join() !== record.features.join() ||
+        known.platform !== record.platform ||
+        known.lan !== record.lan);
     if (
       known?.features.join() !== record.features.join() ||
       known?.transport !== record.transport ||
@@ -334,6 +343,24 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
         },
         'extraction node connected',
       );
+    }
+    if (topologyChanged) {
+      let releasedGrace = false;
+      for (const pending of this.pending.values()) {
+        if (
+          pending.claimedBy === undefined &&
+          pending.primaryGraceUntil !== undefined &&
+          !this.hasEligibleHealthyPrimary(pending.task)
+        ) {
+          if (pending.primaryGraceTimer) {
+            clearTimeout(pending.primaryGraceTimer);
+            pending.primaryGraceTimer = undefined;
+          }
+          pending.primaryGraceUntil = undefined;
+          releasedGrace = true;
+        }
+      }
+      if (releasedGrace) this.wakeWaiting();
     }
     return record;
   }
@@ -676,6 +703,8 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
       ...(node.appVersion ? { appVersion: node.appVersion } : {}),
       ...(node.ytdlpVersion ? { ytdlpVersion: node.ytdlpVersion } : {}),
       ...(node.ffmpegVersion ? { ffmpegVersion: node.ffmpegVersion } : {}),
+      ...(node.platform ? { platform: node.platform } : {}),
+      ...(node.lan !== undefined ? { lan: node.lan } : {}),
       inFlight: this.inFlightFor(node.id),
       lastSeenMs: now - node.seen,
       healthy: now - node.seen < this.staleAfterMs,
@@ -1052,7 +1081,7 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
   }
 }
 
-function hasAlternativeNode(
+export function hasAlternativeNode(
   registry: RemoteExtraction,
   providerId: string,
   url: string,
@@ -1083,6 +1112,8 @@ function hasAlternativeNode(
           ...(node.features ? { features: node.features } : {}),
           ...(node.transport ? { transport: node.transport } : {}),
           ...(node.appVersion ? { appVersion: node.appVersion } : {}),
+          ...(node.platform ? { platform: node.platform } : {}),
+          ...(node.lan !== undefined ? { lan: node.lan } : {}),
         })),
   );
 }
@@ -1148,6 +1179,7 @@ export function remoteBackend(
             throw error;
           }
           tried.push(claimedBy);
+          await registry.refreshStatus?.().catch(() => undefined);
           if (!hasAlternativeNode(registry, providerId, url.toString(), networkClass, tried)) {
             throw error;
           }
@@ -1200,6 +1232,7 @@ export function sessionBackend(
         } catch (error) {
           if (!claimedBy || isDefinitive(classifyFailure(error))) throw error;
           tried.push(claimedBy);
+          await registry.refreshStatus?.().catch(() => undefined);
           if (
             !hasAlternativeNode(registry, providerId, url.toString(), undefined, tried, [feature])
           ) {

@@ -61,6 +61,10 @@ export class RemoteOverHttp implements RemoteExtraction {
     return cached?.value ?? [];
   }
 
+  refreshStatus(): Promise<void> {
+    return this.refresh();
+  }
+
   private refreshing: Promise<void> | undefined;
 
   private readJson<T>(response: Response, detail: string): Promise<T> {

@@ -73,12 +73,18 @@ android {
         }
     }
 
+    val allowDebugSigning = System.getenv("SERA_ANDROID_ALLOW_DEBUG_SIGNING")
+        ?.trim()
+        ?.equals("true", ignoreCase = true) == true
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
+            } else if (allowDebugSigning) {
+                signingConfig = signingConfigs.getByName("debug")
             }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -141,7 +147,8 @@ tasks.matching {
     it.name.endsWith("Release") &&
         (it.name.startsWith("assemble") || it.name.startsWith("bundle") || it.name.startsWith("package"))
 }.configureEach {
-    val signingReady = hasReleaseSigning
+    val signingReady = hasReleaseSigning ||
+        System.getenv("SERA_ANDROID_ALLOW_DEBUG_SIGNING")?.trim()?.equals("true", ignoreCase = true) == true
     doFirst {
         if (!signingReady) {
             throw GradleException("Release signing credentials are required via keystore.properties or SERA_KEYSTORE_* environment variables.")

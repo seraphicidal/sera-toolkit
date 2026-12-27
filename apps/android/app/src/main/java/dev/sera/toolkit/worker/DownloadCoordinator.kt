@@ -206,12 +206,15 @@ class DownloadCoordinator internal constructor(
     }
 
     suspend fun retryTask(taskId: String) {
+        if (taskId in activeTaskIds || runningJobs.containsKey(taskId)) return
         cancelledTaskIds.remove(taskId)
         val settings = taskStore.currentSettings()
         val now = System.currentTimeMillis()
+        var requeued = false
         taskStore.updateDownloadTasks { list ->
             list.map { task ->
-                if (task.id == taskId) {
+                if (task.id == taskId && task.status == DownloadTaskStatus.FAILED) {
+                    requeued = true
                     task.copy(
                         serverUrl = settings.serverUrl,
                         infoId = null,
@@ -233,7 +236,9 @@ class DownloadCoordinator internal constructor(
                 }
             }
         }
-        scheduleWorker(wifiOnly = settings.wifiOnly, replaceIfIdle = false)
+        if (requeued) {
+            scheduleWorker(wifiOnly = settings.wifiOnly, replaceIfIdle = false)
+        }
     }
 
     suspend fun removeTask(taskId: String) {
@@ -248,7 +253,7 @@ class DownloadCoordinator internal constructor(
 
     suspend fun onWifiOnlyChanged(wifiOnly: Boolean) {
         val hasQueued = taskStore.currentDownloadTasks().any { it.status == DownloadTaskStatus.QUEUED }
-        if (hasQueued && runningJobs.isEmpty()) {
+        if (hasQueued && runningJobs.isEmpty() && activeTaskIds.isEmpty()) {
             scheduleWorker(wifiOnly = wifiOnly, replaceIfIdle = true)
         }
     }

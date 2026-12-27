@@ -92,6 +92,7 @@ import dev.sera.toolkit.ui.AboutScreen
 import dev.sera.toolkit.ui.DownloadsScreen
 import dev.sera.toolkit.ui.HomeScreen
 import dev.sera.toolkit.ui.MainViewModel
+import dev.sera.toolkit.ui.PendingMainDownloadAction
 import dev.sera.toolkit.ui.SettingsScreen
 import dev.sera.toolkit.ui.theme.LocalSeraPalette
 import dev.sera.toolkit.ui.theme.SeraTheme
@@ -116,7 +117,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        consumeIntentTab(intent)
+        if (savedInstanceState == null) {
+            consumeIntentTab(intent)
+        }
 
         setContent {
             val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -220,17 +223,25 @@ private fun MainAppShell(
 
     val snackbarHostState = remember { SnackbarHostState() }
     var showHealthDialog by remember { mutableStateOf(false) }
-    var pendingDownloadAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    fun executeDownloadAction(action: PendingMainDownloadAction) {
+        when (action) {
+            PendingMainDownloadAction.CurrentSelection -> viewModel.enqueueCurrentSelection()
+            PendingMainDownloadAction.Batch -> viewModel.enqueueBatchUrls()
+            is PendingMainDownloadAction.Retry -> viewModel.retryDownload(action.taskId)
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) {
-        val action = pendingDownloadAction
-        pendingDownloadAction = null
-        action?.invoke()
+        val action = viewModel.consumePendingDownloadAction()
+        if (action != null) {
+            executeDownloadAction(action)
+        }
     }
 
-    fun runWithDownloadPermissions(action: () -> Unit) {
+    fun runWithDownloadPermissions(action: PendingMainDownloadAction) {
         val needed = buildList {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 !viewModel.settings.value.notificationsPrompted &&
@@ -243,12 +254,12 @@ private fun MainAppShell(
             }
         }
         if (needed.isEmpty()) {
-            action()
+            executeDownloadAction(action)
         } else {
             if (Manifest.permission.POST_NOTIFICATIONS in needed) {
                 viewModel.markNotificationsPrompted()
             }
-            pendingDownloadAction = action
+            viewModel.setPendingDownloadAction(action)
             permissionLauncher.launch(needed.toTypedArray())
         }
     }
@@ -362,10 +373,10 @@ private fun MainAppShell(
                     onSubtitleFormatChange = viewModel::updateSubtitleFormat,
                     onSubtitlesOnlyChange = viewModel::updateSubtitlesOnly,
                     onDownloadClick = {
-                        runWithDownloadPermissions { viewModel.enqueueCurrentSelection() }
+                        runWithDownloadPermissions(PendingMainDownloadAction.CurrentSelection)
                     },
                     onQueueBatchClick = {
-                        runWithDownloadPermissions { viewModel.enqueueBatchUrls() }
+                        runWithDownloadPermissions(PendingMainDownloadAction.Batch)
                     },
                 )
             }
@@ -377,7 +388,7 @@ private fun MainAppShell(
                     history = history,
                     onCancelTask = viewModel::cancelDownload,
                     onRetryTask = { taskId ->
-                        runWithDownloadPermissions { viewModel.retryDownload(taskId) }
+                        runWithDownloadPermissions(PendingMainDownloadAction.Retry(taskId))
                     },
                     onRemoveFailedTask = viewModel::removeFailedTask,
                     onOpenFile = onOpenLocalFile,
@@ -558,11 +569,17 @@ private fun ServerStatusDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        val lineDotColor = when {
+                            line.pending && healthState.failures > 0 -> palette.warning
+                            line.pending -> palette.inkFaint
+                            line.ok -> palette.success
+                            else -> palette.danger
+                        }
                         Box(
                             modifier = Modifier
                                 .size(8.dp)
                                 .clip(CircleShape)
-                                .background(if (line.ok) palette.success else palette.danger),
+                                .background(lineDotColor),
                         )
                         Column {
                             Text(

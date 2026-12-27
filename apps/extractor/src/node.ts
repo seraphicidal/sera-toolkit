@@ -185,12 +185,25 @@ function sanitizeResolvedForWire(media: ResolvedMedia, config: EngineConfig): Re
     ...media,
     items: media.items.map((item) => ({
       ...item,
+      ...(item.width !== undefined ? { width: Math.round(item.width) } : {}),
+      ...(item.height !== undefined ? { height: Math.round(item.height) } : {}),
+      ...(item.filesizeBytes !== undefined
+        ? { filesizeBytes: Math.max(0, Math.round(item.filesizeBytes)) }
+        : {}),
       plans: item.plans.map((plan) => {
+        const roundedPlan = {
+          ...plan,
+          ...(plan.width !== undefined ? { width: Math.round(plan.width) } : {}),
+          ...(plan.height !== undefined ? { height: Math.round(plan.height) } : {}),
+          ...(plan.filesizeBytes !== undefined
+            ? { filesizeBytes: Math.max(0, Math.round(plan.filesizeBytes)) }
+            : {}),
+        };
         const safeHeaders = sanitizeFetchHeaders(plan.fetch.headers, headerOptions);
         if (plan.fetch.via === 'direct') {
           const { headers: _droppedHeaders, ...restDirect } = plan.fetch;
           return {
-            ...plan,
+            ...roundedPlan,
             fetch: {
               ...restDirect,
               ...(safeHeaders ? { headers: safeHeaders } : {}),
@@ -202,7 +215,7 @@ function sanitizeResolvedForWire(media: ResolvedMedia, config: EngineConfig): Re
           : [];
         const { extractorArgs: _droppedArgs, headers: _droppedHeaders, ...restFetch } = plan.fetch;
         return {
-          ...plan,
+          ...roundedPlan,
           fetch: {
             ...restFetch,
             ...(safeArgs.length ? { extractorArgs: safeArgs } : {}),
@@ -544,10 +557,10 @@ export class ExtractionNode {
             percent: downloadPercent,
             step: update.step,
             ...(update.progress.bytesDownloaded !== undefined
-              ? { bytesDownloaded: update.progress.bytesDownloaded }
+              ? { bytesDownloaded: Math.max(0, Math.round(update.progress.bytesDownloaded)) }
               : {}),
             ...(update.progress.bytesTotal !== undefined
-              ? { bytesTotal: update.progress.bytesTotal }
+              ? { bytesTotal: Math.max(0, Math.round(update.progress.bytesTotal)) }
               : {}),
             ...(update.progress.speedBytesPerSecond !== undefined
               ? { speedBytesPerSecond: update.progress.speedBytesPerSecond }

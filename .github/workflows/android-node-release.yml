@@ -204,6 +204,7 @@ jobs:
               exit 1
             fi
             echo "::warning::Release signing secrets are not configured; assembleRelease will fall back to debug signing per app/build.gradle.kts and create a draft release."
+            echo "SERA_ANDROID_ALLOW_DEBUG_SIGNING=true" >> "$GITHUB_ENV"
             echo "mode=debug" >> "$GITHUB_OUTPUT"
             exit 0
           fi

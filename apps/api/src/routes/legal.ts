@@ -6,7 +6,6 @@ import { legalReportRequestSchema } from '@sera/contracts';
 import type { LegalReportResponse } from '@sera/contracts/types';
 import type { SeraEngine } from '@sera/engine';
 import { checkAdminAuth } from '../plugins/admin-auth.js';
-import { computeClientKey, normalizeClientAddress } from '../plugins/client.js';
 
 const MAX_STORED_REPORTS = 5000;
 
@@ -99,10 +98,7 @@ export function registerLegalRoutes(app: FastifyInstance, engine: SeraEngine): v
                 receivedAt,
                 ...report,
                 mitigated,
-                clientIp: computeClientKey(
-                  normalizeClientAddress(request.ip),
-                  engine.config.secret,
-                ),
+                clientIp: request.clientKey,
               },
               null,
               2,

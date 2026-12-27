@@ -47,6 +47,7 @@ import {
 import { hostMatchesAny } from '../security/url.js';
 import type { MediaResolver } from '../resolver.js';
 import {
+  hasAlternativeNode,
   nodeSupportsProvider,
   requiredFeatures,
   type RemoteExtraction,
@@ -237,10 +238,10 @@ export class JobRunner {
                     progress: {
                       percent: Math.min(99, progress.percent),
                       ...(progress.bytesDownloaded !== undefined
-                        ? { bytesDownloaded: progress.bytesDownloaded }
+                        ? { bytesDownloaded: Math.round(progress.bytesDownloaded) }
                         : {}),
                       ...(progress.bytesTotal !== undefined
-                        ? { bytesTotal: progress.bytesTotal }
+                        ? { bytesTotal: Math.round(progress.bytesTotal) }
                         : {}),
                       ...(progress.speedBytesPerSecond !== undefined
                         ? { speedBytesPerSecond: progress.speedBytesPerSecond }
@@ -268,15 +269,14 @@ export class JobRunner {
               throw error;
             }
             triedNodes.push(claimedBy);
-            const statuses =
-              typeof this.deps.remote.status === 'function' ? this.deps.remote.status() : [];
-            const hasAlternative = statuses.some(
-              (node) =>
-                node.healthy &&
-                !triedNodes.includes(node.id) &&
-                (networkClass === undefined || node.networkClass === networkClass) &&
-                nodeSupportsProvider(node.providers, spec.provider) &&
-                neededFeatures.every((feature) => (node.features ?? []).includes(feature)),
+            await this.deps.remote.refreshStatus?.().catch(() => undefined);
+            const hasAlternative = hasAlternativeNode(
+              this.deps.remote,
+              spec.provider,
+              spec.url,
+              networkClass,
+              triedNodes,
+              neededFeatures,
             );
             if (!hasAlternative) throw error;
           }
@@ -814,8 +814,8 @@ export class JobRunner {
             state,
             step: sawPostprocessor ? stepForPostprocessor(sawPostprocessor, plan) : step,
             progress: fileProgress((progress.percent / 100) * DOWNLOAD_SHARE, {
-              bytesDownloaded: progress.bytesDownloaded,
-              ...(progress.bytesTotal ? { bytesTotal: progress.bytesTotal } : {}),
+              bytesDownloaded: Math.round(progress.bytesDownloaded),
+              ...(progress.bytesTotal ? { bytesTotal: Math.round(progress.bytesTotal) } : {}),
               ...(progress.speedBytesPerSecond
                 ? { speedBytesPerSecond: progress.speedBytesPerSecond }
                 : {}),

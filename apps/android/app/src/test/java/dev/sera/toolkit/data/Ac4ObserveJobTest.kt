@@ -200,4 +200,38 @@ class Ac4ObserveJobTest {
         assertEquals(JobState.READY, emitted.last().state)
         assertEquals(6, pollCalls.get())
     }
+
+    @Test(timeout = 10_000)
+    fun observeJobEnforcesOverallDeadlineDuringActiveSseStream() = runBlocking {
+        val stateJson =
+            """{"id":"0123456789abcdef","state":"downloading","step":"Downloading","progress":{"percent":25},"provider":"youtube","createdAt":"2026-12-26T00:00:00Z","updatedAt":"2026-12-26T00:00:01Z"}"""
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return if (request.path == "/api/jobs/0123456789abcdef/events") {
+                    MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Content-Type", "text/event-stream; charset=utf-8")
+                        .setBody("event: state\ndata: {\"type\":\"state\",\"job\":$stateJson}\n\n")
+                        .setSocketPolicy(SocketPolicy.KEEP_OPEN)
+                } else {
+                    MockResponse().setResponseCode(200).setBody(stateJson)
+                }
+            }
+        }
+
+        val client = SeraApiClient(
+            sleeper = {},
+            streamGraceMs = 500L,
+            pollIntervalMs = 50L,
+            maxObserveDurationMs = 250L,
+        )
+
+        val emitted = withTimeout(3_000L) {
+            client.observeJob(baseUrl, "0123456789abcdef").toList()
+        }
+
+        assertTrue(emitted.isNotEmpty())
+        assertEquals(JobState.FAILED, emitted.last().state)
+        assertEquals(ErrorCodes.TIMEOUT, emitted.last().error?.code)
+    }
 }

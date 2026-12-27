@@ -123,7 +123,13 @@ abstract class YtdlpBaseExtractor(
         url: HttpUrl,
         context: ExtractionExecutionContext,
         onRawJson: (String?) -> Unit,
-    ): List<ExtractionStrategy> = strategies(url, context)
+    ): List<ExtractionStrategy> = listOf(
+        ExtractionStrategy(
+            id = "ytdlp",
+            label = "the extractor",
+            run = { runExtractor(url, context, onRawJson).media },
+        ),
+    )
 
     protected suspend fun runExtractor(
         url: HttpUrl,

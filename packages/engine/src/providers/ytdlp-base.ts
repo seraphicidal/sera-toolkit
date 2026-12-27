@@ -277,8 +277,10 @@ export abstract class YtdlpProvider implements MediaProvider {
 
     const effectiveKind = kind === 'unknown' ? (plans[0]?.kind ?? 'video') : kind;
 
-    const width = num(entry.width) ?? plans.find((p) => p.width)?.width;
-    const height = num(entry.height) ?? plans.find((p) => p.height)?.height;
+    const rawWidth = num(entry.width) ?? plans.find((p) => p.width)?.width;
+    const rawHeight = num(entry.height) ?? plans.find((p) => p.height)?.height;
+    const width = rawWidth !== undefined ? Math.round(rawWidth) : undefined;
+    const height = rawHeight !== undefined ? Math.round(rawHeight) : undefined;
     const rawExt = str(entry.ext);
     const container = rawExt
       ? normalizeContainer(rawExt, plans[0]?.container ?? 'bin')
@@ -288,7 +290,8 @@ export abstract class YtdlpProvider implements MediaProvider {
     const subtitles =
       effectiveKind === 'video' || effectiveKind === 'audio' ? subtitleTracks(entry) : [];
     const title = str(entry.title);
-    const filesize = num(entry.filesize) ?? num(entry.filesize_approx);
+    const rawFilesize = num(entry.filesize) ?? num(entry.filesize_approx);
+    const filesize = rawFilesize !== undefined ? Math.round(rawFilesize) : undefined;
     const sourceId = str(entry.id);
     const playlistIndex = num(entry.playlist_index);
     const resolvedIndex =

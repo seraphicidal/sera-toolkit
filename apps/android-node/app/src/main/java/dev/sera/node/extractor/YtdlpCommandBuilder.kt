@@ -191,10 +191,23 @@ object YtdlpCommandBuilder {
                 options.outputTemplate,
                 "--format",
                 confineToHttp(options.format),
+                "--downloader-args",
+                "ffmpeg_i:-protocol_whitelist http,https,tls,tcp,httpproxy",
                 "--no-overwrites",
                 "--no-post-overwrites",
             ),
         )
+        options.headers?.let { headers ->
+            headers.referer?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("-") && '\r' !in it && '\n' !in it }?.let {
+                args.addAll(listOf("--add-header", "Referer:$it"))
+            }
+            headers.origin?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("-") && '\r' !in it && '\n' !in it }?.let {
+                args.addAll(listOf("--add-header", "Origin:$it"))
+            }
+            headers.userAgent?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("-") && '\r' !in it && '\n' !in it }?.let {
+                args.addAll(listOf("--user-agent", it))
+            }
+        }
         options.sections?.let { sec ->
             val range = "*${sec.start}-${sec.end?.toString() ?: "inf"}"
             args.addAll(listOf("--download-sections", range))

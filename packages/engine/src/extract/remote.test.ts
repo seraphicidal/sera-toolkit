@@ -4,6 +4,7 @@ import { silentLogger } from '../logging.js';
 import type { ResolvedMedia } from '../providers/types.js';
 import {
   ExtractionNodeRegistry,
+  hasAlternativeNode,
   isLanOrAndroidNode,
   isUntrustedForLanNode,
   remoteBackend,
@@ -992,5 +993,57 @@ describe('primary over backup scheduling and failover', () => {
     await expect(retryCheck).rejects.toMatchObject({ code: 'NETWORK_ERROR' });
 
     expect(await androidWaiting).toBeUndefined();
+  });
+
+  it('exposes platform and lan on status and honors them in hasAlternativeNode', () => {
+    const nodes = new ExtractionNodeRegistry(silentLogger(), 5000, 5000);
+    nodes.register('android-1', ['*'], 2, 'residential', ['trim'], {
+      role: 'backup',
+      platform: 'android',
+      lan: true,
+    });
+    const status = nodes.status();
+    expect(status[0]).toMatchObject({ id: 'android-1', platform: 'android', lan: true });
+
+    const remoteProxy = {
+      status: () => status,
+      availableProviders: () => ['*'],
+      hasHealthyNode: () => true,
+      networkClasses: () => ['residential' as const],
+      hasFeature: () => true,
+      dispatch: async () => media,
+      dispatchJob: async () => [],
+    };
+    expect(
+      hasAlternativeNode(remoteProxy, 'generic', 'https://example.com/page', 'residential', ['pc']),
+    ).toBe(false);
+    expect(hasAlternativeNode(remoteProxy, 'youtube', media.url, 'residential', ['pc'])).toBe(true);
+  });
+
+  it('wakes a waiting backup immediately when the sole primary switches role to backup', async () => {
+    const nodes = new ExtractionNodeRegistry(silentLogger(), 5000, 5000, 1000, 5000, 2000);
+    nodes.register('pc-1', ['youtube'], 1, 'residential', [], { role: 'primary' });
+
+    const backupClaim = nodes.claim('phone-1', ['youtube'], 1, 1000, 'residential', [], {
+      role: 'backup',
+      platform: 'android',
+    });
+    const dispatched = nodes.dispatch({
+      kind: 'resolve',
+      url: media.url,
+      providerId: 'youtube',
+      networkClass: 'residential',
+    });
+
+    await wait(30);
+    const startedAt = Date.now();
+    nodes.register('pc-1', ['youtube'], 1, 'residential', [], { role: 'backup' });
+
+    const claimed = await backupClaim;
+    expect(Date.now() - startedAt).toBeLessThan(800);
+    expect(claimed?.providerId).toBe('youtube');
+    expect(nodes.claimedBy(claimed!.id)).toBe('phone-1');
+    nodes.completeResolve(claimed!.id, media);
+    await expect(dispatched).resolves.toMatchObject({ title: 'A video' });
   });
 });

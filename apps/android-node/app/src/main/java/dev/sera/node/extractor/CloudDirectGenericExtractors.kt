@@ -1033,6 +1033,7 @@ class GenericExtractor(
         }
 
         val allowPrivate = context.runtimeConfig.allowPrivateAddresses
+        var finalPageUrl = url
         val page = try {
             val resp = httpFetcher.fetchText(
                 url = url,
@@ -1042,6 +1043,7 @@ class GenericExtractor(
                 isCancelled = context.isCancelled,
             )
             val resolvedUrl = parseUserUrl(resp.url.ifEmpty { url.toString() }, allowPrivateAddresses = allowPrivate).url
+            finalPageUrl = resolvedUrl
             discoverHtmlMedia(resp.body, resolvedUrl)
         } catch (error: Throwable) {
             if (error is CancellationException) throw error
@@ -1060,39 +1062,43 @@ class GenericExtractor(
             null
         }
 
-        if (page != null && page.drmProtected && page.media.isEmpty()) {
+        val pageReferer = dev.sera.node.model.FetchHeaders(referer = finalPageUrl.toString())
+        val allowedMedia = page?.media?.mapNotNull { entry ->
+            val checked = validateProviderUrl(entry.url, allowPrivateAddresses = allowPrivate) ?: return@mapNotNull null
+            entry.copy(url = checked)
+        }.orEmpty()
+        val playableMedia = allowedMedia.filter { it.kind == "video" || it.kind == "audio" }
+        val staticImages = allowedMedia.filter { it.kind == "image" || it.kind == "gif" }
+
+        fun buildFromEntries(entries: List<DiscoveredMediaEntry>): ExtractorResolveResult {
+            val selected = entries.take(context.maxItemsPerJob)
+            val items = selected.mapIndexed { index, media -> toDiscoveredItem(media, index, pageReferer) }
+            val thumbnailUrl = validateProviderUrl(page?.thumbnail, allowPrivateAddresses = allowPrivate)
+            return ExtractorResolveResult(
+                media = ResolvedMedia(
+                    provider = id,
+                    providerLabel = (page?.siteName ?: label).take(64),
+                    url = url.toString(),
+                    type = if (items.size > 1) "collection" else "single",
+                    title = page?.title?.let { truncateText(it, 200) } ?: url.host,
+                    description = page?.description?.let { truncateText(it, 500) },
+                    author = page?.author?.take(200),
+                    thumbnailUrl = thumbnailUrl,
+                    items = items,
+                    metadata = mapOf("discoveredFrom" to JsonPrimitive(selected.firstOrNull()?.source ?: "unknown")),
+                ),
+            )
+        }
+
+        if (playableMedia.isNotEmpty()) {
+            return buildFromEntries(playableMedia)
+        }
+
+        if (page != null && page.drmProtected && allowedMedia.isEmpty()) {
             throw seraError(
                 SeraErrorCode.DRM_PROTECTED,
                 detail = "generic: DRM protected media on ${url.host}",
             )
-        }
-
-        if (page != null && page.media.isNotEmpty()) {
-            val allowedMedia = page.media.mapNotNull { entry ->
-                val checked = validateProviderUrl(entry.url, allowPrivateAddresses = allowPrivate) ?: return@mapNotNull null
-                entry.copy(url = checked)
-            }
-            if (allowedMedia.isNotEmpty()) {
-                val hasPlayable = allowedMedia.any { it.kind == "video" || it.kind == "audio" }
-                val selected = (if (hasPlayable) allowedMedia.filter { it.kind != "image" } else allowedMedia)
-                    .take(context.maxItemsPerJob)
-                val items = selected.mapIndexed { index, media -> toDiscoveredItem(media, index) }
-                val thumbnailUrl = validateProviderUrl(page.thumbnail, allowPrivateAddresses = allowPrivate)
-                return ExtractorResolveResult(
-                    media = ResolvedMedia(
-                        provider = id,
-                        providerLabel = (page.siteName ?: label).take(64),
-                        url = url.toString(),
-                        type = if (items.size > 1) "collection" else "single",
-                        title = page.title?.let { truncateText(it, 200) } ?: url.host,
-                        description = page.description?.let { truncateText(it, 500) },
-                        author = page.author?.take(200),
-                        thumbnailUrl = thumbnailUrl,
-                        items = items,
-                        metadata = mapOf("discoveredFrom" to JsonPrimitive(selected.firstOrNull()?.source ?: "unknown")),
-                    ),
-                )
-            }
         }
 
         if (page != null && directExt != null && directExt in MEDIA_EXTENSIONS) {
@@ -1118,6 +1124,10 @@ class GenericExtractor(
             if (sera.code != SeraErrorCode.UNSUPPORTED_SOURCE && sera.code != SeraErrorCode.MEDIA_UNAVAILABLE) {
                 throw sera
             }
+        }
+
+        if (staticImages.isNotEmpty()) {
+            return buildFromEntries(staticImages)
         }
 
         throw seraError(
@@ -1171,7 +1181,11 @@ class GenericExtractor(
         }
     }
 
-    private fun toDiscoveredItem(media: DiscoveredMediaEntry, index: Int): ResolvedItem {
+    private fun toDiscoveredItem(
+        media: DiscoveredMediaEntry,
+        index: Int,
+        fetchHeaders: dev.sera.node.model.FetchHeaders? = null,
+    ): ResolvedItem {
         val kind = if (media.kind == "unknown") "video" else media.kind
         val ext = media.url.toHttpUrlOrNull()?.let { urlExtension(it) }.orEmpty()
         val mime = media.mimeType?.lowercase().orEmpty()
@@ -1201,6 +1215,7 @@ class GenericExtractor(
                         merge = "mp4",
                         target = media.url,
                         useExtractors = "default",
+                        headers = fetchHeaders,
                     ),
                 ),
                 ResolvedPlan(
@@ -1216,6 +1231,7 @@ class GenericExtractor(
                         audio = AudioExtractSpec(format = "mp3", quality = "320K"),
                         target = media.url,
                         useExtractors = "default",
+                        headers = fetchHeaders,
                     ),
                 ),
             )
@@ -1241,7 +1257,7 @@ class GenericExtractor(
                 height = safeHeight,
                 requiresConversion = false,
                 recommended = true,
-                fetch = FetchPlan.Direct(url = media.url),
+                fetch = FetchPlan.Direct(url = media.url, headers = fetchHeaders),
             ),
         )
         if (kind == "video") {
@@ -1254,7 +1270,7 @@ class GenericExtractor(
                     audioBitrateKbps = 320.0,
                     requiresConversion = true,
                     recommended = true,
-                    fetch = FetchPlan.Direct(url = media.url),
+                    fetch = FetchPlan.Direct(url = media.url, headers = fetchHeaders),
                     convert = ConversionSpec.Audio(container = "mp3", bitrateKbps = 320),
                 ),
             )

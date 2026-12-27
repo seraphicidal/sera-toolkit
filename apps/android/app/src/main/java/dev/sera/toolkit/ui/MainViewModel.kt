@@ -17,6 +17,7 @@ import dev.sera.toolkit.data.ThemePreference
 import dev.sera.toolkit.data.UpdateCheckResult
 import dev.sera.toolkit.data.UserSettings
 import dev.sera.toolkit.worker.DownloadCoordinator
+import dev.sera.toolkit.domain.HealthLight
 import dev.sera.toolkit.domain.HealthModel
 import dev.sera.toolkit.domain.HealthObservation
 import dev.sera.toolkit.domain.HealthState
@@ -43,6 +44,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -52,10 +54,18 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
+
+sealed interface PendingMainDownloadAction {
+    data object CurrentSelection : PendingMainDownloadAction
+    data object Batch : PendingMainDownloadAction
+    data class Retry(val taskId: String) : PendingMainDownloadAction
+}
 
 data class HomeUiState(
     val urlInput: String = "",
@@ -227,9 +237,23 @@ class MainViewModel internal constructor(
 
     val settings: StateFlow<UserSettings> = preferences.settings.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
+        started = SharingStarted.Eagerly,
         initialValue = UserSettings(),
     )
+
+    private var pendingDownloadAction: PendingMainDownloadAction? = null
+    private val enqueuingSelection = AtomicBoolean(false)
+    private val enqueuingBatch = AtomicBoolean(false)
+
+    fun setPendingDownloadAction(action: PendingMainDownloadAction?) {
+        pendingDownloadAction = action
+    }
+
+    fun consumePendingDownloadAction(): PendingMainDownloadAction? {
+        val current = pendingDownloadAction
+        pendingDownloadAction = null
+        return current
+    }
 
     val tasks: StateFlow<List<DownloadTaskRecord>> = downloadCoordinator.tasks.stateIn(
         scope = viewModelScope,
@@ -287,19 +311,22 @@ class MainViewModel internal constructor(
                 .map { it.serverUrl }
                 .distinctUntilChanged()
                 .collect { serverUrl ->
+                    _healthState.value = HealthState()
+                    _serviceInfo.value = null
                     refreshServerStatus(serverUrl)
                 }
         }
     }
 
-    fun refreshServerStatus(serverUrl: String = settings.value.serverUrl) {
+    fun refreshServerStatus(serverUrl: String? = null) {
         statusJob?.cancel()
         statusJob = viewModelScope.launch {
+            val resolvedServerUrl = serverUrl ?: preferences.settings.first().serverUrl
             val healthDeferred = async {
-                runCatchingCancellable { apiClient.fetchHealth(serverUrl) }
+                runCatchingCancellable { apiClient.fetchHealth(resolvedServerUrl) }
             }
             val infoDeferred = async {
-                runCatchingCancellable { apiClient.fetchServiceInfo(serverUrl) }
+                runCatchingCancellable { apiClient.fetchServiceInfo(resolvedServerUrl) }
             }
             val healthResult = healthDeferred.await()
             val infoResult = infoDeferred.await()
@@ -313,6 +340,24 @@ class MainViewModel internal constructor(
             infoResult.onSuccess { loaded ->
                 _serviceInfo.value = loaded
                 clampSelectionToLimit(loaded.limits.maxItemsPerJob)
+            }
+            val updated = _healthState.value
+            if (healthResult.isFailure && updated.light == HealthLight.UNKNOWN && updated.failures > 0) {
+                delay(3_000L)
+                val retryResult = runCatchingCancellable { apiClient.fetchHealth(resolvedServerUrl) }
+                _healthState.update { current ->
+                    retryResult.fold(
+                        onSuccess = { HealthModel.nextHealth(current, HealthObservation.Ok(it)) },
+                        onFailure = { HealthModel.nextHealth(current, HealthObservation.Failed) },
+                    )
+                }
+                if (_serviceInfo.value == null) {
+                    runCatchingCancellable { apiClient.fetchServiceInfo(resolvedServerUrl) }
+                        .onSuccess { loaded ->
+                            _serviceInfo.value = loaded
+                            clampSelectionToLimit(loaded.limits.maxItemsPerJob)
+                        }
+                }
             }
         }
     }
@@ -402,7 +447,8 @@ class MainViewModel internal constructor(
     private fun analyzeUrl(cleanUrl: String, keepBatch: List<String> = emptyList()) {
         analyzeJob?.cancel()
         analyzeJob = viewModelScope.launch {
-            val serverUrl = settings.value.serverUrl
+            val currentSettings = preferences.settings.first()
+            val serverUrl = currentSettings.serverUrl
             _homeState.update {
                 HomeUiState(
                     urlInput = cleanUrl,
@@ -416,7 +462,7 @@ class MainViewModel internal constructor(
                 val limit = maxItemsPerJob
                 val selectedIds = SelectionLogic.selectItemsUpToMax(resolved.items, limit)
                 val available = SelectionLogic.availableKinds(resolved, selectedIds)
-                val preferred = settings.value.preferredKind
+                val preferred = currentSettings.preferredKind
                 val startingKind = if (preferred != null && preferred in available) {
                     preferred
                 } else {
@@ -466,9 +512,6 @@ class MainViewModel internal constructor(
                 selectedKind = kind,
                 selectedLabel = label,
             )
-        }
-        viewModelScope.launch {
-            preferences.setPreferredKind(kind)
         }
     }
 
@@ -601,38 +644,49 @@ class MainViewModel internal constructor(
             .map { it.index }
         val cleanSourceUrl = state.analyzedUrl ?: ShareUrlParser.stripTrackingParams(info.url)
 
+        if (!enqueuingSelection.compareAndSet(false, true)) return
         viewModelScope.launch {
-            downloadCoordinator.enqueueResolved(
-                sourceUrl = cleanSourceUrl,
-                info = info,
-                optionIds = selection.optionIds,
-                selectedItemIndices = selectedIndices,
-                selectedKind = state.effectiveKind,
-                selectedQualityLabel = state.effectiveLabel,
-                packaging = state.packaging,
-                filename = state.filename,
-                trim = (trim as? TrimSummary.Valid)?.request,
-                subtitles = state.effectiveSubtitlesRequest,
-                maxItemsPerJob = _serviceInfo.value?.limits?.maxItemsPerJob,
-            )
-            emitSnackbar(resolveString(R.string.home_download_started), openDownloadsAction = true)
+            try {
+                downloadCoordinator.enqueueResolved(
+                    sourceUrl = cleanSourceUrl,
+                    info = info,
+                    optionIds = selection.optionIds,
+                    selectedItemIndices = selectedIndices,
+                    selectedKind = state.effectiveKind,
+                    selectedQualityLabel = state.effectiveLabel,
+                    packaging = state.packaging,
+                    filename = state.filename,
+                    trim = (trim as? TrimSummary.Valid)?.request,
+                    subtitles = state.effectiveSubtitlesRequest,
+                    maxItemsPerJob = maxItemsPerJob,
+                )
+                emitSnackbar(resolveString(R.string.home_download_started), openDownloadsAction = true)
+            } finally {
+                enqueuingSelection.set(false)
+            }
         }
     }
 
     fun enqueueBatchUrls() {
         val urls = _homeState.value.batchUrls
         if (urls.isEmpty()) return
+        if (!enqueuingBatch.compareAndSet(false, true)) return
+        _homeState.update { it.copy(batchUrls = emptyList()) }
         viewModelScope.launch {
-            downloadCoordinator.enqueueQuickUrls(
-                urls = urls,
-                preferredKind = settings.value.preferredKind,
-                maxItemsPerJob = _serviceInfo.value?.limits?.maxItemsPerJob,
-            )
-            _homeState.update { it.copy(batchUrls = emptyList()) }
-            emitSnackbar(
-                resolveString(R.string.home_batch_queued, urls.size),
-                openDownloadsAction = true,
-            )
+            try {
+                val currentSettings = preferences.settings.first()
+                downloadCoordinator.enqueueQuickUrls(
+                    urls = urls,
+                    preferredKind = currentSettings.preferredKind,
+                    maxItemsPerJob = maxItemsPerJob,
+                )
+                emitSnackbar(
+                    resolveString(R.string.home_batch_queued, urls.size),
+                    openDownloadsAction = true,
+                )
+            } finally {
+                enqueuingBatch.set(false)
+            }
         }
     }
 

@@ -138,6 +138,15 @@ internal class DisconnectDrainController {
 
     fun isConnected(): Boolean = synchronized(lock) { connected }
 
+    fun markDisconnectedIfIdle() {
+        synchronized(lock) {
+            if (activeTaskIds.isEmpty()) {
+                connected = false
+                pendingDisconnect = false
+            }
+        }
+    }
+
     fun reset() {
         synchronized(lock) {
             connected = false
@@ -511,7 +520,15 @@ class NodeForegroundService : Service() {
             preferences.settings.collectLatest { updated ->
                 val previous = latestSettingsRef.getAndSet(updated)
                 if (previous != null && claimRelevantSettingsChanged(previous, updated)) {
+                    val identityChanged = previous.nodeId != updated.nodeId ||
+                        previous.apiBaseUrl != updated.apiBaseUrl ||
+                        previous.nodeToken != updated.nodeToken
                     activeClaimCall.get()?.cancel()
+                    if (identityChanged && disconnectController.isConnected()) {
+                        serviceScope.launch {
+                            sendServerDisconnect(previous)
+                        }
+                    }
                 }
                 refreshNotification()
                 signalLoopWake()
@@ -666,6 +683,7 @@ class NodeForegroundService : Service() {
                     appVersion = BuildConfig.VERSION_NAME.take(64),
                     ytdlpVersion = toolsInfo?.ytdlpVersion?.take(64),
                     ffmpegVersion = toolsInfo?.ffmpegVersion?.take(64),
+                    platform = "android",
                 )
 
                 val claimStartId = commandSerializer?.latestStartId ?: 0
@@ -713,6 +731,7 @@ class NodeForegroundService : Service() {
                     if (!isActive) throw cancelled
                     logStore.debug("NET", "Claim poll interrupted; re-evaluating connection")
                 } catch (authError: FatalAuthException) {
+                    disconnectController.markDisconnectedIfIdle()
                     authFailures += 1
                     val authMessage = if (authError.statusCode == 403) {
                         "Node ID \"${settings.nodeId}\" rejected (HTTP 403). Match Node ID to SERA_EXTRACTION_NODE_TOKENS."

@@ -2,9 +2,11 @@ package dev.sera.node.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -138,7 +140,10 @@ data class NodeSettings(
     }
 }
 
-private val Context.nodeDataStore: DataStore<Preferences> by preferencesDataStore(name = "sera_node_prefs")
+private val Context.nodeDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "sera_node_prefs",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+)
 
 class NodePreferences internal constructor(
     private val dataStore: DataStore<Preferences>,

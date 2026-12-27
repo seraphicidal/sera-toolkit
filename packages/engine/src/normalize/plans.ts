@@ -72,7 +72,7 @@ function makeVideoPlan(input: VideoPlanInput): DownloadPlan {
   const { video, audio, container } = input;
   const videoSize = estimateSize(video, input.duration);
   const audioSize = audio ? estimateSize(audio, input.duration) : 0;
-  const total = videoSize !== undefined ? videoSize + (audioSize ?? 0) : undefined;
+  const total = videoSize !== undefined ? Math.round(videoSize + (audioSize ?? 0)) : undefined;
   const approximate = video.filesizeIsApproximate || (audio?.filesizeIsApproximate ?? false);
 
   const selector = audio ? `${video.id}+${audio.id}` : video.id;
@@ -322,9 +322,12 @@ export function buildImagePlans(info: YtdlpInfo, directUrl: string | undefined):
     IMAGE_EXTENSIONS.has(ext) ? ext : 'jpg',
     'jpg',
   );
-  const width = num(info.width);
-  const height = num(info.height);
-  const size = num(info.filesize) ?? num(info.filesize_approx);
+  const rawWidth = num(info.width);
+  const rawHeight = num(info.height);
+  const width = rawWidth !== undefined ? Math.round(rawWidth) : undefined;
+  const height = rawHeight !== undefined ? Math.round(rawHeight) : undefined;
+  const rawSize = num(info.filesize) ?? num(info.filesize_approx);
+  const size = rawSize !== undefined ? Math.round(rawSize) : undefined;
 
   return [
     {

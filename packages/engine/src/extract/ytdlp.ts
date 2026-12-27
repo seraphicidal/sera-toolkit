@@ -315,27 +315,29 @@ export async function download(request: DownloadRequest): Promise<void> {
     if (!line.startsWith(PROGRESS_PREFIX)) return;
 
     const [, status, downloaded, total, totalEstimate, speed, eta, formatId] = line.split(SEP);
-    const done = parseNumeric(downloaded);
-    if (done === undefined) return;
+    const rawDone = parseNumeric(downloaded);
+    if (rawDone === undefined) return;
+    const done = Math.round(rawDone);
 
     const streamKey = formatId && formatId !== 'NA' ? formatId : 'default';
     bytesByFormat.set(streamKey, done);
-    const bytesDownloaded = sum(bytesByFormat);
+    const bytesDownloaded = Math.round(sum(bytesByFormat));
     if (request.maxFilesizeBytes !== undefined && bytesDownloaded > request.maxFilesizeBytes) {
       sizeExceeded = true;
       sizeAbort.abort();
       return;
     }
 
-    const totalForStream = parseNumeric(total) ?? parseNumeric(totalEstimate);
-    if (totalForStream !== undefined) {
-      totalsByFormat.set(streamKey, Math.max(done, totalForStream));
+    const rawTotalForStream = parseNumeric(total) ?? parseNumeric(totalEstimate);
+    if (rawTotalForStream !== undefined) {
+      totalsByFormat.set(streamKey, Math.max(done, Math.round(rawTotalForStream)));
     }
-    const bytesTotal =
+    const rawBytesTotal =
       request.expectedTotalBytes ??
       (totalsByFormat.size === bytesByFormat.size && totalsByFormat.size > 0
         ? sum(totalsByFormat)
         : undefined);
+    const bytesTotal = rawBytesTotal !== undefined ? Math.round(rawBytesTotal) : undefined;
 
     if (bytesTotal && bytesTotal > 0) {
       lastPercent = Math.max(lastPercent, Math.min(99.5, (bytesDownloaded / bytesTotal) * 100));

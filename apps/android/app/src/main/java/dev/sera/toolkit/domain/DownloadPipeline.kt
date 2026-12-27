@@ -11,6 +11,7 @@ import dev.sera.toolkit.model.ErrorCodes
 import dev.sera.toolkit.model.Job
 import dev.sera.toolkit.model.JobError
 import dev.sera.toolkit.model.JobState
+import dev.sera.toolkit.model.MAX_SELECTED_ITEMS
 import dev.sera.toolkit.model.MediaInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -347,7 +348,7 @@ class DownloadPipeline(
             val selectedIds = SelectionLogic.selectItemsUpToMax(info.items, task.maxItemsPerJob)
             info.items.filter { it.id in selectedIds }
         }
-        val limit = task.maxItemsPerJob?.takeIf { it > 0 } ?: Int.MAX_VALUE
+        val limit = task.maxItemsPerJob?.takeIf { it > 0 } ?: MAX_SELECTED_ITEMS
         val cappedItems = targetItems.take(limit)
         return cappedItems.mapNotNull { item ->
             SelectionLogic.optionForItem(item, task.selectedKind, task.selectedQualityLabel)?.id

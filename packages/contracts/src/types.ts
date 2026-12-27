@@ -562,6 +562,8 @@ export interface NodeStatus {
   readonly appVersion?: string;
   readonly ytdlpVersion?: string;
   readonly ffmpegVersion?: string;
+  readonly platform?: string;
+  readonly lan?: boolean;
   readonly inFlight: number;
   readonly lastSeenMs: number;
   readonly healthy: boolean;

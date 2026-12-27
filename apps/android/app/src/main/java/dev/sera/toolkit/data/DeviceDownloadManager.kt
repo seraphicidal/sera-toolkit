@@ -108,21 +108,23 @@ class DeviceDownloadManager(
 
         try {
             val writtenBytes = withContext(Dispatchers.IO) {
-                runCatching { resolver.openFileDescriptor(itemUri, "rw") }.getOrNull()
+                val pfd = runCatching { resolver.openFileDescriptor(itemUri, "rw") }.getOrNull()
                     ?: resolver.openFileDescriptor(itemUri, "w")
-            }?.use { pfd ->
-                FileOutputStream(pfd.fileDescriptor).use { fos ->
-                    val sink = FileChannelSink(fos.channel)
-                    val written = resumableDownloader.downloadToSink(
-                        url = resolvedUrl,
-                        sink = sink,
-                        expectedSizeBytes = expectedSizeBytes,
-                        onProgress = onProgress,
-                    )
-                    withContext(Dispatchers.IO) { fos.flush() }
-                    written
+                    ?: throw IllegalStateException("Could not open MediaStore file descriptor.")
+                pfd.use { descriptor ->
+                    FileOutputStream(descriptor.fileDescriptor).use { fos ->
+                        val sink = FileChannelSink(fos.channel)
+                        val written = resumableDownloader.downloadToSink(
+                            url = resolvedUrl,
+                            sink = sink,
+                            expectedSizeBytes = expectedSizeBytes,
+                            onProgress = onProgress,
+                        )
+                        fos.flush()
+                        written
+                    }
                 }
-            } ?: throw IllegalStateException("Could not open MediaStore file descriptor.")
+            }
 
             withContext(Dispatchers.IO) {
                 val finalizeValues = ContentValues().apply {
@@ -439,7 +441,12 @@ class DeviceDownloadManager(
                 normalized.startsWith("image/") && normalized != "image/svg+xml" -> normalized
                 normalized == "application/zip" ||
                     normalized == "application/pdf" ||
-                    normalized == "text/plain" -> normalized
+                    normalized == "text/plain" ||
+                    normalized == "text/vtt" ||
+                    normalized == "application/x-subrip" ||
+                    normalized == "application/epub+zip" ||
+                    normalized == "application/x-7z-compressed" ||
+                    normalized == "application/x-tar" -> normalized
                 else -> "application/octet-stream"
             }
         }

@@ -52,6 +52,11 @@ class FormattersAndSafetyTest {
         assertEquals("image/jpeg", DeviceDownloadManager.safeViewMimeType("image/jpeg; charset=binary"))
         assertEquals("image/webp", DeviceDownloadManager.safeViewMimeType("image/webp"))
         assertEquals("application/zip", DeviceDownloadManager.safeViewMimeType("application/zip"))
+        assertEquals("text/vtt", DeviceDownloadManager.safeViewMimeType("text/vtt"))
+        assertEquals("application/x-subrip", DeviceDownloadManager.safeViewMimeType("application/x-subrip"))
+        assertEquals("application/epub+zip", DeviceDownloadManager.safeViewMimeType("application/epub+zip"))
+        assertEquals("application/x-7z-compressed", DeviceDownloadManager.safeViewMimeType("application/x-7z-compressed"))
+        assertEquals("application/x-tar", DeviceDownloadManager.safeViewMimeType("application/x-tar"))
         assertEquals("application/octet-stream", DeviceDownloadManager.safeViewMimeType("image/svg+xml"))
     }
 }

@@ -26,6 +26,7 @@ data class HealthLine(
     val label: String,
     val ok: Boolean,
     val note: String,
+    val pending: Boolean = false,
 )
 
 object HealthModel {
@@ -69,15 +70,18 @@ object HealthModel {
     }
 
     fun describeHealth(state: HealthState): List<HealthLine> {
-        val serverOk = state.failures < FAILURES_BEFORE_DOWN
+        val serverDown = state.failures >= FAILURES_BEFORE_DOWN
+        val checking = !serverDown && state.report == null
+        val serverOk = !serverDown && state.report != null
         val serverNote = when {
-            !serverOk -> "Not answering"
+            serverDown -> "Not answering"
             state.report != null -> "Answering"
+            state.failures > 0 -> "Retrying…"
             else -> "Checking…"
         }
-        val lines = mutableListOf(HealthLine("Server", serverOk, serverNote))
+        val lines = mutableListOf(HealthLine("Server", serverOk, serverNote, pending = checking))
         val report = state.report
-        if (report == null || !serverOk) return lines
+        if (report == null || serverDown) return lines
 
         for (check in report.checks) {
             val descriptor = knownChecks[check.name]

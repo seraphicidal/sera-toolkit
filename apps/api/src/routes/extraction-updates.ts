@@ -693,8 +693,15 @@ export function createExtractionUpdatesService(
     }
   };
 
+  const isAndroidNodeApkAsset = (name: string): boolean => {
+    const lower = name.toLowerCase();
+    return (
+      lower.endsWith('.apk') && (lower.includes('sera-node') || lower.includes('android-node'))
+    );
+  };
+
   const lookupAndroidRelease = async (): Promise<AndroidNodeAppUpdateInfo | undefined> => {
-    const url = `${githubApiBase}/repos/${androidRepo}/releases?per_page=10`;
+    const url = `${githubApiBase}/repos/${androidRepo}/releases?per_page=50`;
     const response = await fetchTextFromUpstream(url, githubHeaders());
     if (response.status === 404) return undefined;
     if (response.status >= 400) {
@@ -704,7 +711,7 @@ export function createExtractionUpdatesService(
     if (!parsedReleases.success) return undefined;
 
     for (const release of parsedReleases.data) {
-      if (release.draft) continue;
+      if (release.draft || release.prerelease) continue;
       const manifestAsset = release.assets.find((a) => a.name === 'android-node-manifest.json');
       if (manifestAsset) {
         const assetRes = await fetchTextFromUpstream(manifestAsset.browser_download_url, {
@@ -719,6 +726,7 @@ export function createExtractionUpdatesService(
         const info = parsedManifest.data;
         const apkAsset =
           (info.assetName ? release.assets.find((a) => a.name === info.assetName) : undefined) ??
+          release.assets.find((a) => isAndroidNodeApkAsset(a.name)) ??
           release.assets.find((a) => a.name.toLowerCase().endsWith('.apk'));
         const apkUrl = info.apkUrl ?? apkAsset?.browser_download_url;
         if (!apkUrl) continue;
@@ -736,7 +744,7 @@ export function createExtractionUpdatesService(
         };
       }
 
-      const apkAsset = release.assets.find((a) => a.name.toLowerCase().endsWith('.apk'));
+      const apkAsset = release.assets.find((a) => isAndroidNodeApkAsset(a.name));
       if (!apkAsset) continue;
       const tagMatch = /^.*?(\d+\.\d+\.\d+)\+(\d+)$/.exec(release.tag_name);
       if (!tagMatch?.[1] || !tagMatch[2]) continue;

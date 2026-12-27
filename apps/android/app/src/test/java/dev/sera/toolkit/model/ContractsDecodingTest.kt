@@ -216,4 +216,70 @@ class ContractsDecodingTest {
         )
         assertEquals("1080p", SelectionLogic.preferredLabelForKind(info, MediaKind.VIDEO, setOf("item-1")))
     }
+
+    @Test
+    fun decodesFractionalByteEstimatesByRounding() {
+        val mediaRaw = """
+            {
+              "id": "info-float",
+              "provider": "youtube",
+              "providerLabel": "YouTube",
+              "url": "https://youtu.be/float123",
+              "type": "single",
+              "title": "Float bytes",
+              "expiresIn": 600,
+              "items": [
+                {
+                  "id": "i1",
+                  "index": 0,
+                  "kind": "video",
+                  "filesizeBytes": 123456.7,
+                  "options": [
+                    {
+                      "id": "o1",
+                      "itemId": "i1",
+                      "kind": "video",
+                      "container": "mp4",
+                      "label": "720p",
+                      "filesizeBytes": 987654.4,
+                      "requiresConversion": false,
+                      "recommended": true
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val info = SeraJson.decodeFromString<MediaInfo>(mediaRaw)
+        assertEquals(123457L, info.items[0].filesizeBytes)
+        assertEquals(987654L, info.items[0].options[0].filesizeBytes)
+
+        val jobRaw = """
+            {
+              "id": "0123456789abcdef",
+              "state": "downloading",
+              "step": "Downloading",
+              "progress": { "percent": 42.5, "bytesDownloaded": 1000.6, "bytesTotal": 5000.2 },
+              "provider": "youtube",
+              "createdAt": "2026-12-26T00:00:00Z",
+              "updatedAt": "2026-12-26T00:00:01Z"
+            }
+        """.trimIndent()
+        val job = SeraJson.decodeFromString<Job>(jobRaw)
+        assertEquals(1001L, job.progress.bytesDownloaded)
+        assertEquals(5000L, job.progress.bytesTotal)
+    }
+
+    @Test
+    fun legalReportRequestAlwaysEncodesGoodFaithConfirmed() {
+        val req = LegalReportRequest(
+            targetUrl = "https://example.com/bad",
+            category = LegalReportCategory.COPYRIGHT,
+            explanation = "Detailed legal infringement notice for test verification.",
+            notifierName = "Tester",
+            notifierEmail = "tester@example.com",
+        )
+        val encoded = SeraJson.encodeToString(LegalReportRequest.serializer(), req)
+        assertTrue(encoded.contains("\"goodFaithConfirmed\":true"))
+    }
 }
