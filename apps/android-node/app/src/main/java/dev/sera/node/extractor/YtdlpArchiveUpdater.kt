@@ -1,5 +1,6 @@
 package dev.sera.node.extractor
 
+import dev.sera.node.data.NodeSettings
 import dev.sera.node.model.ToolUpdateResult
 import dev.sera.node.model.YtdlpUpdateInfo
 import kotlinx.coroutines.CancellationException
@@ -20,11 +21,19 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resumeWithException
 
 private val SHA256_HEX_REGEX = Regex("^[a-f0-9]{64}$")
+
+private data class ArchiveOriginTag(
+    val scheme: String,
+    val host: String,
+    val port: Int,
+)
 
 class YtdlpArchiveUpdater internal constructor(
     baseClient: OkHttpClient,
@@ -43,6 +52,31 @@ class YtdlpArchiveUpdater internal constructor(
     )
 
     private val downloadClient: OkHttpClient = baseClient.newBuilder()
+        .followRedirects(true)
+        .followSslRedirects(false)
+        .addInterceptor { chain ->
+            val req = chain.request()
+            val origin = ArchiveOriginTag(req.url.scheme, req.url.host, req.url.port)
+            chain.proceed(req.newBuilder().tag(ArchiveOriginTag::class.java, origin).build())
+        }
+        .addNetworkInterceptor { chain ->
+            val req = chain.request()
+            val origin = req.tag(ArchiveOriginTag::class.java)
+            val cleaned = if (
+                origin != null &&
+                req.header("Authorization") != null &&
+                (
+                    !req.url.scheme.equals(origin.scheme, ignoreCase = true) ||
+                        !req.url.host.equals(origin.host, ignoreCase = true) ||
+                        req.url.port != origin.port
+                    )
+            ) {
+                req.newBuilder().removeHeader("Authorization").build()
+            } else {
+                req
+            }
+            chain.proceed(cleaned)
+        }
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.MINUTES)
         .writeTimeout(30, TimeUnit.SECONDS)
@@ -73,14 +107,20 @@ class YtdlpArchiveUpdater internal constructor(
 
         val markerVersion = versionMarkerFile.takeIf { it.isFile }?.readText()?.trim()?.ifEmpty { null }
         val knownCurrent = currentInstalledVersion ?: markerVersion
+        val shaMarkerFile = File(versionMarkerFile.parentFile, "${versionMarkerFile.name}.sha256")
+        val persistedSha = shaMarkerFile.takeIf { it.isFile }
+            ?.readText()
+            ?.let { normalizeSha256(it) }
+            ?.takeIf { SHA256_HEX_REGEX.matches(it) }
+        val expectedLocalSha = manifestSha ?: persistedSha
 
         if (
             !force &&
-            manifestSha != null &&
+            expectedLocalSha != null &&
             targetBinaryFile.isFile &&
             targetBinaryFile.length() <= maxArchiveBytes &&
             knownCurrent == manifest.version &&
-            matchesSha256(targetBinaryFile, manifestSha)
+            matchesSha256(targetBinaryFile, expectedLocalSha)
         ) {
             return@withContext ToolUpdateResult(
                 updated = false,
@@ -91,7 +131,7 @@ class YtdlpArchiveUpdater internal constructor(
             )
         }
 
-        val baseOriginUrl = apiBaseUrl?.trim()?.trimEnd('/')?.toHttpUrlOrNull()
+        val baseOriginUrl = apiBaseUrl?.trim()?.let { NodeSettings.normalizeBaseUrl(it) }?.ifBlank { null }?.toHttpUrlOrNull()
         val allTargets = resolveTargets(
             apiBaseUrl = apiBaseUrl,
             proxyPath = manifest.proxyPath,
@@ -119,6 +159,37 @@ class YtdlpArchiveUpdater internal constructor(
         targetBinaryFile.parentFile?.mkdirs()
         val staging = File(targetBinaryFile.parentFile, "${targetBinaryFile.name}.download")
         val backup = File(targetBinaryFile.parentFile, "${targetBinaryFile.name}.old")
+        if (
+            manifestSha != null &&
+            staging.isFile &&
+            staging.length() in 100_000L..maxArchiveBytes &&
+            looksLikeZipappOrExecutable(staging) &&
+            matchesSha256(staging, manifestSha)
+        ) {
+            val performSwap: suspend () -> Unit = {
+                withContext(Dispatchers.IO) {
+                    installStagedBinary(staging, targetBinaryFile, backup)
+                    versionMarkerFile.writeText("${manifest.version}\n", Charsets.UTF_8)
+                    shaMarkerFile.writeText("$manifestSha\n", Charsets.UTF_8)
+                }
+            }
+            if (withSwapGate != null) {
+                withSwapGate(performSwap)
+            } else {
+                performSwap()
+            }
+            return@withContext ToolUpdateResult(
+                updated = true,
+                previousVersion = knownCurrent,
+                currentVersion = manifest.version,
+                sha256Verified = true,
+                message = if (knownCurrent != null) {
+                    "Updated yt-dlp $knownCurrent -> ${manifest.version}"
+                } else {
+                    "Installed yt-dlp ${manifest.version}"
+                },
+            )
+        }
         var lastError = "yt-dlp download failed"
 
         for (target in targets) {
@@ -134,16 +205,16 @@ class YtdlpArchiveUpdater internal constructor(
             val call = downloadClient.newCall(reqBuilder.build())
             try {
                 val response = awaitCall(call)
-                val stagedVerified = withImmediateCancelHook(onCancel = { call.cancel() }) {
-                    withContext(Dispatchers.IO) {
-                        response.use { res ->
-                            if (!res.isSuccessful) {
-                                lastError = "HTTP ${res.code} downloading ${target.url}"
-                                return@use false
+                val verifiedSha = try {
+                    withImmediateCancelHook(onCancel = { call.cancel() }) {
+                        withContext(Dispatchers.IO) {
+                            if (!response.isSuccessful) {
+                                lastError = "HTTP ${response.code} downloading ${target.url}"
+                                return@withContext null
                             }
-                            val sameOriginFinal = baseOriginUrl != null && isSameOrigin(baseOriginUrl, res.request.url)
+                            val sameOriginFinal = baseOriginUrl != null && isSameOrigin(baseOriginUrl, response.request.url)
                             val headerSha = if (target.sendAuthHeader && sameOriginFinal) {
-                                res.header("X-Sera-Sha256")?.let { normalizeSha256(it) }
+                                response.header("X-Sera-Sha256")?.let { normalizeSha256(it) }
                                     ?.takeIf { SHA256_HEX_REGEX.matches(it) }
                             } else {
                                 null
@@ -151,21 +222,21 @@ class YtdlpArchiveUpdater internal constructor(
                             val expectedSha = manifestSha ?: headerSha
                             if (expectedSha == null) {
                                 lastError = "Missing yt-dlp SHA-256 verification header"
-                                return@use false
+                                return@withContext null
                             }
-                            val body = res.body ?: run {
+                            val body = response.body ?: run {
                                 lastError = "Empty yt-dlp response body"
-                                return@use false
+                                return@withContext null
                             }
                             val declaredBytes = maxOf(
                                 body.contentLength(),
-                                res.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L,
+                                response.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L,
                             )
                             if (declaredBytes > maxArchiveBytes) {
                                 call.cancel()
                                 staging.delete()
                                 lastError = "yt-dlp payload exceeds maximum size ($declaredBytes > $maxArchiveBytes bytes)"
-                                return@use false
+                                return@withContext null
                             }
                             val digest = MessageDigest.getInstance("SHA-256")
                             val buffer = ByteArray(65_536)
@@ -192,30 +263,33 @@ class YtdlpArchiveUpdater internal constructor(
                             if (totalBytes < 100_000L) {
                                 staging.delete()
                                 lastError = "Downloaded yt-dlp payload too small ($totalBytes bytes)"
-                                return@use false
+                                return@withContext null
                             }
 
                             if (!looksLikeZipappOrExecutable(staging)) {
                                 staging.delete()
                                 lastError = "Downloaded yt-dlp payload is not a valid zipapp"
-                                return@use false
+                                return@withContext null
                             }
 
                             val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                             if (actualSha != expectedSha) {
                                 staging.delete()
                                 lastError = "SHA-256 mismatch for yt-dlp (expected $expectedSha, got $actualSha)"
-                                return@use false
+                                return@withContext null
                             }
-                            true
+                            actualSha
                         }
                     }
+                } finally {
+                    response.close()
                 }
-                if (stagedVerified) {
+                if (verifiedSha != null) {
                     val performSwap: suspend () -> Unit = {
                         withContext(Dispatchers.IO) {
                             installStagedBinary(staging, targetBinaryFile, backup)
                             versionMarkerFile.writeText("${manifest.version}\n", Charsets.UTF_8)
+                            shaMarkerFile.writeText("$verifiedSha\n", Charsets.UTF_8)
                         }
                     }
                     if (withSwapGate != null) {
@@ -303,6 +377,10 @@ class YtdlpArchiveUpdater internal constructor(
                 }
 
                 override fun onResponse(call: Call, response: Response) {
+                    if (!cont.isActive) {
+                        response.close()
+                        return
+                    }
                     cont.resume(response) { _, res, _ ->
                         res.close()
                     }
@@ -356,32 +434,40 @@ class YtdlpArchiveUpdater internal constructor(
                 a.port == b.port
         }
 
+        private fun isSafeRelativeProxyPath(path: String): Boolean {
+            if (!path.startsWith("/") || path.startsWith("//") || path.contains('\\')) return false
+            if (path.any { it.code < 0x20 || it.code == 0x7F }) return false
+            val withoutQuery = path.substringBefore('?').substringBefore('#')
+            return withoutQuery.split('/').none { segment ->
+                if (segment == "..") return@none true
+                val decoded = try {
+                    URLDecoder.decode(segment, StandardCharsets.UTF_8.name())
+                } catch (_: IllegalArgumentException) {
+                    return@none true
+                }
+                decoded == ".." || decoded.contains('/') || decoded.contains('\\')
+            }
+        }
+
         fun resolveTargets(
             apiBaseUrl: String?,
             proxyPath: String?,
             directUrl: String?,
         ): List<UpdateTarget> {
             val targets = mutableListOf<UpdateTarget>()
-            val cleanBase = apiBaseUrl?.trim()?.trimEnd('/')?.ifBlank { null }
+            val cleanBase = apiBaseUrl?.trim()?.let { NodeSettings.normalizeBaseUrl(it) }?.ifBlank { null }
             val baseHttpUrl = cleanBase?.toHttpUrlOrNull()
             val cleanProxy = proxyPath?.trim()?.ifBlank { null }
             if (cleanBase != null && baseHttpUrl != null && cleanProxy != null) {
                 val resolved = when {
-                    cleanProxy.startsWith("//") || cleanProxy.contains('\\') -> null
                     cleanProxy.startsWith("http://", ignoreCase = true) ||
                         cleanProxy.startsWith("https://", ignoreCase = true) -> {
-                        val parsedProxy = cleanProxy.toHttpUrlOrNull()
-                        if (parsedProxy != null && isSameOrigin(baseHttpUrl, parsedProxy)) {
-                            parsedProxy.toString()
-                        } else {
-                            null
-                        }
+                        cleanProxy.toHttpUrlOrNull()?.takeIf { isSameOrigin(baseHttpUrl, it) }?.toString()
                     }
                     else -> {
                         val path = if (cleanProxy.startsWith("/")) cleanProxy else "/$cleanProxy"
-                        val candidate = "$cleanBase$path".toHttpUrlOrNull()
-                        if (candidate != null && isSameOrigin(baseHttpUrl, candidate) && !cleanProxy.contains("..")) {
-                            candidate.toString()
+                        if (isSafeRelativeProxyPath(path)) {
+                            "$cleanBase$path".toHttpUrlOrNull()?.takeIf { isSameOrigin(baseHttpUrl, it) }?.toString()
                         } else {
                             null
                         }

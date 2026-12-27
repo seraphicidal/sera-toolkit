@@ -48,7 +48,7 @@ class FfmpegMediaProcessor(
         output: File,
         spec: ConversionSpec,
         source: FfprobeResult,
-        threads: Int = 2,
+        threads: Int = defaultFfmpegThreads(),
         maxOutputBytes: Long? = null,
     ): List<String> {
         val args = mutableListOf(
@@ -70,10 +70,19 @@ class FfmpegMediaProcessor(
         when (spec) {
             is ConversionSpec.Audio -> {
                 args.addAll(audioArgs(spec, source.audio?.codec))
-                args.addAll(listOf("-map_metadata", "0", "-id3v2_version", "3"))
+                args.addAll(listOf("-map_metadata", "0"))
+                if (spec.container == "mp3") {
+                    args.addAll(listOf("-id3v2_version", "3"))
+                }
+                if (spec.container == "m4a") {
+                    args.addAll(listOf("-movflags", "+faststart"))
+                }
             }
             is ConversionSpec.Remux -> {
                 args.addAll(listOf("-c", "copy"))
+                if (spec.container == "mp4") {
+                    args.add("-sn")
+                }
                 if (spec.container == "mp4" || spec.container == "mov") {
                     args.addAll(listOf("-movflags", "+faststart"))
                 }
@@ -104,27 +113,32 @@ class FfmpegMediaProcessor(
                     if (videoCompatible && audioCompatible) {
                         args.addAll(listOf("-c", "copy", "-movflags", "+faststart"))
                     } else {
-                        args.addAll(
-                            listOf(
-                                "-c:v",
-                                "libx264",
-                                "-preset",
-                                "veryfast",
-                                "-crf",
-                                "23",
-                                "-pix_fmt",
-                                "yuv420p",
-                                "-vf",
-                                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-                                "-movflags",
-                                "+faststart",
-                            ),
-                        )
-                        if (source.audio != null) {
-                            args.addAll(listOf("-c:a", "aac", "-b:a", "160k"))
+                        if (videoCompatible) {
+                            args.addAll(listOf("-c:v", "copy"))
                         } else {
-                            args.add("-an")
+                            args.addAll(
+                                listOf(
+                                    "-c:v",
+                                    "libx264",
+                                    "-preset",
+                                    "veryfast",
+                                    "-crf",
+                                    "23",
+                                    "-pix_fmt",
+                                    "yuv420p",
+                                    "-vf",
+                                    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                                ),
+                            )
                         }
+                        if (source.audio == null) {
+                            args.add("-an")
+                        } else if (audioCompatible) {
+                            args.addAll(listOf("-c:a", "copy"))
+                        } else {
+                            args.addAll(listOf("-c:a", "aac", "-b:a", "160k"))
+                        }
+                        args.addAll(listOf("-movflags", "+faststart"))
                     }
                 } else {
                     val videoCompatible =
@@ -138,26 +152,32 @@ class FfmpegMediaProcessor(
                     if (videoCompatible && audioCompatible) {
                         args.addAll(listOf("-c", "copy"))
                     } else {
-                        args.addAll(
-                            listOf(
-                                "-c:v",
-                                "libvpx-vp9",
-                                "-deadline",
-                                "good",
-                                "-cpu-used",
-                                "4",
-                                "-crf",
-                                "32",
-                                "-b:v",
-                                "0",
-                                "-row-mt",
-                                "1",
-                            ),
-                        )
-                        if (source.audio != null) {
-                            args.addAll(listOf("-c:a", "libopus", "-b:a", "128k"))
+                        if (videoCompatible) {
+                            args.addAll(listOf("-c:v", "copy"))
                         } else {
+                            args.addAll(
+                                listOf(
+                                    "-c:v",
+                                    "libvpx-vp9",
+                                    "-deadline",
+                                    "good",
+                                    "-cpu-used",
+                                    "4",
+                                    "-crf",
+                                    "32",
+                                    "-b:v",
+                                    "0",
+                                    "-row-mt",
+                                    "1",
+                                ),
+                            )
+                        }
+                        if (source.audio == null) {
                             args.add("-an")
+                        } else if (audioCompatible) {
+                            args.addAll(listOf("-c:a", "copy"))
+                        } else {
+                            args.addAll(listOf("-c:a", "libopus", "-b:a", "128k"))
                         }
                     }
                 }
@@ -173,7 +193,8 @@ class FfmpegMediaProcessor(
 
     private fun audioArgs(spec: ConversionSpec.Audio, sourceAudioCodec: String?): List<String> {
         val copyable = COPYABLE_AUDIO[spec.container].orEmpty()
-        if (sourceAudioCodec != null && sourceAudioCodec in copyable) {
+        val normalizedCodec = sourceAudioCodec?.lowercase()
+        if (normalizedCodec != null && normalizedCodec in copyable) {
             return listOf("-vn", "-c:a", "copy")
         }
         val encoder = AUDIO_ENCODERS[spec.container]
@@ -191,7 +212,7 @@ class FfmpegMediaProcessor(
         spec: ConversionSpec,
         durationSeconds: Double? = null,
         maxOutputBytes: Long? = null,
-        threads: Int = 2,
+        threads: Int = defaultFfmpegThreads(),
         timeoutMs: Long,
         isCancelled: () -> Boolean = { false },
         onProgress: (Double) -> Unit = {},
@@ -258,7 +279,7 @@ class FfmpegMediaProcessor(
         input: File,
         output: File,
         range: RemoteTrimRange,
-        threads: Int = 2,
+        threads: Int = defaultFfmpegThreads(),
         maxOutputBytes: Long? = null,
         timeoutMs: Long,
         isCancelled: () -> Boolean = { false },
@@ -273,6 +294,13 @@ class FfmpegMediaProcessor(
         }
         val copy = !hasVideo || copyIsAccurate(range.start, keyframe)
         val length = range.end?.minus(range.start)
+        if (length != null && (!length.isFinite() || length <= 0.05)) {
+            throw seraError(
+                SeraErrorCode.CONVERSION_FAILED,
+                message = "The selected trim range is too short.",
+                detail = "trim length must exceed 0.05s (got $length)",
+            )
+        }
 
         val args = mutableListOf(
             "-hide_banner",
@@ -291,7 +319,7 @@ class FfmpegMediaProcessor(
         if (copy) {
             args.addAll(listOf("-c", "copy"))
         } else {
-            args.addAll(reencodeTrimArgs(extension))
+            args.addAll(reencodeTrimArgs(extension, source.audio?.codec))
         }
         args.addAll(
             listOf(
@@ -384,9 +412,13 @@ class FfmpegMediaProcessor(
         val oggCover = extension == "opus" && coverPath != null
         if (extension == "opus" && coverPath != null) {
             val jpeg = withContext(Dispatchers.IO) { coverPath.readBytes() }
-            val cover = executor.probeMedia(coverPath, timeoutMs = 30_000L, isCancelled = isCancelled)
-            val width = cover.video?.width ?: 0
-            val height = cover.video?.height ?: 0
+            val parsedDims = parseJpegDimensions(jpeg)
+            val (width, height) = if (parsedDims != null) {
+                parsedDims
+            } else {
+                val cover = executor.probeMedia(coverPath, timeoutMs = 30_000L, isCancelled = isCancelled)
+                (cover.video?.width ?: 0) to (cover.video?.height ?: 0)
+            }
             lines.add("METADATA_BLOCK_PICTURE=${escapeMetadata(pictureBlock(jpeg, width, height))}")
         }
 
@@ -421,6 +453,9 @@ class FfmpegMediaProcessor(
         if (extension == "mp3") {
             args.addAll(listOf("-id3v2_version", "3"))
         }
+        if (extension == "m4a") {
+            args.addAll(listOf("-movflags", "+faststart"))
+        }
         args.add(output.absolutePath)
 
         val result = executor.runFfmpeg(
@@ -439,13 +474,58 @@ class FfmpegMediaProcessor(
     }
 }
 
+internal fun defaultFfmpegThreads(): Int =
+    Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+
+internal fun isAudioCompatibleWithContainer(container: String, sourceAudioCodec: String?): Boolean {
+    val aCodec = sourceAudioCodec?.lowercase()?.trim().orEmpty()
+    if (aCodec.isEmpty()) return false
+    return when (container.lowercase()) {
+        "mp4", "mov", "m4v" -> aCodec == "aac" || aCodec.startsWith("mp4a") || aCodec == "mp3"
+        "webm" -> aCodec == "opus" || aCodec == "vorbis"
+        "mkv" -> true
+        else -> aCodec in COPYABLE_AUDIO[container.lowercase()].orEmpty()
+    }
+}
+
+internal fun parseJpegDimensions(jpeg: ByteArray): Pair<Int, Int>? {
+    if (jpeg.size < 4) return null
+    if ((jpeg[0].toInt() and 0xFF) != 0xFF || (jpeg[1].toInt() and 0xFF) != 0xD8) return null
+    var i = 2
+    while (i < jpeg.size) {
+        if ((jpeg[i].toInt() and 0xFF) != 0xFF) return null
+        while (i < jpeg.size && (jpeg[i].toInt() and 0xFF) == 0xFF) {
+            i += 1
+        }
+        if (i >= jpeg.size) return null
+        val marker = jpeg[i].toInt() and 0xFF
+        i += 1
+        if (marker == 0xD9 || marker == 0xDA) return null
+        if (marker == 0x00 || marker == 0x01 || marker in 0xD0..0xD8) continue
+        if (i + 1 >= jpeg.size) return null
+        val segmentLength = ((jpeg[i].toInt() and 0xFF) shl 8) or (jpeg[i + 1].toInt() and 0xFF)
+        if (segmentLength < 2 || i + segmentLength > jpeg.size) return null
+        if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) {
+            if (segmentLength < 7 || i + 6 >= jpeg.size) return null
+            val height = ((jpeg[i + 3].toInt() and 0xFF) shl 8) or (jpeg[i + 4].toInt() and 0xFF)
+            val width = ((jpeg[i + 5].toInt() and 0xFF) shl 8) or (jpeg[i + 6].toInt() and 0xFF)
+            return if (width > 0 && height > 0) width to height else null
+        }
+        i += segmentLength
+    }
+    return null
+}
+
 fun copyIsAccurate(start: Double, keyframe: Double?): Boolean {
     if (start <= 0.0) return true
     return keyframe != null && (start - keyframe) <= KEYFRAME_TOLERANCE_SECONDS
 }
 
-private fun reencodeTrimArgs(extension: String): List<String> {
+internal fun reencodeTrimArgs(extension: String, sourceAudioCodec: String? = null): List<String> {
     if (extension in AUDIO_ONLY_EXTENSIONS) {
+        if (isAudioCompatibleWithContainer(extension, sourceAudioCodec)) {
+            return listOf("-vn", "-c:a", "copy")
+        }
         return when (extension) {
             "mp3" -> listOf("-vn", "-c:a", "libmp3lame", "-b:a", "192k")
             "opus" -> listOf("-vn", "-c:a", "libopus", "-b:a", "160k")
@@ -455,10 +535,13 @@ private fun reencodeTrimArgs(extension: String): List<String> {
             else -> listOf("-vn", "-c:a", "aac", "-b:a", "192k")
         }
     }
-    if (extension == "webm") {
-        return videoCodecArgs(extension) + listOf("-c:a", "libopus", "-b:a", "160k")
+    val audioTrimArgs = when {
+        sourceAudioCodec == null -> listOf("-an")
+        isAudioCompatibleWithContainer(extension, sourceAudioCodec) -> listOf("-c:a", "copy")
+        extension == "webm" -> listOf("-c:a", "libopus", "-b:a", "160k")
+        else -> listOf("-c:a", "aac", "-b:a", "192k")
     }
-    return videoCodecArgs(extension) + listOf("-c:a", "aac", "-b:a", "192k")
+    return videoCodecArgs(extension) + audioTrimArgs
 }
 
 private fun videoCodecArgs(extension: String): List<String> {
@@ -490,8 +573,8 @@ private fun videoCodecArgs(extension: String): List<String> {
     )
 }
 
-private fun escapeMetadata(value: String): String =
-    value.replace(Regex("""[=;#\\\r\n]""")) { "\\${it.value}" }
+internal fun escapeMetadata(value: String): String =
+    value.replace("\r", "").replace(Regex("""[=;#\\\n]""")) { "\\${it.value}" }
 
 fun pictureBlock(jpeg: ByteArray, width: Int, height: Int): String {
     val mime = "image/jpeg".toByteArray(Charsets.US_ASCII)

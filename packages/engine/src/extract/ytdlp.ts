@@ -14,6 +14,7 @@ export interface YtdlpOptions {
   readonly ffmpegPath?: string;
   readonly proxy?: string;
   readonly noProxy?: readonly string[];
+  readonly cacheDir?: string;
 
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
@@ -28,6 +29,7 @@ export interface DownloadRequest extends YtdlpOptions {
   readonly workdir: string;
   readonly outputTemplate: string;
   readonly maxFilesizeBytes?: number;
+  readonly concurrentFragments?: number;
   readonly proxy?: string;
 
   readonly mergeContainer?: string;
@@ -126,8 +128,16 @@ export function ytdlpNoProxy(
 }
 
 function ytdlpEnv(options: YtdlpOptions): NodeJS.ProcessEnv | undefined {
-  const value = ytdlpNoProxy(options);
-  return value ? { NO_PROXY: value, no_proxy: value } : undefined;
+  const noProxy = ytdlpNoProxy(options);
+  const env: NodeJS.ProcessEnv = {};
+  if (noProxy) {
+    env.NO_PROXY = noProxy;
+    env.no_proxy = noProxy;
+  }
+  if (options.cacheDir) {
+    env.XDG_CACHE_HOME = options.cacheDir;
+  }
+  return Object.keys(env).length > 0 ? env : undefined;
 }
 
 export function headerArgs(headers: FetchHeaders | undefined): string[] {
@@ -156,6 +166,7 @@ function baseArgs(options: YtdlpOptions): string[] {
     '--extractor-retries',
     '2',
   ];
+  if (options.cacheDir) args.push('--cache-dir', options.cacheDir);
   if (options.ffmpegPath) args.push('--ffmpeg-location', options.ffmpegPath);
   if (options.proxy) args.push('--proxy', options.proxy);
   for (const extractorArg of options.extractorArgs ?? []) {
@@ -165,6 +176,88 @@ function baseArgs(options: YtdlpOptions): string[] {
   const useExtractors = options.useExtractors ?? 'default,-generic';
   args.push('--use-extractors', useExtractors);
   return args;
+}
+
+export const MAX_RAW_INFO_JSON_BYTES = 2 * 1024 * 1024;
+
+const STRIPPED_INFO_FIELDS = new Set([
+  'thumbnails',
+  'heatmap',
+  'chapters',
+  'description',
+  'comments',
+  'tags',
+  'categories',
+  'cast',
+  'creators',
+  'subtitles_info',
+  'automatic_captions_info',
+]);
+
+function stripInfoBloat(
+  record: Record<string, unknown>,
+  options: { readonly trimAutoCaptions: boolean; readonly stripStoryboards: boolean },
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (key === '_rawJson' || STRIPPED_INFO_FIELDS.has(key)) continue;
+    if (key === 'formats' && options.stripStoryboards && Array.isArray(value)) {
+      out[key] = value.filter((item) => {
+        if (!item || typeof item !== 'object') return false;
+        const format = item as { ext?: unknown; protocol?: unknown };
+        return format.ext !== 'mhtml' && format.protocol !== 'mhtml';
+      });
+      continue;
+    }
+    if (
+      key === 'automatic_captions' &&
+      options.trimAutoCaptions &&
+      value &&
+      typeof value === 'object' &&
+      !Array.isArray(value)
+    ) {
+      const lang = typeof record.language === 'string' ? record.language : undefined;
+      const kept: Record<string, unknown> = {};
+      for (const [captionLang, tracks] of Object.entries(value as Record<string, unknown>)) {
+        if (captionLang.endsWith('-orig') || (lang !== undefined && captionLang === lang)) {
+          kept[captionLang] = tracks;
+        }
+      }
+      if (Object.keys(kept).length > 0) out[key] = kept;
+      continue;
+    }
+    if (key === 'entries' && Array.isArray(value)) {
+      out[key] = (value as unknown[]).map((entry: unknown) =>
+        entry && typeof entry === 'object' && !Array.isArray(entry)
+          ? stripInfoBloat(entry as Record<string, unknown>, options)
+          : entry,
+      );
+      continue;
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+export function compactInfoJson(
+  info: YtdlpInfo,
+  maxBytes = MAX_RAW_INFO_JSON_BYTES,
+): string | undefined {
+  try {
+    const raw = info as Record<string, unknown>;
+    const firstPass = JSON.stringify(
+      stripInfoBloat(raw, { trimAutoCaptions: false, stripStoryboards: true }),
+    );
+    if (Buffer.byteLength(firstPass, 'utf8') <= maxBytes) return firstPass;
+
+    const trimmed = JSON.stringify(
+      stripInfoBloat(raw, { trimAutoCaptions: true, stripStoryboards: true }),
+    );
+    if (Buffer.byteLength(trimmed, 'utf8') <= maxBytes) return trimmed;
+    return undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export async function dumpInfo(
@@ -209,8 +302,11 @@ export async function dumpInfo(
     });
   }
   assertNotDrmProtected(parsed);
-  if (result.stdout.length <= 1024 * 1024) {
-    return { ...parsed, _rawJson: result.stdout };
+  if (!options.flatPlaylist) {
+    const compacted = compactInfoJson(parsed);
+    if (compacted !== undefined) {
+      return { ...parsed, _rawJson: compacted };
+    }
   }
   return parsed;
 }
@@ -249,6 +345,11 @@ export async function download(request: DownloadRequest): Promise<void> {
     args.push('--yes-playlist', '--playlist-items', String(request.playlistItem));
   }
 
+  const concurrentFragments = Math.max(
+    1,
+    Math.min(16, Math.trunc(request.concurrentFragments ?? 8)),
+  );
+
   args.push(
     '--newline',
     '--progress',
@@ -257,9 +358,9 @@ export async function download(request: DownloadRequest): Promise<void> {
     '--progress-template',
     POSTPROCESS_TEMPLATE,
     '--concurrent-fragments',
-    '4',
+    String(concurrentFragments),
     '--buffer-size',
-    '64K',
+    '256K',
     '--paths',
     `temp:${request.workdir}`,
     '--paths',
@@ -399,6 +500,7 @@ export interface SubtitleDownloadRequest extends YtdlpOptions {
   readonly auto: boolean;
   readonly format: 'srt' | 'vtt';
   readonly playlistItem?: number;
+  readonly loadInfoJsonPath?: string;
 }
 
 export async function downloadSubtitles(request: SubtitleDownloadRequest): Promise<string> {
@@ -422,9 +524,12 @@ export async function downloadSubtitles(request: SubtitleDownloadRequest): Promi
     `home:${request.workdir}`,
     '--output',
     'subtitle.%(ext)s',
-    '--',
-    request.url,
   );
+  if (request.loadInfoJsonPath) {
+    args.push('--load-info-json', request.loadInfoJsonPath);
+  } else {
+    args.push('--', request.url);
+  }
 
   const env = ytdlpEnv(request);
   const result = await run(request.binary, {

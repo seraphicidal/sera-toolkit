@@ -84,12 +84,64 @@ export function readHistory(store: Store | undefined = browserStore()): HistoryE
   }
 }
 
-function write(store: Store | undefined, entries: readonly HistoryEntry[]): void {
-  try {
-    if (entries.length) store?.setItem(HISTORY_KEY, JSON.stringify(entries));
-    else store?.removeItem(HISTORY_KEY);
-  } catch {}
+function isQuotaError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as {
+    readonly name?: unknown;
+    readonly code?: unknown;
+    readonly message?: unknown;
+  };
+  return (
+    err.name === 'QuotaExceededError' ||
+    err.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    err.code === 22 ||
+    err.code === 1014 ||
+    err.message === 'QuotaExceededError'
+  );
+}
+
+function stripFiles(entry: HistoryEntry): HistoryEntry {
+  if (entry.files === undefined) return entry;
+  const { files: _files, ...rest } = entry;
+  return rest;
+}
+
+function write(store: Store | undefined, entries: readonly HistoryEntry[]): HistoryEntry[] {
+  let stored: HistoryEntry[] = [...entries];
+  if (store) {
+    if (!entries.length) {
+      try {
+        store.removeItem(HISTORY_KEY);
+      } catch {}
+    } else {
+      const trySave = (candidate: readonly HistoryEntry[]): 'ok' | 'quota' | 'other' => {
+        try {
+          store.setItem(HISTORY_KEY, JSON.stringify(candidate));
+          stored = [...candidate];
+          return 'ok';
+        } catch (error) {
+          return isQuotaError(error) ? 'quota' : 'other';
+        }
+      };
+
+      const initial = trySave(entries);
+      if (initial === 'quota') {
+        const compacted = entries.map((entry, index) => (index === 0 ? entry : stripFiles(entry)));
+        const hadOlderFiles = entries.some(
+          (entry, index) => index > 0 && entry.files !== undefined,
+        );
+        let status: 'ok' | 'quota' | 'other' = hadOlderFiles ? trySave(compacted) : 'quota';
+        for (let len = compacted.length - 1; status === 'quota' && len >= 1; len -= 1) {
+          status = trySave(compacted.slice(0, len));
+        }
+        if (status === 'quota' && compacted[0]?.files !== undefined) {
+          trySave([stripFiles(compacted[0])]);
+        }
+      }
+    }
+  }
   if (typeof window !== 'undefined') window.dispatchEvent(new Event(HISTORY_EVENT));
+  return stored;
 }
 
 export function addToHistory(
@@ -100,8 +152,7 @@ export function addToHistory(
     0,
     HISTORY_LIMIT,
   );
-  write(store, next);
-  return next;
+  return write(store, next);
 }
 
 export function clearHistory(store: Store | undefined = browserStore()): void {

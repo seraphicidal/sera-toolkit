@@ -1,6 +1,5 @@
 import type { ProviderCapabilities } from '@sera/contracts/types';
 import { SeraError, seraError } from '../errors.js';
-import type { ExtractionStrategy } from '../extract/strategy.js';
 import { ensureRecommendations } from '../normalize/plans.js';
 import { isSafeProviderMediaUrl, normalizeContainer } from './direct.js';
 import { urlExtension } from '../security/url.js';
@@ -28,33 +27,20 @@ export class BlueskyProvider extends YtdlpProvider {
     return true;
   }
 
-  protected override strategies(
-    _url: URL,
-    _context: ProviderContext,
-  ): readonly ExtractionStrategy[] {
-    return [
-      {
-        id: 'ytdlp',
-        label: 'the extractor',
-        run: (target, ctx) => this.runExtractor(target, ctx),
-      },
-      {
-        id: 'at-protocol',
-        label: "Bluesky's public API",
-        answers: ['UNSUPPORTED_MEDIA', 'FORMAT_UNAVAILABLE'],
-        run: (target, ctx) => this.resolveImages(target, ctx),
-      },
-    ];
+  override async resolve(url: URL, context: ProviderContext): Promise<ResolvedMedia> {
+    const images = await this.tryResolveImages(url, context);
+    if (images) return images;
+    return this.runExtractor(url, context);
   }
 
-  private async resolveImages(url: URL, context: ProviderContext): Promise<ResolvedMedia> {
-    const original = seraError('UNSUPPORTED_SOURCE', {
-      detail: 'bluesky: not a post URL this API can read',
-    });
+  private async tryResolveImages(
+    url: URL,
+    context: ProviderContext,
+  ): Promise<ResolvedMedia | undefined> {
     const parts = url.pathname.split('/').filter(Boolean);
     const actor = parts[1];
     const rkey = parts[3];
-    if (!actor || !rkey || parts[0] !== 'profile' || parts[2] !== 'post') throw original;
+    if (!actor || !rkey || parts[0] !== 'profile' || parts[2] !== 'post') return undefined;
 
     let post: BlueskyPost;
     try {
@@ -67,11 +53,11 @@ export class BlueskyProvider extends YtdlpProvider {
       ) {
         throw error;
       }
-      throw original;
+      return undefined;
     }
 
     const images = imagesIn(post, context);
-    if (!images.length) throw original;
+    if (!images.length) return undefined;
 
     const author = nonEmpty(post.author?.displayName) ?? post.author?.handle;
     const text = typeof post.record?.text === 'string' ? post.record.text.trim() : '';

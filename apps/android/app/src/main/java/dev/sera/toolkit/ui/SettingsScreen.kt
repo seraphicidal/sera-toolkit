@@ -36,9 +36,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,7 +73,14 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalSeraPalette.current
-    var urlDraft by remember(settings.serverUrl) { mutableStateOf(settings.serverUrl) }
+    var urlDraft by rememberSaveable { mutableStateOf(settings.serverUrl) }
+    var lastSyncedServerUrl by rememberSaveable { mutableStateOf(settings.serverUrl) }
+    LaunchedEffect(settings.serverUrl) {
+        if (settings.serverUrl != lastSyncedServerUrl) {
+            urlDraft = settings.serverUrl
+            lastSyncedServerUrl = settings.serverUrl
+        }
+    }
 
     Column(
         modifier = modifier
@@ -107,8 +115,13 @@ fun SettingsScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Button(
-                    onClick = { onSaveServerUrl(urlDraft) },
-                    enabled = urlDraft.isNotBlank(),
+                    onClick = {
+                        val submitted = urlDraft
+                        onSaveServerUrl(submitted)
+                        if (submitted.isBlank() && settings.serverUrl == DEFAULT_SERVER_URL) {
+                            urlDraft = DEFAULT_SERVER_URL
+                        }
+                    },
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = palette.accent,
@@ -119,7 +132,7 @@ fun SettingsScreen(
                 }
                 OutlinedButton(
                     onClick = { onTestConnection(urlDraft) },
-                    enabled = connectionTestState !is ConnectionTestState.Testing && urlDraft.isNotBlank(),
+                    enabled = connectionTestState !is ConnectionTestState.Testing,
                     shape = RoundedCornerShape(10.dp),
                 ) {
                     if (connectionTestState is ConnectionTestState.Testing) {

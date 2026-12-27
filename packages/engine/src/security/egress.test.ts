@@ -307,6 +307,22 @@ describe('upstream proxy chaining', () => {
     expect(res.status).toBe(403);
     expect(upstreamRequests).toHaveLength(0);
   });
+
+  it('returns 502 when upstream proxy closes CONNECT before establishing', async () => {
+    const closingUpstream = createServer();
+    closingUpstream.on('connect', (_req, socket: Duplex) => {
+      socket.end();
+    });
+    await new Promise<void>((done) => closingUpstream.listen(0, '127.0.0.1', () => done()));
+    const closingPort = (closingUpstream.address() as { port: number }).port;
+    const closingGuardUrl = await guard.proxyUrl(`http://127.0.0.1:${String(closingPort)}`);
+    try {
+      const status = await connectVia(`site.test:${String(originPort)}`, closingGuardUrl);
+      expect(status).toBe('HTTP/1.1 502 Bad Gateway');
+    } finally {
+      await new Promise<void>((done) => closingUpstream.close(() => done()));
+    }
+  });
 });
 
 const config = loadConfig({ NODE_ENV: 'test', SERA_SECRET: 'test-secret' });

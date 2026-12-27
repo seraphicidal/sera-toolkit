@@ -6,6 +6,7 @@ import dev.sera.node.data.NonRetryableUploadException
 import dev.sera.node.data.TaskCancelledException
 import dev.sera.node.data.UploadOffsetMismatchException
 import dev.sera.node.model.NetworkState
+import dev.sera.node.model.NetworkTransport
 import kotlinx.coroutines.CancellationException
 import java.io.IOException
 import kotlin.math.max
@@ -24,6 +25,15 @@ object NodeServicePolicy {
     const val PROGRESS_429_BASE_BACKOFF_MS = 2_000L
     const val PROGRESS_429_MAX_BACKOFF_MS = 15_000L
     const val MAX_UPLOAD_RETRIES = 4
+    const val WIFI_UPLOAD_CONCURRENCY = 4
+    const val CELLULAR_UPLOAD_CONCURRENCY = 3
+
+    fun uploadConcurrencyFor(networkState: NetworkState): Int =
+        if (networkState.transport == NetworkTransport.CELLULAR || networkState.isMetered) {
+            CELLULAR_UPLOAD_CONCURRENCY
+        } else {
+            WIFI_UPLOAD_CONCURRENCY
+        }
 
     fun effectiveProgressThrottleMs(activeTaskCount: Int): Long {
         val scaled = activeTaskCount.coerceAtLeast(1).toLong() * PROGRESS_PER_TASK_BUDGET_MS
@@ -67,6 +77,47 @@ object NodeServicePolicy {
         val shift = min(consecutiveErrors - 1, 10)
         val multiplied = baseMs * (1L shl shift)
         return min(multiplied, maxMs)
+    }
+
+    fun computeClaimRetryBackoffMs(
+        consecutiveErrors: Int,
+        retryAfterSeconds: Long? = null,
+        baseMs: Long = BASE_ERROR_BACKOFF_MS,
+        maxMs: Long = MAX_ERROR_BACKOFF_MS,
+    ): Long {
+        if (retryAfterSeconds != null && retryAfterSeconds > 0L) {
+            return (retryAfterSeconds * 1_000L).coerceIn(1_000L, maxMs)
+        }
+        return computeRetryBackoffMs(consecutiveErrors, baseMs, maxMs)
+    }
+
+    fun resolveResumeUploadOffset(
+        exists: Boolean,
+        sizeBytes: Long,
+        fileSize: Long,
+    ): Long = if (exists && sizeBytes in 1L..fileSize) sizeBytes else 0L
+
+    fun isIntentionalClaimCancel(
+        cancelledIntentionally: Boolean,
+        error: Throwable,
+    ): Boolean = cancelledIntentionally &&
+        error is IOException &&
+        error !is FatalAuthException &&
+        error !is ApiStatusException &&
+        error !is TaskCancelledException &&
+        error !is NonRetryableUploadException &&
+        error !is UploadOffsetMismatchException
+
+    fun isRetryableFinalizeFailure(error: Throwable): Boolean {
+        return when (error) {
+            is CancellationException -> false
+            is TaskCancelledException -> false
+            is FatalAuthException -> false
+            is NonRetryableUploadException -> false
+            is ApiStatusException -> error.statusCode >= 500 || error.statusCode == 429
+            is IOException -> true
+            else -> false
+        }
     }
 
     fun isRetryableUploadFailure(error: Throwable): Boolean {

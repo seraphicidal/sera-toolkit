@@ -8,9 +8,11 @@ import {
   kindLabel,
   optionForItem,
   qualityLabels,
+  recommendedLabel,
   resolveSelection,
   selectItemRange,
   selectItemsUpToMax,
+  summarizeQualityLabels,
 } from './selection';
 
 function option(
@@ -100,6 +102,13 @@ describe('kindLabel', () => {
     expect(kindLabel(info([withThumbnail, imageItem]), 'image')).toBe('Image');
   });
 
+  it('scopes Thumbnail vs Image labeling to selectedIds in mixed collections', () => {
+    const mixed = info([withThumbnail, imageItem]);
+    expect(kindLabel(mixed, 'image', new Set(['i2']))).toBe('Thumbnail');
+    expect(kindLabel(mixed, 'image', new Set(['i1']))).toBe('Image');
+    expect(kindLabel(mixed, 'image', new Set(['i2', 'i1']))).toBe('Image');
+  });
+
   it('leaves the other kinds as they are', () => {
     expect(kindLabel(info([withThumbnail]), 'video')).toBe('Video');
     expect(kindLabel(info([withThumbnail]), 'gif')).toBe('GIF');
@@ -164,6 +173,30 @@ describe('qualityLabels', () => {
       '1080p',
       '720p',
     ]);
+  });
+});
+
+describe('recommendedLabel', () => {
+  it('picks the recommended option label for a kind within selected items', () => {
+    const first = item('v1', 1, 'video', [
+      option({ id: 'a4k', kind: 'video', label: '4K' }),
+      option({ id: 'a1080', kind: 'video', label: '1080p', recommended: true }),
+    ]);
+    const second = item('v2', 2, 'video', [
+      option({ id: 'b720', kind: 'video', label: '720p', recommended: true }),
+    ]);
+    const collection = info([first, second]);
+    expect(recommendedLabel(collection, 'video')).toBe('1080p');
+    expect(recommendedLabel(collection, 'video', new Set(['v2']))).toBe('720p');
+  });
+
+  it('falls back to the first matching label when none is recommended and returns undefined when absent', () => {
+    const unmarked = item('u1', 1, 'video', [
+      option({ id: 'u720', kind: 'video', label: '720p' }),
+      option({ id: 'u480', kind: 'video', label: '480p' }),
+    ]);
+    expect(recommendedLabel(info([unmarked]), 'video')).toBe('720p');
+    expect(recommendedLabel(info([unmarked]), 'audio')).toBeUndefined();
   });
 });
 
@@ -250,10 +283,70 @@ describe('playlist filtering and bulk selection helpers', () => {
   it('selects items up to maxItems cap', () => {
     expect([...selectItemsUpToMax(playlistItems, 2)]).toEqual(['p1', 'p2']);
     expect([...selectItemsUpToMax(playlistItems)]).toEqual(['p1', 'p2', 'p3', 'p4']);
+    expect([...selectItemsUpToMax(playlistItems, 3, new Set(['p4']))]).toEqual(['p4', 'p1', 'p2']);
   });
 
   it('selects an inclusive index range in either direction', () => {
     expect([...selectItemRange(playlistItems, 2, 4)]).toEqual(['p2', 'p3', 'p4']);
     expect([...selectItemRange(playlistItems, 4, 2, 2)]).toEqual(['p2', 'p3']);
+  });
+});
+
+describe('summarizeQualityLabels', () => {
+  it('matches qualityLabels and resolveSelection across mixed, unsized, approximate, and large playlists', () => {
+    const unsized = item('i3', 3, 'video', [
+      option({ id: 'u1080', kind: 'video', label: '1080p', recommended: true }),
+      option({
+        id: 'u720',
+        kind: 'video',
+        label: '720p',
+        filesizeBytes: 40,
+        filesizeIsApproximate: true,
+      }),
+    ]);
+    const mixed = info([videoItem, imageItem, unsized]);
+    const allIds = new Set(['i0', 'i1', 'i3']);
+
+    const summaries = summarizeQualityLabels(mixed, 'video', allIds);
+    expect(summaries.map((s) => s.label)).toEqual(qualityLabels(mixed, 'video', allIds));
+    for (const summary of summaries) {
+      const resolved = resolveSelection(mixed, allIds, 'video', summary.label);
+      expect(summary.sizeBytes).toBe(resolved.totalBytes);
+      expect(summary.approximate).toBe(resolved.anyApproximate);
+    }
+
+    const largeItems: MediaItem[] = Array.from({ length: 150 }, (_, idx) =>
+      item(`item-${idx}`, idx + 1, 'video', [
+        option({
+          id: `v1080-${idx}`,
+          kind: 'video',
+          label: '1080p',
+          filesizeBytes: 1000 + idx,
+          recommended: true,
+        }),
+        option({
+          id: `v720-${idx}`,
+          kind: 'video',
+          label: '720p',
+          filesizeBytes: 500 + idx,
+          filesizeIsApproximate: idx === 75,
+        }),
+        option({
+          id: `v480-${idx}`,
+          kind: 'video',
+          label: '480p',
+          filesizeBytes: 250 + idx,
+        }),
+      ]),
+    );
+    const largeInfo = info(largeItems);
+    const subset = new Set(largeItems.slice(10, 110).map((entry) => entry.id));
+    const largeSummaries = summarizeQualityLabels(largeInfo, 'video', subset);
+    expect(largeSummaries.map((s) => s.label)).toEqual(['1080p', '720p', '480p']);
+    for (const summary of largeSummaries) {
+      const resolved = resolveSelection(largeInfo, subset, 'video', summary.label);
+      expect(summary.sizeBytes).toBe(resolved.totalBytes);
+      expect(summary.approximate).toBe(resolved.anyApproximate);
+    }
   });
 });

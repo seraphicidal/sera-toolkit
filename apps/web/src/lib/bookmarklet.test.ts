@@ -98,4 +98,23 @@ describe('buildBookmarklet', () => {
   it('requires instagram.com or an instagram.com subdomain rather than substring indexOf', () => {
     expect(source).toContain('/(?:^|\\.)instagram\\.com$/i.test(location.hostname)');
   });
+
+  it('rejects non-post Instagram section paths like /reel/audio/, /reels/videos/, and /p/tags/', () => {
+    const match = /location\.pathname\.match\(\/(.+)\/\)/.exec(source);
+    expect(match?.[1]).toBeTruthy();
+    const pattern = new RegExp(match![1]!);
+    expect(pattern.exec('/p/DcOX3hWFiey/')?.[2]).toBe('DcOX3hWFiey');
+    expect(pattern.exec('/someuser/reel/DcOX3hWFiey/')?.[2]).toBe('DcOX3hWFiey');
+    expect(pattern.exec('/reels/DcOX3hWFiey/')?.[2]).toBe('DcOX3hWFiey');
+    expect(pattern.exec('/tv/DcOX3hWFiey/')?.[2]).toBe('DcOX3hWFiey');
+    expect(pattern.exec('/reels/audio/12345/')).toBeNull();
+    expect(pattern.exec('/reel/videos/')).toBeNull();
+    expect(pattern.exec('/p/tags/travel/')).toBeNull();
+    expect(pattern.exec('/explore/')).toBeNull();
+  });
+
+  it('guards carousel_media with Array.isArray and strips null slides', () => {
+    expect(source).toContain('Array.isArray(n.carousel_media)');
+    expect(source).toContain('n.carousel_media.map(keep).filter(Boolean)');
+  });
 });

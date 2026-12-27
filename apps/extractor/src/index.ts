@@ -6,7 +6,13 @@ import {
   ProviderRegistry,
   WorkspaceManager,
 } from '@sera/engine';
-import { ExtractionNode, parseNodePriority, parseNodeProviders, parseNodeRole } from './node.js';
+import {
+  ExtractionNode,
+  parseNodeConcurrency,
+  parseNodePriority,
+  parseNodeProviders,
+  parseNodeRole,
+} from './node.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -24,6 +30,7 @@ async function main(): Promise<void> {
   const runner = new JobRunner({ config, logger, resolver, workspaces });
 
   const priority = parseNodePriority(process.env.SERA_NODE_PRIORITY);
+  const concurrency = parseNodeConcurrency(process.env.SERA_NODE_CONCURRENCY);
   const node = new ExtractionNode(
     {
       apiUrl: process.env.SERA_API_URL ?? '',
@@ -36,6 +43,7 @@ async function main(): Promise<void> {
       ),
       role: parseNodeRole(process.env.SERA_NODE_ROLE ?? process.env.SERA_EXTRACTION_NODE_ROLE),
       ...(priority !== undefined ? { priority } : {}),
+      concurrency,
     },
     logger,
     config,

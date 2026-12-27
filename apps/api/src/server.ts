@@ -1,6 +1,13 @@
+import { promisify } from 'node:util';
+import { brotliCompress, constants as zlibConstants, gzip } from 'node:zlib';
 import cors from '@fastify/cors';
 import rateLimit from '@fastify/rate-limit';
-import Fastify, { LogController, type FastifyBaseLogger, type FastifyInstance } from 'fastify';
+import Fastify, {
+  LogController,
+  type FastifyBaseLogger,
+  type FastifyInstance,
+  type FastifyReply,
+} from 'fastify';
 import type { SeraEngine } from '@sera/engine';
 import { clientKeyPlugin } from './plugins/client.js';
 import { errorHandlerPlugin } from './plugins/errors.js';
@@ -15,6 +22,51 @@ import { registerLegalRoutes } from './routes/legal.js';
 import { registerMediaRoutes } from './routes/media.js';
 import { registerMetaRoutes } from './routes/meta.js';
 
+const compressBrotli = promisify(brotliCompress);
+const compressGzip = promisify(gzip);
+const JSON_COMPRESS_MIN_BYTES = 2048;
+
+function negotiateJsonEncoding(
+  headerValue: string | string[] | undefined,
+): 'br' | 'gzip' | undefined {
+  const raw = Array.isArray(headerValue) ? headerValue.join(',') : headerValue;
+  if (!raw) return undefined;
+  let brQ = -1;
+  let gzipQ = -1;
+  for (const part of raw.split(',')) {
+    const segments = part.trim().toLowerCase().split(';');
+    const encoding = segments[0]?.trim();
+    if (encoding !== 'br' && encoding !== 'gzip') continue;
+    let q = 1;
+    for (let i = 1; i < segments.length; i += 1) {
+      const param = segments[i]?.trim();
+      if (param?.startsWith('q=')) {
+        const parsed = Number(param.slice(2).trim());
+        q = Number.isFinite(parsed) ? Math.max(0, Math.min(1, parsed)) : 0;
+      }
+    }
+    if (encoding === 'br') brQ = Math.max(brQ, q);
+    else gzipQ = Math.max(gzipQ, q);
+  }
+  if (brQ <= 0 && gzipQ <= 0) return undefined;
+  return brQ >= gzipQ ? 'br' : 'gzip';
+}
+
+function appendVaryAcceptEncoding(reply: FastifyReply): void {
+  const existingVary = reply.getHeader('vary');
+  const varyList = Array.isArray(existingVary)
+    ? existingVary.join(', ')
+    : existingVary !== undefined
+      ? String(existingVary)
+      : '';
+  const hasAcceptEncoding = varyList
+    .split(',')
+    .some((token) => token.trim().toLowerCase() === 'accept-encoding');
+  if (!hasAcceptEncoding) {
+    void reply.header('vary', varyList ? `${varyList}, Accept-Encoding` : 'Accept-Encoding');
+  }
+}
+
 export async function buildServer(engine: SeraEngine): Promise<FastifyInstance> {
   const { config } = engine;
 
@@ -24,7 +76,7 @@ export async function buildServer(engine: SeraEngine): Promise<FastifyInstance> 
       : config.trustProxy;
 
   const requestTimeout = config.extractionNodes.enabled
-    ? Math.min(Math.max(60_000, config.jobTimeoutSeconds * 1000), 15 * 60_000)
+    ? Math.max(15 * 60_000, config.jobTimeoutSeconds * 1000)
     : 60_000;
 
   const app = Fastify({
@@ -88,7 +140,7 @@ export async function buildServer(engine: SeraEngine): Promise<FastifyInstance> 
     addHeaders: { 'retry-after': true, 'x-ratelimit-limit': true, 'x-ratelimit-remaining': true },
   });
 
-  app.addHook('onSend', (_request, reply, payload, done) => {
+  app.addHook('onSend', async (request, reply, payload) => {
     void reply.header('x-content-type-options', 'nosniff');
     void reply.header('referrer-policy', 'no-referrer');
     void reply.header('x-frame-options', 'DENY');
@@ -96,7 +148,57 @@ export async function buildServer(engine: SeraEngine): Promise<FastifyInstance> 
     if (!reply.getHeader('content-security-policy')) {
       void reply.header('content-security-policy', "default-src 'none'; frame-ancestors 'none'");
     }
-    done(null, payload);
+
+    if (
+      request.method === 'HEAD' ||
+      reply.statusCode === 204 ||
+      reply.statusCode === 206 ||
+      reply.statusCode === 304 ||
+      reply.getHeader('content-encoding') !== undefined
+    ) {
+      return payload;
+    }
+
+    const contentType = reply.getHeader('content-type');
+    const contentTypeText = Array.isArray(contentType)
+      ? (contentType[0] ?? '')
+      : typeof contentType === 'string'
+        ? contentType
+        : '';
+    if (!contentTypeText.toLowerCase().includes('application/json')) {
+      return payload;
+    }
+
+    let rawBuffer: Buffer;
+    if (typeof payload === 'string') {
+      if (Buffer.byteLength(payload) <= JSON_COMPRESS_MIN_BYTES) return payload;
+      rawBuffer = Buffer.from(payload);
+    } else if (Buffer.isBuffer(payload)) {
+      if (payload.byteLength <= JSON_COMPRESS_MIN_BYTES) return payload;
+      rawBuffer = payload;
+    } else {
+      return payload;
+    }
+
+    appendVaryAcceptEncoding(reply);
+
+    const encoding = negotiateJsonEncoding(request.headers['accept-encoding']);
+    if (!encoding) return payload;
+
+    const compressed =
+      encoding === 'br'
+        ? await compressBrotli(rawBuffer, {
+            params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+          })
+        : await compressGzip(rawBuffer, { level: 6 });
+
+    if (compressed.byteLength >= rawBuffer.byteLength) {
+      return payload;
+    }
+
+    void reply.header('content-encoding', encoding);
+    void reply.header('content-length', compressed.byteLength);
+    return compressed;
   });
 
   app.addHook('onResponse', (request, reply, done) => {

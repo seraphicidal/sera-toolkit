@@ -133,7 +133,7 @@ object Formatters {
         if (option.audioBitrateKbps != null && option.audioBitrateKbps.isFinite() && option.audioBitrateKbps > 0.0) {
             add("${option.audioBitrateKbps.roundToInt()}kbps")
         }
-        if (option.fps != null && option.fps >= 50.0) {
+        if (option.fps != null && option.fps.isFinite() && option.fps >= 50.0) {
             add("${option.fps.roundToInt()}fps")
         }
         val detail = option.detail

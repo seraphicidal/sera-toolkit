@@ -381,4 +381,169 @@ describe('backend-proxy runtime routing', () => {
       await new Promise<void>((done) => srv.close(() => done()));
     }
   });
+
+  it('adds Cache-Control: no-transform for 206, SSE, and content-disposition responses without duplicating it', async () => {
+    const srv = createServer((req, res) => {
+      if (req.url === '/api/jobs/j1/download?case=206') {
+        res.writeHead(206, {
+          'content-type': 'video/mp4',
+          'content-range': 'bytes 0-3/8',
+        });
+        res.end('abcd');
+        return;
+      }
+      if (req.url === '/api/jobs/j1/events') {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache',
+        });
+        res.end('event: state\ndata: {}\n\n');
+        return;
+      }
+      if (req.url === '/api/jobs/j1/download?case=disp') {
+        res.writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'content-disposition': 'attachment; filename="clip.mp4"',
+          'cache-control': 'private, no-transform',
+        });
+        res.end('ok');
+        return;
+      }
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'cache-control': 'public, max-age=60',
+      });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((done) => srv.listen(0, '127.0.0.1', () => done()));
+    const port = (srv.address() as { port: number }).port;
+
+    try {
+      process.env.SERA_API_URL = 'http://127.0.0.1:' + String(port);
+
+      const partialRes = await proxyToBackend(
+        new NextRequest('http://localhost:3000/api/jobs/j1/download?case=206'),
+        '/api/jobs/j1/download',
+      );
+      expect(partialRes.status).toBe(206);
+      expect(partialRes.headers.get('cache-control')).toBe('no-transform');
+      expect(await partialRes.text()).toBe('abcd');
+
+      const sseRes = await proxyToBackend(
+        new NextRequest('http://localhost:3000/api/jobs/j1/events'),
+        '/api/jobs/j1/events',
+      );
+      expect(sseRes.status).toBe(200);
+      expect(sseRes.headers.get('cache-control')).toBe('no-cache, no-transform');
+      expect(await sseRes.text()).toContain('event: state');
+
+      const dispRes = await proxyToBackend(
+        new NextRequest('http://localhost:3000/api/jobs/j1/download?case=disp'),
+        '/api/jobs/j1/download',
+      );
+      expect(dispRes.status).toBe(200);
+      expect(dispRes.headers.get('cache-control')).toBe('private, no-transform');
+      expect(await dispRes.text()).toBe('ok');
+
+      const jsonRes = await proxyToBackend(
+        new NextRequest('http://localhost:3000/api/info'),
+        '/api/info',
+      );
+      expect(jsonRes.status).toBe(200);
+      expect(jsonRes.headers.get('cache-control')).toBe('public, max-age=60');
+      expect(await jsonRes.json()).toEqual({ ok: true });
+    } finally {
+      await new Promise<void>((done) => srv.close(() => done()));
+    }
+  });
+
+  it('returns 502 with restrictive CSP when SERA_API_URL is malformed or uses an unsupported protocol', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    for (const badOrigin of ['not a valid url', 'ftp://127.0.0.1:4000']) {
+      process.env.SERA_API_URL = badOrigin;
+      const res = await proxyToBackend(
+        new NextRequest('http://localhost:3000/api/info'),
+        '/api/info',
+      );
+      expect(res.status, badOrigin).toBe(502);
+      expect(res.headers.get('content-security-policy'), badOrigin).toBe(
+        "default-src 'none'; frame-ancestors 'none'",
+      );
+      const body = (await res.json()) as { error: { code: string } };
+      expect(body.error.code, badOrigin).toBe('PROVIDER_UNAVAILABLE');
+    }
+  });
+
+  it('forwards POST request bodies intact to upstream', async () => {
+    const srv = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            method: req.method,
+            contentType: req.headers['content-type'],
+            body: JSON.parse(raw) as unknown,
+          }),
+        );
+      });
+    });
+    await new Promise<void>((done) => srv.listen(0, '127.0.0.1', () => done()));
+    const port = (srv.address() as { port: number }).port;
+
+    try {
+      process.env.SERA_API_URL = 'http://127.0.0.1:' + String(port);
+      const payload = { url: 'https://example.com/watch?v=1', options: ['1080p', 'mp4'] };
+      const req = new NextRequest('http://localhost:3000/api/media/info', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const res = await proxyToBackend(req, '/api/media/info');
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({
+        method: 'POST',
+        contentType: 'application/json',
+        body: payload,
+      });
+    } finally {
+      await new Promise<void>((done) => srv.close(() => done()));
+    }
+  });
+
+  it('streams large binary downloads intact across the 256 KB stream high-water mark', async () => {
+    const chunk = Buffer.alloc(64 * 1024, 0x5a);
+    const totalChunks = 12;
+    const srv = createServer((_req, res) => {
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-disposition': 'attachment; filename="large.bin"',
+        'content-length': String(chunk.byteLength * totalChunks),
+      });
+      for (let i = 0; i < totalChunks; i += 1) {
+        res.write(chunk);
+      }
+      res.end();
+    });
+    await new Promise<void>((done) => srv.listen(0, '127.0.0.1', () => done()));
+    const port = (srv.address() as { port: number }).port;
+
+    try {
+      process.env.SERA_API_URL = 'http://127.0.0.1:' + String(port);
+      const res = await proxyToBackend(
+        new NextRequest('http://localhost:3000/api/jobs/j1/download'),
+        '/api/jobs/j1/download',
+      );
+      expect(res.status).toBe(200);
+      const received = new Uint8Array(await res.arrayBuffer());
+      expect(received.byteLength).toBe(chunk.byteLength * totalChunks);
+      expect(received[0]).toBe(0x5a);
+      expect(received[received.byteLength - 1]).toBe(0x5a);
+    } finally {
+      await new Promise<void>((done) => srv.close(() => done()));
+    }
+  });
 });

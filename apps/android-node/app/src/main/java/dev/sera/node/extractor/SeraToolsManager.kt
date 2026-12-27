@@ -27,13 +27,66 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
-private const val VERSION_CACHE_TTL_MS = 10 * 60_000L
 private const val NEGATIVE_VERSION_CACHE_TTL_MS = 60_000L
 
 private data class CachedToolVersion(
     val version: String?,
     val expiresAtMs: Long,
 )
+
+internal class ToolVersionCache(
+    private val mutex: Mutex = Mutex(),
+    private val negativeTtlMs: Long = NEGATIVE_VERSION_CACHE_TTL_MS,
+    private val nowMs: () -> Long = System::currentTimeMillis,
+) {
+    @Volatile
+    private var cached: CachedToolVersion? = null
+
+    suspend fun getOrResolve(resolve: suspend () -> String?): String? {
+        val now = nowMs()
+        cached?.let { entry ->
+            if (entry.version != null || now < entry.expiresAtMs) {
+                return entry.version
+            }
+        }
+        return mutex.withLock {
+            val lockedNow = nowMs()
+            cached?.let { entry ->
+                if (entry.version != null || lockedNow < entry.expiresAtMs) {
+                    return@withLock entry.version
+                }
+            }
+            val resolved = resolve()?.trim()?.takeIf { it.isNotEmpty() }?.take(64)
+            val expiresAt = if (resolved != null) Long.MAX_VALUE else nowMs() + negativeTtlMs
+            cached = CachedToolVersion(resolved, expiresAt)
+            resolved
+        }
+    }
+
+    fun invalidate() {
+        cached = null
+    }
+}
+
+internal suspend fun resolveYtdlpVersionFast(
+    markerFile: File,
+    readInstalledVersion: () -> String?,
+    probeViaSubprocess: suspend () -> String?,
+): String? {
+    val fromMarker = runCatchingCancellable {
+        markerFile.takeIf { it.isFile }?.readText()?.trim()?.ifEmpty { null }
+    }.getOrNull()
+    if (fromMarker != null) return fromMarker.take(64)
+    val fromUpdater = runCatchingCancellable {
+        readInstalledVersion()?.trim()?.ifEmpty { null }
+    }.getOrNull()
+    if (fromUpdater != null) return fromUpdater.take(64)
+    return probeViaSubprocess()?.trim()?.ifEmpty { null }?.take(64)
+}
+
+internal class ToolSwapDrainTimeoutException(
+    timeoutMs: Long,
+) : IllegalStateException("Active extraction tasks did not drain within ${timeoutMs}ms")
 
 internal class ToolSwapDrainGate {
     private val lock = Any()
@@ -108,27 +161,36 @@ internal class ToolSwapDrainGate {
         toComplete.forEach { it.complete(Unit) }
     }
 
-    suspend fun <T> withDrainedTasks(block: suspend () -> T): T {
+    suspend fun <T> withDrainedTasks(
+        timeoutMs: Long = DEFAULT_DRAIN_TIMEOUT_MS,
+        block: suspend () -> T,
+    ): T {
         synchronized(lock) {
             drainRequests += 1
         }
         stateChangeListener?.invoke()
         try {
-            while (true) {
-                val waiter = synchronized(lock) {
-                    if (activeTaskIds.isEmpty() && inFlightClaims == 0) {
-                        null
-                    } else {
-                        CompletableDeferred<Unit>().also { idleWaiters.add(it) }
-                    }
-                } ?: break
-                try {
-                    waiter.await()
-                } finally {
-                    synchronized(lock) {
-                        idleWaiters.remove(waiter)
+            val drained = withTimeoutOrNull(timeoutMs) {
+                while (true) {
+                    val waiter = synchronized(lock) {
+                        if (activeTaskIds.isEmpty() && inFlightClaims == 0) {
+                            null
+                        } else {
+                            CompletableDeferred<Unit>().also { idleWaiters.add(it) }
+                        }
+                    } ?: break
+                    try {
+                        waiter.await()
+                    } finally {
+                        synchronized(lock) {
+                            idleWaiters.remove(waiter)
+                        }
                     }
                 }
+                true
+            } ?: false
+            if (!drained) {
+                throw ToolSwapDrainTimeoutException(timeoutMs)
             }
             return block()
         } finally {
@@ -149,6 +211,7 @@ internal class ToolSwapDrainGate {
     }
 
     companion object {
+        const val DEFAULT_DRAIN_TIMEOUT_MS = 60_000L
         val shared = ToolSwapDrainGate()
     }
 }
@@ -171,8 +234,9 @@ class SeraToolsManager internal constructor(
     private val initMutex = Mutex()
     private val updateMutex = Mutex()
     private val ytdlpVersionMutex = Mutex()
-    private val ffmpegVersionMutex = Mutex()
-    private val ffprobeVersionMutex = Mutex()
+    private val ytdlpVersionCache = ToolVersionCache(mutex = ytdlpVersionMutex)
+    private val ffmpegVersionCache = ToolVersionCache()
+    private val ffprobeVersionCache = ToolVersionCache()
     private val archiveUpdater = YtdlpArchiveUpdater(httpClient)
 
     @Volatile
@@ -182,13 +246,13 @@ class SeraToolsManager internal constructor(
     private var initError: String? = null
 
     @Volatile
-    private var cachedYtdlpVersion: CachedToolVersion? = null
+    private var cachedEjsScriptsReady = false
 
     @Volatile
-    private var cachedFfmpegVersion: CachedToolVersion? = null
+    private var cachedJsRuntimeChecked = false
 
     @Volatile
-    private var cachedFfprobeVersion: CachedToolVersion? = null
+    private var cachedJsRuntimePath: String? = null
 
     val nativeLibDir: File
         get() = File(appContext.applicationInfo.nativeLibraryDir)
@@ -324,9 +388,28 @@ class SeraToolsManager internal constructor(
             val ytdlpVer = ytdlpDeferred.await()
             val ffmpegVer = ffmpegDeferred.await()
             val ffprobeVer = ffprobeDeferred.await()
-            val qjsPath = libQjsFile.takeIf { it.isFile }?.absolutePath
-            val ejsReady = (ejsCacheDir.isDirectory && !(ejsCacheDir.list().isNullOrEmpty())) ||
-                ytdlpBinaryFile.isFile
+            val qjsPath = if (cachedJsRuntimeChecked) {
+                cachedJsRuntimePath
+            } else {
+                withContext(Dispatchers.IO) {
+                    libQjsFile.takeIf { it.isFile }?.absolutePath
+                }.also {
+                    cachedJsRuntimePath = it
+                    cachedJsRuntimeChecked = true
+                }
+            }
+            val ejsReady = if (cachedEjsScriptsReady) {
+                true
+            } else {
+                val readyNow = withContext(Dispatchers.IO) {
+                    (ejsCacheDir.isDirectory && !(ejsCacheDir.list().isNullOrEmpty())) ||
+                        ytdlpBinaryFile.isFile
+                }
+                if (readyNow) {
+                    cachedEjsScriptsReady = true
+                }
+                readyNow
+            }
 
             ToolsVersionInfo(
                 ready = ready,
@@ -348,24 +431,34 @@ class SeraToolsManager internal constructor(
     ): ToolUpdateResult = updateMutex.withLock {
         ensureReady()
         val currentVersion = readYtdlpVersion()
-        val result = archiveUpdater.updateFromManifest(
-            manifest = manifest,
-            targetBinaryFile = ytdlpBinaryFile,
-            versionMarkerFile = ytdlpVersionMarkerFile,
-            currentInstalledVersion = currentVersion,
-            authToken = authToken,
-            apiBaseUrl = apiBaseUrl,
-            force = false,
-            withSwapGate = { performSwap ->
-                drainGate.withDrainedTasks {
-                    ytdlpVersionMutex.withLock {
-                        performSwap()
-                        invalidateYtdlpCache()
-                        resetEjsCache()
+        val result = try {
+            archiveUpdater.updateFromManifest(
+                manifest = manifest,
+                targetBinaryFile = ytdlpBinaryFile,
+                versionMarkerFile = ytdlpVersionMarkerFile,
+                currentInstalledVersion = currentVersion,
+                authToken = authToken,
+                apiBaseUrl = apiBaseUrl,
+                force = false,
+                withSwapGate = { performSwap ->
+                    drainGate.withDrainedTasks {
+                        ytdlpVersionMutex.withLock {
+                            performSwap()
+                            invalidateYtdlpCache()
+                            resetEjsCache()
+                        }
                     }
-                }
-            },
-        )
+                },
+            )
+        } catch (_: ToolSwapDrainTimeoutException) {
+            ToolUpdateResult(
+                updated = false,
+                previousVersion = currentVersion,
+                currentVersion = currentVersion,
+                sha256Verified = true,
+                message = "Deferred yt-dlp ${manifest.version} swap: waiting for active tasks to finish",
+            )
+        }
         if (result.updated) {
             readYtdlpVersion()
         }
@@ -381,25 +474,35 @@ class SeraToolsManager internal constructor(
         val currentVersion = readYtdlpVersion()
         var swappedAndReset = false
         val result = if (manifest != null) {
-            archiveUpdater.updateFromManifest(
-                manifest = manifest,
-                targetBinaryFile = ytdlpBinaryFile,
-                versionMarkerFile = ytdlpVersionMarkerFile,
-                currentInstalledVersion = currentVersion,
-                authToken = authToken,
-                apiBaseUrl = apiBaseUrl,
-                force = true,
-                withSwapGate = { performSwap ->
-                    drainGate.withDrainedTasks {
-                        ytdlpVersionMutex.withLock {
-                            performSwap()
-                            invalidateYtdlpCache()
-                            resetEjsCache()
-                            swappedAndReset = true
+            try {
+                archiveUpdater.updateFromManifest(
+                    manifest = manifest,
+                    targetBinaryFile = ytdlpBinaryFile,
+                    versionMarkerFile = ytdlpVersionMarkerFile,
+                    currentInstalledVersion = currentVersion,
+                    authToken = authToken,
+                    apiBaseUrl = apiBaseUrl,
+                    force = true,
+                    withSwapGate = { performSwap ->
+                        drainGate.withDrainedTasks {
+                            ytdlpVersionMutex.withLock {
+                                performSwap()
+                                invalidateYtdlpCache()
+                                resetEjsCache()
+                                swappedAndReset = true
+                            }
                         }
-                    }
-                },
-            )
+                    },
+                )
+            } catch (_: ToolSwapDrainTimeoutException) {
+                ToolUpdateResult(
+                    updated = false,
+                    previousVersion = currentVersion,
+                    currentVersion = currentVersion,
+                    sha256Verified = true,
+                    message = "Deferred yt-dlp ${manifest.version} swap: waiting for active tasks to finish",
+                )
+            }
         } else {
             ToolUpdateResult(
                 updated = false,
@@ -410,11 +513,14 @@ class SeraToolsManager internal constructor(
             )
         }
         if (!swappedAndReset) {
-            drainGate.withDrainedTasks {
-                ytdlpVersionMutex.withLock {
-                    resetEjsCache()
-                    invalidateYtdlpCache()
+            try {
+                drainGate.withDrainedTasks {
+                    ytdlpVersionMutex.withLock {
+                        resetEjsCache()
+                        invalidateYtdlpCache()
+                    }
                 }
+            } catch (_: ToolSwapDrainTimeoutException) {
             }
         }
         val refreshed = readYtdlpVersion()
@@ -422,6 +528,7 @@ class SeraToolsManager internal constructor(
     }
 
     private fun resetEjsCache() {
+        cachedEjsScriptsReady = false
         runCatching {
             if (ejsCacheDir.exists()) ejsCacheDir.deleteRecursively()
             ejsCacheDir.mkdirs()
@@ -429,95 +536,63 @@ class SeraToolsManager internal constructor(
     }
 
     private fun invalidateYtdlpCache() {
-        cachedYtdlpVersion = null
+        ytdlpVersionCache.invalidate()
     }
 
     private suspend fun readYtdlpVersion(): String? {
-        val now = System.currentTimeMillis()
-        cachedYtdlpVersion?.let { cached ->
-            if (now < cached.expiresAtMs) return cached.version
-        }
         if (!ready) return null
-        return ytdlpVersionMutex.withLock {
-            val checkNow = System.currentTimeMillis()
-            cachedYtdlpVersion?.let { cached ->
-                if (checkNow < cached.expiresAtMs) return@withLock cached.version
-            }
-            val resolved = withContext(Dispatchers.IO) {
-                val processId = "ver-${UUID.randomUUID()}"
+        return ytdlpVersionCache.getOrResolve {
+            withContext(Dispatchers.IO) {
                 val ytdlp = YoutubeDL.getInstance()
-                val finished = AtomicBoolean(false)
-                val probed = try {
-                    withTimeoutOrNull(15_000L) {
-                        withImmediateCancelHook(
-                            onCancel = {
-                                destroyYtdlpProcessReliably(ytdlp, processId, finished)
-                            },
-                        ) {
-                            withContext(Dispatchers.IO) {
-                                runCatchingCancellable {
-                                    val req = YoutubeDLRequest(emptyList()).addOption("--version")
-                                    val res = ytdlp.execute(req, processId, false, null)
-                                    res.out.trim().lineSequence().firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
-                                }.getOrNull()
+                resolveYtdlpVersionFast(
+                    markerFile = ytdlpVersionMarkerFile,
+                    readInstalledVersion = { ytdlp.version(appContext) },
+                    probeViaSubprocess = {
+                        val processId = "ver-${UUID.randomUUID()}"
+                        val finished = AtomicBoolean(false)
+                        try {
+                            withTimeoutOrNull(15_000L) {
+                                withImmediateCancelHook(
+                                    onCancel = {
+                                        destroyYtdlpProcessReliably(ytdlp, processId, finished)
+                                    },
+                                ) {
+                                    withContext(Dispatchers.IO) {
+                                        runCatchingCancellable {
+                                            val req = YoutubeDLRequest(emptyList()).addOption("--version")
+                                            val res = ytdlp.execute(req, processId, false, null)
+                                            res.out.trim().lineSequence().firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                                        }.getOrNull()
+                                    }
+                                }
                             }
+                        } finally {
+                            finished.set(true)
+                            runCatchingCancellable { ytdlp.destroyProcessById(processId) }
                         }
-                    }
-                } finally {
-                    finished.set(true)
-                    runCatchingCancellable { ytdlp.destroyProcessById(processId) }
-                }
-                (
-                    probed
-                        ?: ytdlpVersionMarkerFile.takeIf { it.isFile }?.readText()?.trim()?.ifEmpty { null }
-                        ?: runCatchingCancellable { ytdlp.version(appContext) }.getOrNull()?.trim()?.ifEmpty { null }
-                    )?.take(64)
+                    },
+                )
             }
-            val ttl = if (resolved != null) VERSION_CACHE_TTL_MS else NEGATIVE_VERSION_CACHE_TTL_MS
-            cachedYtdlpVersion = CachedToolVersion(resolved, System.currentTimeMillis() + ttl)
-            resolved
         }
     }
 
     private suspend fun readFfmpegVersion(): String? {
-        val now = System.currentTimeMillis()
-        cachedFfmpegVersion?.let { cached ->
-            if (now < cached.expiresAtMs) return cached.version
-        }
-        val bin = libFfmpegFile.takeIf { it.isFile } ?: return null
-        return ffmpegVersionMutex.withLock {
-            val checkNow = System.currentTimeMillis()
-            cachedFfmpegVersion?.let { cached ->
-                if (checkNow < cached.expiresAtMs) return@withLock cached.version
-            }
+        return ffmpegVersionCache.getOrResolve {
+            val bin = withContext(Dispatchers.IO) { libFfmpegFile.takeIf { it.isFile } } ?: return@getOrResolve null
             val output = runQuickVersionCommand(bin, listOf("-hide_banner", "-version"))
             val firstLine = output?.lineSequence()?.firstOrNull().orEmpty()
             val match = Regex("""ffmpeg version (\S+)""").find(firstLine)?.groupValues?.get(1)
-            val resolved = (match ?: firstLine.trim().takeIf { it.isNotEmpty() })?.take(64)
-            val ttl = if (resolved != null) VERSION_CACHE_TTL_MS else NEGATIVE_VERSION_CACHE_TTL_MS
-            cachedFfmpegVersion = CachedToolVersion(resolved, System.currentTimeMillis() + ttl)
-            resolved
+            (match ?: firstLine.trim().takeIf { it.isNotEmpty() })?.take(64)
         }
     }
 
     private suspend fun readFfprobeVersion(): String? {
-        val now = System.currentTimeMillis()
-        cachedFfprobeVersion?.let { cached ->
-            if (now < cached.expiresAtMs) return cached.version
-        }
-        val bin = libFfprobeFile.takeIf { it.isFile } ?: return null
-        return ffprobeVersionMutex.withLock {
-            val checkNow = System.currentTimeMillis()
-            cachedFfprobeVersion?.let { cached ->
-                if (checkNow < cached.expiresAtMs) return@withLock cached.version
-            }
+        return ffprobeVersionCache.getOrResolve {
+            val bin = withContext(Dispatchers.IO) { libFfprobeFile.takeIf { it.isFile } } ?: return@getOrResolve null
             val output = runQuickVersionCommand(bin, listOf("-hide_banner", "-version"))
             val firstLine = output?.lineSequence()?.firstOrNull().orEmpty()
             val match = Regex("""ffprobe version (\S+)""").find(firstLine)?.groupValues?.get(1)
-            val resolved = (match ?: firstLine.trim().takeIf { it.isNotEmpty() })?.take(64)
-            val ttl = if (resolved != null) VERSION_CACHE_TTL_MS else NEGATIVE_VERSION_CACHE_TTL_MS
-            cachedFfprobeVersion = CachedToolVersion(resolved, System.currentTimeMillis() + ttl)
-            resolved
+            (match ?: firstLine.trim().takeIf { it.isNotEmpty() })?.take(64)
         }
     }
 
@@ -529,6 +604,7 @@ class SeraToolsManager internal constructor(
                 pb.environment().putAll(buildNativeProcessEnv())
                 pb.redirectErrorStream(true)
                 val started = pb.start()
+                runCatching { started.outputStream.close() }
                 procRef.set(started)
                 withImmediateCancelHook(
                     onCancel = {
@@ -540,22 +616,25 @@ class SeraToolsManager internal constructor(
                             BufferedReader(InputStreamReader(started.inputStream, Charsets.UTF_8)).use { it.readText() }
                         }.getOrNull()
                     }
-                    val finished = withTimeoutOrNull(10_000L) {
-                        while (!started.waitFor(100, TimeUnit.MILLISECONDS)) {
-                            if (!isActive) {
-                                started.destroyForcibly()
-                                throw CancellationException("Version command cancelled")
+                    try {
+                        val finished = withTimeoutOrNull(10_000L) {
+                            while (!started.waitFor(100, TimeUnit.MILLISECONDS)) {
+                                if (!isActive) {
+                                    started.destroyForcibly()
+                                    throw CancellationException("Version command cancelled")
+                                }
                             }
+                            true
+                        } ?: false
+                        if (!finished) {
+                            started.destroyForcibly()
+                            return@withImmediateCancelHook null
                         }
-                        true
-                    } ?: false
-                    if (!finished) {
-                        started.destroyForcibly()
+                        val text = withTimeoutOrNull(2_000L) { readerDeferred.await() }
+                        if (started.exitValue() == 0) text else null
+                    } finally {
                         readerDeferred.cancel()
-                        return@withImmediateCancelHook null
                     }
-                    val text = withTimeoutOrNull(2_000L) { readerDeferred.await() }
-                    if (started.exitValue() == 0) text else null
                 }
             } catch (cancelled: CancellationException) {
                 runCatching { procRef.get()?.destroyForcibly() }

@@ -21,7 +21,9 @@ import dev.sera.toolkit.domain.SavedMediaFile
 import dev.sera.toolkit.domain.runCatchingCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
@@ -62,11 +64,18 @@ class DownloadWorker(
         )
 
         val connectivityManager = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val constrainedUnmetered = inputData.getBoolean(DownloadCoordinator.EXTRA_CONSTRAINED_UNMETERED, false)
         return runDownloadQueue(
             taskStore = PreferencesDownloadTaskStore(preferences),
             coordinator = coordinator,
             pipeline = pipeline,
             isNetworkMetered = { connectivityManager?.isActiveNetworkMetered == true },
+            constrainedUnmetered = constrainedUnmetered,
+            onCleanupOrphanedPending = {
+                downloadManager.cleanupOrphanedPendingMediaStoreDownloads {
+                    !coordinator.hasActiveTasks()
+                }
+            },
             onSetForeground = { taskId, title, statusText, percent, indeterminate ->
                 setForeground(
                     buildForegroundInfo(
@@ -77,6 +86,15 @@ class DownloadWorker(
                         percent = percent,
                         indeterminate = indeterminate,
                     ),
+                )
+            },
+            onUpdateProgressNotification = { taskId, title, statusText, percent, indeterminate ->
+                downloadManager.postProgressNotification(
+                    taskId = taskId,
+                    title = title,
+                    statusText = statusText,
+                    percent = percent,
+                    indeterminate = indeterminate,
                 )
             },
             onPostCompletion = { taskId, title, fileCount, uriString, mimeType ->
@@ -129,11 +147,23 @@ class DownloadWorker(
     }
 
     companion object {
+        internal const val PROGRESS_NOTIFICATION_THROTTLE_MS = 600L
+
+        private data class ProgressNotificationUpdate(
+            val taskId: String,
+            val title: String,
+            val statusText: String,
+            val percent: Int,
+            val indeterminate: Boolean,
+        )
+
         internal suspend fun runDownloadQueue(
             taskStore: DownloadTaskStore,
             coordinator: DownloadCoordinator,
             pipeline: DownloadPipeline,
             isNetworkMetered: () -> Boolean = { false },
+            constrainedUnmetered: Boolean = false,
+            onCleanupOrphanedPending: suspend () -> Unit = {},
             onSetForeground: suspend (
                 taskId: String,
                 title: String,
@@ -141,6 +171,13 @@ class DownloadWorker(
                 percent: Int,
                 indeterminate: Boolean,
             ) -> Unit,
+            onUpdateProgressNotification: (
+                taskId: String,
+                title: String,
+                statusText: String,
+                percent: Int,
+                indeterminate: Boolean,
+            ) -> Unit = { _, _, _, _, _ -> },
             onPostCompletion: (
                 taskId: String,
                 title: String,
@@ -154,7 +191,12 @@ class DownloadWorker(
                 message: String,
                 hint: String?,
             ) -> Unit,
+            nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
         ): Result {
+            if (!coordinator.hasActiveTasks()) {
+                onCleanupOrphanedPending()
+            }
+
             taskStore.updateDownloadTasks { tasks ->
                 tasks.map { task ->
                     if (task.status == DownloadTaskStatus.RUNNING && !coordinator.isTaskActive(task.id)) {
@@ -165,6 +207,8 @@ class DownloadWorker(
                 }
             }
 
+            var enteredForeground = false
+
             while (true) {
                 val currentSettings = taskStore.currentSettings()
                 if (currentSettings.wifiOnly && isNetworkMetered()) {
@@ -172,6 +216,9 @@ class DownloadWorker(
                         it.status == DownloadTaskStatus.QUEUED && !coordinator.isTaskCancelledByUser(it.id)
                     }
                     if (hasQueued) {
+                        if (constrainedUnmetered) {
+                            return Result.retry()
+                        }
                         coordinator.scheduleWorker(wifiOnly = true, replaceIfIdle = true)
                     }
                     return Result.success()
@@ -218,6 +265,9 @@ class DownloadWorker(
                         return Result.success()
                     }
                     throw e
+                } catch (t: Throwable) {
+                    claimedTask?.let { coordinator.finishTask(it.id) }
+                    throw t
                 }
 
                 val nextTask = claimedTask ?: break
@@ -227,14 +277,30 @@ class DownloadWorker(
                         continue
                     }
 
-                    runCatchingCancellable {
-                        onSetForeground(
-                            nextTask.id,
-                            nextTask.title,
-                            nextTask.step,
-                            0,
-                            true,
-                        )
+                    val initialNotifyAtMonoMs = nowMillis()
+                    if (!enteredForeground) {
+                        val fgResult = runCatchingCancellable {
+                            onSetForeground(
+                                nextTask.id,
+                                nextTask.title,
+                                nextTask.step,
+                                0,
+                                true,
+                            )
+                        }
+                        if (fgResult.isSuccess) {
+                            enteredForeground = true
+                        }
+                    } else {
+                        runCatchingCancellable {
+                            onUpdateProgressNotification(
+                                nextTask.id,
+                                nextTask.title,
+                                nextTask.step,
+                                0,
+                                true,
+                            )
+                        }
                     }
 
                     if (coordinator.isTaskCancelledByUser(nextTask.id)) {
@@ -246,9 +312,11 @@ class DownloadWorker(
                         pipeline = pipeline,
                         taskStore = taskStore,
                         coordinator = coordinator,
-                        onSetForeground = onSetForeground,
+                        initialNotificationAtMonoMs = initialNotifyAtMonoMs,
+                        onUpdateProgressNotification = onUpdateProgressNotification,
                         onPostCompletion = onPostCompletion,
                         onPostFailure = onPostFailure,
+                        nowMillis = nowMillis,
                     )
                 } catch (e: CancellationException) {
                     val userCancelled = coordinator.isTaskCancelledByUser(nextTask.id)
@@ -293,7 +361,8 @@ class DownloadWorker(
             pipeline: DownloadPipeline,
             taskStore: DownloadTaskStore,
             coordinator: DownloadCoordinator,
-            onSetForeground: suspend (
+            initialNotificationAtMonoMs: Long,
+            onUpdateProgressNotification: (
                 taskId: String,
                 title: String,
                 statusText: String,
@@ -313,56 +382,84 @@ class DownloadWorker(
                 message: String,
                 hint: String?,
             ) -> Unit,
+            nowMillis: () -> Long,
         ) {
-            var lastUpdateAt = 0L
-            var lastPercent = -1
-            var lastStep = ""
+            var lastNotificationAtMonoMs = initialNotificationAtMonoMs
+            var persistedRemoteJobId = task.remoteJobId
+            var persistedTitle = task.title
+            var persistedProvider = task.providerLabel
 
             var outcome: PipelineResult? = null
             coroutineScope {
+                val notificationChannel = Channel<ProgressNotificationUpdate>(Channel.CONFLATED)
+                val notifierJob = launch(Dispatchers.Default) {
+                    for (update in notificationChannel) {
+                        runCatchingCancellable {
+                            onUpdateProgressNotification(
+                                update.taskId,
+                                update.title,
+                                update.statusText,
+                                update.percent,
+                                update.indeterminate,
+                            )
+                        }
+                    }
+                }
+
                 val childJob = launch(start = CoroutineStart.LAZY) {
                     outcome = pipeline.execute(task) { progress ->
-                        val now = System.currentTimeMillis()
-                        val stepChanged = progress.step != lastStep
-                        val pctChanged = progress.percent != lastPercent
-                        if (!stepChanged && !pctChanged && now - lastUpdateAt < 300L) {
-                            return@execute
-                        }
-                        lastUpdateAt = now
-                        lastPercent = progress.percent
-                        lastStep = progress.step
+                        coordinator.updateLiveProgress(
+                            task.id,
+                            LiveTaskProgress(
+                                step = progress.step,
+                                percent = progress.percent,
+                                indeterminate = progress.indeterminate,
+                                speedBytesPerSecond = progress.speedBytesPerSecond,
+                                etaSeconds = progress.etaSeconds,
+                                currentFile = progress.currentFile,
+                                totalFiles = progress.totalFiles,
+                            ),
+                        )
 
-                        taskStore.updateDownloadTasks { tasks ->
-                            tasks.map { existing ->
-                                if (existing.id == task.id) {
-                                    existing.copy(
-                                        remoteJobId = progress.remoteJobId ?: existing.remoteJobId,
-                                        title = progress.title?.ifBlank { existing.title } ?: existing.title,
-                                        providerLabel = progress.providerLabel?.ifBlank { existing.providerLabel }
-                                            ?: existing.providerLabel,
-                                        step = progress.step,
-                                        percent = progress.percent,
-                                        indeterminate = progress.indeterminate,
-                                        speedBytesPerSecond = progress.speedBytesPerSecond,
-                                        etaSeconds = progress.etaSeconds,
-                                        currentFile = progress.currentFile,
-                                        totalFiles = progress.totalFiles,
-                                        updatedAtEpochMs = now,
-                                    )
-                                } else {
-                                    existing
+                        val nextRemoteJobId = progress.remoteJobId?.takeIf { it.isNotBlank() } ?: persistedRemoteJobId
+                        val nextTitle = progress.title?.takeIf { it.isNotBlank() } ?: persistedTitle
+                        val nextProvider = progress.providerLabel?.takeIf { it.isNotBlank() } ?: persistedProvider
+                        if (
+                            nextRemoteJobId != persistedRemoteJobId ||
+                            nextTitle != persistedTitle ||
+                            nextProvider != persistedProvider
+                        ) {
+                            persistedRemoteJobId = nextRemoteJobId
+                            persistedTitle = nextTitle
+                            persistedProvider = nextProvider
+                            val nowEpochMs = System.currentTimeMillis()
+                            taskStore.updateDownloadTasks { tasks ->
+                                tasks.map { existing ->
+                                    if (existing.id == task.id) {
+                                        existing.copy(
+                                            remoteJobId = nextRemoteJobId,
+                                            title = nextTitle,
+                                            providerLabel = nextProvider,
+                                            updatedAtEpochMs = nowEpochMs,
+                                        )
+                                    } else {
+                                        existing
+                                    }
                                 }
                             }
                         }
 
-                        val statusLine = formatNotificationStatus(progress)
-                        runCatchingCancellable {
-                            onSetForeground(
-                                task.id,
-                                progress.title ?: task.title,
-                                statusLine,
-                                progress.percent,
-                                progress.indeterminate,
+                        val nowMonoMs = nowMillis()
+                        if (nowMonoMs - lastNotificationAtMonoMs >= PROGRESS_NOTIFICATION_THROTTLE_MS) {
+                            lastNotificationAtMonoMs = nowMonoMs
+                            notificationChannel.trySend(
+                                ProgressNotificationUpdate(
+                                    taskId = task.id,
+                                    title = persistedTitle,
+                                    statusText = formatNotificationStatus(progress),
+                                    percent = progress.percent,
+                                    indeterminate = progress.indeterminate,
+                                ),
                             )
                         }
                     }
@@ -373,8 +470,14 @@ class DownloadWorker(
                         childJob.start()
                     }
                     childJob.join()
+                    notificationChannel.close()
+                    notifierJob.join()
                 } finally {
                     coordinator.unregisterRunningTask(task.id, childJob)
+                    notificationChannel.close()
+                    if (notifierJob.isActive) {
+                        notifierJob.cancel()
+                    }
                 }
             }
 
@@ -395,8 +498,8 @@ class DownloadWorker(
                         sizeBytes = totalBytes,
                         fileCount = result.files.size,
                     )
-                    taskStore.addHistoryEntry(entry)
-                    taskStore.updateDownloadTasks { tasks -> tasks.filterNot { it.id == task.id } }
+                    coordinator.clearLiveProgress(task.id)
+                    taskStore.completeTaskWithHistory(task.id, entry)
                     onPostCompletion(
                         task.id,
                         result.title,
@@ -407,6 +510,7 @@ class DownloadWorker(
                 }
                 is PipelineResult.Failed -> {
                     if (!coordinator.isTaskCancelledByUser(task.id)) {
+                        coordinator.clearLiveProgress(task.id)
                         taskStore.updateDownloadTasks { tasks ->
                             tasks.map { existing ->
                                 if (existing.id == task.id) {
@@ -426,7 +530,7 @@ class DownloadWorker(
                         }
                         onPostFailure(
                             task.id,
-                            task.title,
+                            persistedTitle,
                             result.error.message,
                             result.error.hint,
                         )

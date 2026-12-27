@@ -20,12 +20,56 @@ export function copyIsAccurate(start: number, keyframe: number | undefined): boo
   return keyframe !== undefined && start - keyframe <= KEYFRAME_TOLERANCE_SECONDS;
 }
 
-export async function keyframeAtOrBefore(
+async function probePacketKeyframes(
   path: string,
+  from: number,
   seconds: number,
   options: FfmpegOptions,
-): Promise<number | undefined> {
-  const from = Math.max(0, seconds - 30);
+): Promise<number[]> {
+  const result = await run(options.ffprobePath, {
+    args: [
+      '-v',
+      'error',
+      '-protocol_whitelist',
+      'file,pipe,data',
+      '-select_streams',
+      'v:0',
+      '-show_entries',
+      'packet=pts_time,flags',
+      '-of',
+      'csv=p=0',
+      '-read_intervals',
+      `${from}%${seconds + 1}`,
+      '-i',
+      path,
+    ],
+    timeoutMs: Math.min(options.timeoutMs, 30_000),
+    captureStdout: true,
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  if (result.code !== 0) return [];
+  const times: number[] = [];
+  for (const rawLine of result.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split(',');
+    if (parts.length < 2) continue;
+    const flags = parts[1] ?? '';
+    if (!flags.includes('K')) continue;
+    const value = Number.parseFloat(parts[0] ?? '');
+    if (Number.isFinite(value) && value <= seconds + 0.01) {
+      times.push(value);
+    }
+  }
+  return times;
+}
+
+async function probeFrameKeyframes(
+  path: string,
+  from: number,
+  seconds: number,
+  options: FfmpegOptions,
+): Promise<number[]> {
   const result = await run(options.ffprobePath, {
     args: [
       '-v',
@@ -49,12 +93,23 @@ export async function keyframeAtOrBefore(
     captureStdout: true,
     ...(options.signal ? { signal: options.signal } : {}),
   });
-  if (result.code !== 0) return undefined;
-  const times = result.stdout
+  if (result.code !== 0) return [];
+  return result.stdout
     .split('\n')
     .map((line) => Number.parseFloat(line))
     .filter((value) => Number.isFinite(value) && value <= seconds + 0.01);
-  return times.length ? Math.max(...times) : undefined;
+}
+
+export async function keyframeAtOrBefore(
+  path: string,
+  seconds: number,
+  options: FfmpegOptions,
+): Promise<number | undefined> {
+  const from = Math.max(0, seconds - 30);
+  const packetTimes = await probePacketKeyframes(path, from, seconds, options);
+  if (packetTimes.length) return Math.max(...packetTimes);
+  const frameTimes = await probeFrameKeyframes(path, from, seconds, options);
+  return frameTimes.length ? Math.max(...frameTimes) : undefined;
 }
 
 const AUDIO_ONLY_EXTENSIONS = new Set(['mp3', 'm4a', 'aac', 'opus', 'ogg', 'wav', 'flac']);
@@ -95,6 +150,8 @@ function videoCodecArgs(extension: string): string[] {
       'realtime',
       '-cpu-used',
       '8',
+      '-row-mt',
+      '1',
     ];
   }
   return [

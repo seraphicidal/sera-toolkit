@@ -65,8 +65,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,6 +87,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import dev.sera.toolkit.data.DeviceDownloadManager
+import dev.sera.toolkit.data.UserSettings
 import dev.sera.toolkit.domain.Formatters
 import dev.sera.toolkit.domain.HealthLight
 import dev.sera.toolkit.domain.HealthModel
@@ -98,6 +103,9 @@ import dev.sera.toolkit.ui.theme.LocalSeraPalette
 import dev.sera.toolkit.ui.theme.SeraTheme
 import dev.sera.toolkit.ui.theme.isSeraDarkTheme
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 private enum class AppDestination(
     val route: String,
@@ -129,7 +137,7 @@ class MainActivity : ComponentActivity() {
                 val barStyle = if (useDark) {
                     SystemBarStyle.dark(Color.TRANSPARENT)
                 } else {
-                    SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    SystemBarStyle.light(Color.TRANSPARENT, Color.argb(0x80, 0x1b, 0x1b, 0x1b))
                 }
                 enableEdgeToEdge(
                     statusBarStyle = barStyle,
@@ -144,8 +152,8 @@ class MainActivity : ComponentActivity() {
                     pendingTabRoute = pendingTabRoute,
                     onReadClipboard = ::readClipboardText,
                     onOpenExternalUrl = ::openExternalUrl,
-                    onOpenLocalFile = { uri, mime -> DeviceDownloadManager.openFile(this, uri, mime) },
-                    onShareLocalFile = { uri, mime -> DeviceDownloadManager.shareFile(this, uri, mime) },
+                    onOpenLocalFile = ::openLocalFile,
+                    onShareLocalFile = ::shareLocalFile,
                 )
             }
         }
@@ -190,6 +198,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun openLocalFile(uri: Uri, mimeType: String?) {
+        if (!DeviceDownloadManager.openFile(this, uri, mimeType)) {
+            viewModel.emitSnackbar(getString(R.string.downloads_open_file_failed))
+        }
+    }
+
+    private fun shareLocalFile(uri: Uri, mimeType: String?) {
+        if (!DeviceDownloadManager.shareFile(this, uri, mimeType)) {
+            viewModel.emitSnackbar(getString(R.string.downloads_share_file_failed))
+        }
+    }
+
     companion object {
         const val EXTRA_INITIAL_TAB = "extra_initial_tab"
         const val TAB_HOME = "home"
@@ -222,7 +242,8 @@ private fun MainAppShell(
     val activeDownloadCount by viewModel.activeDownloadCount.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
-    var showHealthDialog by remember { mutableStateOf(false) }
+    var showHealthDialog by rememberSaveable { mutableStateOf(false) }
+    val permissionScope = rememberCoroutineScope()
 
     fun executeDownloadAction(action: PendingMainDownloadAction) {
         when (action) {
@@ -241,10 +262,10 @@ private fun MainAppShell(
         }
     }
 
-    fun runWithDownloadPermissions(action: PendingMainDownloadAction) {
+    fun launchPermissionsOrExecute(action: PendingMainDownloadAction, resolvedSettings: UserSettings) {
         val needed = buildList {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                !viewModel.settings.value.notificationsPrompted &&
+                !resolvedSettings.notificationsPrompted &&
                 !DeviceDownloadManager.canPostNotifications(context)
             ) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
@@ -261,6 +282,18 @@ private fun MainAppShell(
             }
             viewModel.setPendingDownloadAction(action)
             permissionLauncher.launch(needed.toTypedArray())
+        }
+    }
+
+    fun runWithDownloadPermissions(action: PendingMainDownloadAction) {
+        val loaded = viewModel.loadedSettings.value
+        if (loaded == null) {
+            permissionScope.launch {
+                val resolved = viewModel.loadedSettings.filterNotNull().first()
+                launchPermissionsOrExecute(action, resolved)
+            }
+        } else {
+            launchPermissionsOrExecute(action, loaded)
         }
     }
 
@@ -298,14 +331,18 @@ private fun MainAppShell(
         }
     }
 
+    val onOpenHealthDialog = remember { { showHealthDialog = true } }
+    val onDismissHealthDialog = remember { { showHealthDialog = false } }
+    val onRefreshHealth = remember(viewModel) { { viewModel.refreshServerStatus(manual = true) } }
+
     if (showHealthDialog) {
         val dialogHealthState by viewModel.healthState.collectAsStateWithLifecycle()
         val dialogServiceInfo by viewModel.serviceInfo.collectAsStateWithLifecycle()
         ServerStatusDialog(
             healthState = dialogHealthState,
             serviceInfo = dialogServiceInfo,
-            onRefresh = { viewModel.refreshServerStatus() },
-            onDismiss = { showHealthDialog = false },
+            onRefresh = onRefreshHealth,
+            onDismiss = onDismissHealthDialog,
         )
     }
 
@@ -328,7 +365,7 @@ private fun MainAppShell(
                     val topBarHealthState by viewModel.healthState.collectAsStateWithLifecycle()
                     ServerStatusPill(
                         healthState = topBarHealthState,
-                        onClick = { showHealthDialog = true },
+                        onClick = onOpenHealthDialog,
                     )
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -340,87 +377,113 @@ private fun MainAppShell(
         }
     }
 
-    val navContent: @Composable (Modifier) -> Unit = { contentModifier ->
-        NavHost(
-            navController = navController,
-            startDestination = AppDestination.HOME.route,
-            modifier = contentModifier.fillMaxSize(),
-        ) {
-            composable(AppDestination.HOME.route) {
-                val homeState by viewModel.homeState.collectAsStateWithLifecycle()
-                val settings by viewModel.settings.collectAsStateWithLifecycle()
-                val serviceInfo by viewModel.serviceInfo.collectAsStateWithLifecycle()
-                HomeScreen(
-                    state = homeState,
-                    serverUrl = settings.serverUrl,
-                    serviceInfo = serviceInfo,
-                    maxItemsPerJob = viewModel.maxItemsPerJob,
-                    onUrlChange = viewModel::updateUrlInput,
-                    onPasteClick = { viewModel.pasteUrl(onReadClipboard()) },
-                    onAnalyzeClick = viewModel::analyzeCurrentUrl,
-                    onClearClick = viewModel::clearHome,
-                    onDismissError = viewModel::dismissError,
-                    onSelectKind = viewModel::selectKind,
-                    onSelectLabel = viewModel::selectLabel,
-                    onToggleItem = viewModel::toggleItem,
-                    onSelectItems = viewModel::selectItems,
-                    onPackagingChange = viewModel::updatePackaging,
-                    onFilenameChange = viewModel::updateFilename,
-                    onToggleAdvanced = viewModel::toggleAdvanced,
-                    onTrimStartChange = viewModel::updateTrimStart,
-                    onTrimEndChange = viewModel::updateTrimEnd,
-                    onSubtitleTrackChange = viewModel::updateSubtitleTrack,
-                    onSubtitleFormatChange = viewModel::updateSubtitleFormat,
-                    onSubtitlesOnlyChange = viewModel::updateSubtitlesOnly,
-                    onDownloadClick = {
-                        runWithDownloadPermissions(PendingMainDownloadAction.CurrentSelection)
-                    },
-                    onQueueBatchClick = {
-                        runWithDownloadPermissions(PendingMainDownloadAction.Batch)
-                    },
-                )
-            }
-            composable(AppDestination.DOWNLOADS.route) {
-                val tasks by viewModel.tasks.collectAsStateWithLifecycle()
-                val history by viewModel.history.collectAsStateWithLifecycle()
-                DownloadsScreen(
-                    tasks = tasks,
-                    history = history,
-                    onCancelTask = viewModel::cancelDownload,
-                    onRetryTask = { taskId ->
-                        runWithDownloadPermissions(PendingMainDownloadAction.Retry(taskId))
-                    },
-                    onRemoveFailedTask = viewModel::removeFailedTask,
-                    onOpenFile = onOpenLocalFile,
-                    onShareFile = onShareLocalFile,
-                    onRemoveHistoryEntry = viewModel::removeHistoryEntry,
-                    onClearHistory = viewModel::clearHistory,
-                )
-            }
-            composable(AppDestination.SETTINGS.route) {
-                val settings by viewModel.settings.collectAsStateWithLifecycle()
-                val connectionTestState by viewModel.connectionTestState.collectAsStateWithLifecycle()
-                SettingsScreen(
-                    settings = settings,
-                    connectionTestState = connectionTestState,
-                    onSaveServerUrl = viewModel::saveServerUrl,
-                    onResetServerUrl = viewModel::resetServerUrl,
-                    onTestConnection = viewModel::testConnection,
-                    onThemeChange = viewModel::setThemePreference,
-                    onPreferredKindChange = viewModel::setPreferredKind,
-                    onQuickDownloadChange = viewModel::setQuickDownload,
-                    onWifiOnlyChange = viewModel::setWifiOnly,
-                )
-            }
-            composable(AppDestination.ABOUT.route) {
-                val settings by viewModel.settings.collectAsStateWithLifecycle()
-                val updateCheckState by viewModel.updateCheckState.collectAsStateWithLifecycle()
-                AboutScreen(
-                    serverUrl = settings.serverUrl,
-                    updateCheckState = updateCheckState,
-                    onCheckForUpdates = viewModel::checkForUpdates,
-                    onOpenExternalUrl = onOpenExternalUrl,
-                )
+    val currentOnReadClipboardState = rememberUpdatedState(onReadClipboard)
+    val currentOnOpenExternalUrlState = rememberUpdatedState(onOpenExternalUrl)
+    val currentOnOpenLocalFileState = rememberUpdatedState(onOpenLocalFile)
+    val currentOnShareLocalFileState = rememberUpdatedState(onShareLocalFile)
+    val currentRunWithDownloadPermissionsState = rememberUpdatedState(::runWithDownloadPermissions)
+
+    val onPasteClick = remember(viewModel) {
+        { viewModel.pasteUrl(currentOnReadClipboardState.value()) }
+    }
+    val onDownloadClick = remember {
+        { currentRunWithDownloadPermissionsState.value(PendingMainDownloadAction.CurrentSelection) }
+    }
+    val onQueueBatchClick = remember {
+        { currentRunWithDownloadPermissionsState.value(PendingMainDownloadAction.Batch) }
+    }
+    val onRetryTask = remember {
+        { taskId: String ->
+            currentRunWithDownloadPermissionsState.value(PendingMainDownloadAction.Retry(taskId))
+        }
+    }
+    val onOpenFile = remember {
+        { uri: Uri, mime: String? -> currentOnOpenLocalFileState.value(uri, mime) }
+    }
+    val onShareFile = remember {
+        { uri: Uri, mime: String? -> currentOnShareLocalFileState.value(uri, mime) }
+    }
+    val onOpenExternal = remember {
+        { url: String -> currentOnOpenExternalUrlState.value(url) }
+    }
+
+    val navContent = remember(navController, viewModel) {
+        movableContentOf<Modifier> { contentModifier ->
+            NavHost(
+                navController = navController,
+                startDestination = AppDestination.HOME.route,
+                modifier = contentModifier.fillMaxSize(),
+            ) {
+                composable(AppDestination.HOME.route) {
+                    val homeState by viewModel.homeState.collectAsStateWithLifecycle()
+                    val settings by viewModel.settings.collectAsStateWithLifecycle()
+                    val serviceInfo by viewModel.serviceInfo.collectAsStateWithLifecycle()
+                    HomeScreen(
+                        state = homeState,
+                        serverUrl = settings.serverUrl,
+                        serviceInfo = serviceInfo,
+                        maxItemsPerJob = viewModel.maxItemsPerJob,
+                        onUrlChange = viewModel::updateUrlInput,
+                        onPasteClick = onPasteClick,
+                        onAnalyzeClick = viewModel::analyzeCurrentUrl,
+                        onClearClick = viewModel::clearHome,
+                        onDismissError = viewModel::dismissError,
+                        onSelectKind = viewModel::selectKind,
+                        onSelectLabel = viewModel::selectLabel,
+                        onToggleItem = viewModel::toggleItem,
+                        onSelectItems = viewModel::selectItems,
+                        onPackagingChange = viewModel::updatePackaging,
+                        onFilenameChange = viewModel::updateFilename,
+                        onToggleAdvanced = viewModel::toggleAdvanced,
+                        onTrimStartChange = viewModel::updateTrimStart,
+                        onTrimEndChange = viewModel::updateTrimEnd,
+                        onSubtitleTrackChange = viewModel::updateSubtitleTrack,
+                        onSubtitleFormatChange = viewModel::updateSubtitleFormat,
+                        onSubtitlesOnlyChange = viewModel::updateSubtitlesOnly,
+                        onDownloadClick = onDownloadClick,
+                        onQueueBatchClick = onQueueBatchClick,
+                    )
+                }
+                composable(AppDestination.DOWNLOADS.route) {
+                    val tasks by viewModel.tasks.collectAsStateWithLifecycle()
+                    val history by viewModel.history.collectAsStateWithLifecycle()
+                    DownloadsScreen(
+                        tasks = tasks,
+                        history = history,
+                        onCancelTask = viewModel::cancelDownload,
+                        onRetryTask = onRetryTask,
+                        onRemoveFailedTask = viewModel::removeFailedTask,
+                        onOpenFile = onOpenFile,
+                        onShareFile = onShareFile,
+                        onRemoveHistoryEntry = viewModel::removeHistoryEntry,
+                        onClearHistory = viewModel::clearHistory,
+                    )
+                }
+                composable(AppDestination.SETTINGS.route) {
+                    val settings by viewModel.settings.collectAsStateWithLifecycle()
+                    val connectionTestState by viewModel.connectionTestState.collectAsStateWithLifecycle()
+                    SettingsScreen(
+                        settings = settings,
+                        connectionTestState = connectionTestState,
+                        onSaveServerUrl = viewModel::saveServerUrl,
+                        onResetServerUrl = viewModel::resetServerUrl,
+                        onTestConnection = viewModel::testConnection,
+                        onThemeChange = viewModel::setThemePreference,
+                        onPreferredKindChange = viewModel::setPreferredKind,
+                        onQuickDownloadChange = viewModel::setQuickDownload,
+                        onWifiOnlyChange = viewModel::setWifiOnly,
+                    )
+                }
+                composable(AppDestination.ABOUT.route) {
+                    val settings by viewModel.settings.collectAsStateWithLifecycle()
+                    val updateCheckState by viewModel.updateCheckState.collectAsStateWithLifecycle()
+                    AboutScreen(
+                        serverUrl = settings.serverUrl,
+                        updateCheckState = updateCheckState,
+                        onCheckForUpdates = viewModel::checkForUpdates,
+                        onOpenExternalUrl = onOpenExternal,
+                    )
+                }
             }
         }
     }

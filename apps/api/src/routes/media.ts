@@ -12,11 +12,7 @@ import {
   SeraError,
 } from '@sera/engine';
 import { ZodError } from 'zod';
-import {
-  abuseGuardFor,
-  requesterSnapshotFor,
-  resolveRequesterWithBudget,
-} from '../plugins/client.js';
+import { abuseGuardFor, requesterSnapshotFor } from '../plugins/client.js';
 import { clientAbortSignal } from '../plugins/disconnect.js';
 
 const MAX_THUMBNAIL_BYTES = 8 * 1024 * 1024;
@@ -175,8 +171,7 @@ export function registerMediaRoutes(app: FastifyInstance, engine: SeraEngine): v
         signal = clientAbortSignal(request, reply);
 
         if (!request.canary) {
-          const resolvedReq = await resolveRequesterWithBudget(engine, request);
-          requester = resolvedReq.initial;
+          const geoPromise = engine.geoIp.resolve(request.clientIp, request.clientGeoHint);
           const targetHost = hostOf(body.url);
           await engine.activity.record({
             id: activityId,
@@ -192,7 +187,8 @@ export function registerMediaRoutes(app: FastifyInstance, engine: SeraEngine): v
             updatedAt: startedAt,
           });
           recorded = true;
-          void resolvedReq.geoPromise.then((geo) => {
+          requester = requesterSnapshotFor(engine, request);
+          void geoPromise.then((geo) => {
             if (!geo) return;
             void engine.activity.patch(activityId, {
               place: geo.place,

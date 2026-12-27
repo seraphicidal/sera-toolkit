@@ -19,7 +19,14 @@ import { MediaResolver } from '../resolver.js';
 import { EgressGuard } from '../security/egress.js';
 import { createSafeDispatcher } from '../security/http.js';
 import { downloadDirect } from './direct-download.js';
-import { assertNotDrmProtected, classifyYtdlpFailure, headerArgs, ytdlpNoProxy } from './ytdlp.js';
+import {
+  assertNotDrmProtected,
+  classifyYtdlpFailure,
+  compactInfoJson,
+  headerArgs,
+  MAX_RAW_INFO_JSON_BYTES,
+  ytdlpNoProxy,
+} from './ytdlp.js';
 import { num, str, type YtdlpInfo } from './ytdlp-types.js';
 
 describe('classifyYtdlpFailure', () => {
@@ -1016,5 +1023,136 @@ describe('GenericProvider universal extraction waterfall', () => {
       url: 'https://public-cdn.example/good.mp4',
     });
     expect(media.thumbnailUrl).toBeUndefined();
+  });
+
+  it('selects webm for VP9+Opus and mkv for H.264+Opus DASH manifests', async () => {
+    const dashXml = [
+      '<?xml version="1.0"?>',
+      '<MPD mediaPresentationDuration="PT30S">',
+      '<Period>',
+      '<AdaptationSet mimeType="video/mp4">',
+      '<Representation id="v1" width="1920" height="1080" bandwidth="4000000" codecs="avc1.640028"/>',
+      '<Representation id="v2" width="1280" height="720" bandwidth="2000000" codecs="vp09.00.40.08"/>',
+      '</AdaptationSet>',
+      '<AdaptationSet mimeType="audio/webm">',
+      '<Representation id="a1" bandwidth="128000" codecs="opus"/>',
+      '</AdaptationSet>',
+      '</Period>',
+      '</MPD>',
+    ].join('');
+
+    const dashContext: ProviderContext = {
+      config: baseCfg,
+      logger: silentLogger(),
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: '', url: target.toString() });
+        }
+        return Promise.resolve({ body: dashXml, url: target.toString() });
+      },
+      probe: () => Promise.reject(new Error('unused')),
+      head: () => Promise.reject(new Error('unused')),
+    };
+
+    const media = await provider.resolve(
+      new URL('https://cdn.example/video/manifest.mpd'),
+      dashContext,
+    );
+    const videoPlans = media.items[0]!.plans.filter((p) => p.kind === 'video');
+    expect(videoPlans[0]).toMatchObject({
+      label: '1080p',
+      container: 'mkv',
+      fetch: { merge: 'mkv' },
+    });
+    expect(videoPlans[1]).toMatchObject({
+      label: '720p',
+      container: 'webm',
+      fetch: { merge: 'webm' },
+    });
+  });
+});
+
+describe('compactInfoJson', () => {
+  it('strips bloat fields and storyboard formats without mutating the original object', () => {
+    expect(MAX_RAW_INFO_JSON_BYTES).toBe(2 * 1024 * 1024);
+
+    const raw = {
+      id: 'vid123',
+      title: 'Compact Me',
+      webpage_url: 'https://www.youtube.com/watch?v=vid123',
+      description: 'x'.repeat(20_000),
+      thumbnails: [{ url: 'https://i.ytimg.com/1.jpg' }],
+      heatmap: [{ start_time: 0, end_time: 10, value: 0.5 }],
+      chapters: [{ start_time: 0, end_time: 60, title: 'Intro' }],
+      comments: [{ id: 'c1', text: 'first' }],
+      tags: ['tag1', 'tag2'],
+      formats: [
+        { format_id: 'sb0', ext: 'mhtml', protocol: 'mhtml' },
+        { format_id: '137', ext: 'mp4', protocol: 'https', height: 1080 },
+      ],
+      requested_formats: [{ format_id: '137', ext: 'mp4' }],
+      subtitles: { en: [{ ext: 'vtt', url: 'https://example.com/en.vtt' }] },
+      automatic_captions: { en: [{ ext: 'vtt', url: 'https://example.com/auto.vtt' }] },
+      entries: [
+        {
+          id: 'e1',
+          description: 'nested bloat',
+          thumbnails: [{ url: 'https://i.ytimg.com/e1.jpg' }],
+          formats: [
+            { format_id: 'sb1', ext: 'mhtml', protocol: 'mhtml' },
+            { format_id: '140', ext: 'm4a', protocol: 'https' },
+          ],
+        },
+      ],
+    };
+
+    const compacted = compactInfoJson(raw);
+    expect(compacted).toBeDefined();
+    const parsed = JSON.parse(compacted!) as Record<string, unknown>;
+    expect(parsed.id).toBe('vid123');
+    expect(parsed.description).toBeUndefined();
+    expect(parsed.thumbnails).toBeUndefined();
+    expect(parsed.heatmap).toBeUndefined();
+    expect(parsed.chapters).toBeUndefined();
+    expect(parsed.comments).toBeUndefined();
+    expect(parsed.tags).toBeUndefined();
+    expect(parsed.formats).toEqual([
+      { format_id: '137', ext: 'mp4', protocol: 'https', height: 1080 },
+    ]);
+    expect(parsed.requested_formats).toEqual([{ format_id: '137', ext: 'mp4' }]);
+    expect(parsed.subtitles).toEqual(raw.subtitles);
+    expect(parsed.automatic_captions).toEqual(raw.automatic_captions);
+    const entries = parsed.entries as Record<string, unknown>[];
+    expect(entries[0]?.description).toBeUndefined();
+    expect(entries[0]?.thumbnails).toBeUndefined();
+    expect(entries[0]?.formats).toEqual([{ format_id: '140', ext: 'm4a', protocol: 'https' }]);
+    expect(raw.description.length).toBe(20_000);
+    expect(raw.formats).toHaveLength(2);
+  });
+
+  it('trims automatic_captions when payload exceeds maxBytes and returns undefined if still too large', () => {
+    const bigAutoCaptions: Record<string, readonly { ext: string; url: string }[]> = {
+      'en-orig': [{ ext: 'vtt', url: 'https://example.com/en-orig.vtt' }],
+    };
+    for (let i = 0; i < 40; i += 1) {
+      bigAutoCaptions[`lang${String(i)}`] = [{ ext: 'vtt', url: 'x'.repeat(200) }];
+    }
+    const info: YtdlpInfo = {
+      id: 'big-auto',
+      language: 'en',
+      formats: [{ format_id: '137', ext: 'mp4', protocol: 'https' }],
+      automatic_captions: bigAutoCaptions,
+    };
+
+    const trimmed = compactInfoJson(info, 1024);
+    expect(trimmed).toBeDefined();
+    const parsed = JSON.parse(trimmed!) as { automatic_captions?: Record<string, unknown> };
+    expect(Object.keys(parsed.automatic_captions ?? {})).toEqual(['en-orig']);
+
+    const oversized = {
+      id: 'huge',
+      formats: [{ format_id: '1', url: 'a'.repeat(5000) }],
+    };
+    expect(compactInfoJson(oversized, 1024)).toBeUndefined();
   });
 });

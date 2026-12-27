@@ -2,7 +2,14 @@ package dev.sera.node.service
 
 import dev.sera.node.SeraNodeApplication
 import dev.sera.node.OrphanWorkReaper
+import dev.sera.node.data.FatalAuthException
+import dev.sera.node.data.SeraNodeApiClient
 import dev.sera.node.extractor.ToolSwapDrainGate
+import dev.sera.node.extractor.ToolSwapDrainTimeoutException
+import dev.sera.node.extractor.ToolVersionCache
+import dev.sera.node.extractor.resolveYtdlpVersionFast
+import dev.sera.node.model.ClaimRequest
+import dev.sera.node.model.TaskProgress
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -13,8 +20,13 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -344,5 +356,255 @@ class NodeServiceLifecycleAndDrainTest {
         assertFalse(gate.isDrainRequested())
         assertTrue(gate.tryBeginClaim())
         gate.endClaim()
+    }
+
+    @Test
+    fun toolSwapDrainGateTimesOutDecrementsDrainRequestsAndAbortsSwap() = runTest {
+        val gate = ToolSwapDrainGate()
+        gate.onTaskStarted("stuck-task")
+        val swapInvoked = AtomicBoolean(false)
+
+        var timedOut = false
+        try {
+            gate.withDrainedTasks(timeoutMs = 50L) {
+                swapInvoked.set(true)
+            }
+        } catch (_: ToolSwapDrainTimeoutException) {
+            timedOut = true
+        }
+
+        assertTrue(timedOut)
+        assertFalse(swapInvoked.get())
+        assertFalse(gate.isDrainRequested())
+        assertTrue(gate.tryBeginClaim())
+        gate.endClaim()
+        gate.onTaskFinished("stuck-task")
+    }
+
+    @Test
+    fun resumableUploadOffsetAtFileSizeFinalizesCleanlyAndIntentionalClaimCancelClassifiesCorrectly() = runTest {
+        assertEquals(20L, NodeServicePolicy.resolveResumeUploadOffset(exists = true, sizeBytes = 20L, fileSize = 20L))
+        assertEquals(10L, NodeServicePolicy.resolveResumeUploadOffset(exists = true, sizeBytes = 10L, fileSize = 20L))
+        assertEquals(0L, NodeServicePolicy.resolveResumeUploadOffset(exists = false, sizeBytes = 20L, fileSize = 20L))
+        assertEquals(0L, NodeServicePolicy.resolveResumeUploadOffset(exists = true, sizeBytes = 0L, fileSize = 20L))
+        assertEquals(0L, NodeServicePolicy.resolveResumeUploadOffset(exists = true, sizeBytes = 21L, fileSize = 20L))
+
+        assertTrue(NodeServicePolicy.isIntentionalClaimCancel(true, IOException("Canceled")))
+        assertFalse(NodeServicePolicy.isIntentionalClaimCancel(false, IOException("Socket reset")))
+        assertFalse(NodeServicePolicy.isIntentionalClaimCancel(true, FatalAuthException(401)))
+
+        val server = MockWebServer()
+        val tempDir = Files.createTempDirectory("sera-resume-finalize-test").toFile()
+        server.start()
+        try {
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val client = SeraNodeApiClient(OkHttpClient())
+            val file = File(tempDir, "clip.mp4").apply { writeBytes("0123456789abcdefghij".toByteArray()) }
+
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"accepted":true,"sizeBytes":20,"complete":true}"""))
+            val finalized = client.uploadFile(
+                baseUrl = baseUrl,
+                token = "tok_123",
+                taskId = "0123456789abcdef",
+                file = file,
+                fileName = "clip.mp4",
+                mimeType = "video/mp4",
+                offsetBytes = file.length(),
+            )
+            assertTrue(finalized.accepted)
+            val finalizeReq = server.takeRequest()
+            assertEquals("/internal/extraction/0123456789abcdef/file?name=clip.mp4&mime=video%2Fmp4&offset=20", finalizeReq.path)
+            assertNull(finalizeReq.getHeader("Content-Range"))
+            assertEquals(0L, finalizeReq.bodySize)
+
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            val intentionalFlag = AtomicBoolean(false)
+            var caughtError: Throwable? = null
+            try {
+                client.claim(
+                    baseUrl = baseUrl,
+                    token = "tok_123",
+                    requestPayload = ClaimRequest(
+                        nodeId = "pixel-1",
+                        providers = listOf("youtube"),
+                        capacity = 2,
+                        features = listOf("trim"),
+                    ),
+                    onActiveCall = { call ->
+                        if (call != null) {
+                            intentionalFlag.set(true)
+                            call.cancel()
+                        }
+                    },
+                )
+            } catch (error: Throwable) {
+                caughtError = error
+            }
+            assertTrue(caughtError != null)
+            assertTrue(NodeServicePolicy.isIntentionalClaimCancel(intentionalFlag.getAndSet(false), caughtError!!))
+        } finally {
+            server.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun taskProgressDispatcherIsNonBlockingAndSignalsUrgentPhaseChanges() = runTest {
+        val firstPushEntered = CompletableDeferred<Unit>()
+        val releaseFirstPush = CompletableDeferred<Unit>()
+        val remoteCalls = mutableListOf<TaskProgress>()
+        val localUpdates = mutableListOf<TaskProgress>()
+        val backoffUntil = java.util.concurrent.atomic.AtomicLong(0L)
+        var shouldReturnCancelled = false
+
+        val dispatcher = TaskProgressDispatcher(
+            scope = this,
+            activeTaskCountProvider = { 1 },
+            progressBackoffUntilMs = backoffUntil,
+            nowMsProvider = { testScheduler.currentTime },
+            onLocalUpdate = { localUpdates.add(it) },
+            pushRemote = { progress ->
+                remoteCalls.add(progress)
+                if (remoteCalls.size == 1) {
+                    firstPushEntered.complete(Unit)
+                    releaseFirstPush.await()
+                }
+                !shouldReturnCancelled
+            },
+        )
+        dispatcher.start()
+
+        assertTrue(dispatcher.onProgress(TaskProgress(0.0, "Reading the link")))
+        runCurrent()
+        assertTrue(firstPushEntered.isCompleted)
+
+        assertTrue(dispatcher.onProgress(TaskProgress(25.0, "Downloading")))
+        assertTrue(dispatcher.onProgress(TaskProgress(65.0, "Converting")))
+        assertTrue(dispatcher.onProgress(TaskProgress(85.0, "Uploading")))
+        assertEquals(4, localUpdates.size)
+        assertEquals("Uploading", localUpdates.last().step)
+
+        releaseFirstPush.complete(Unit)
+        runCurrent()
+        assertEquals(2, remoteCalls.size)
+        assertEquals("Reading the link", remoteCalls[0].step)
+        assertEquals("Uploading", remoteCalls[1].step)
+
+        shouldReturnCancelled = true
+        assertTrue(dispatcher.onProgress(TaskProgress(99.0, "Finalizing")))
+        runCurrent()
+        assertTrue(dispatcher.isCancelledByServer())
+        assertFalse(dispatcher.onProgress(TaskProgress(100.0, "Done")))
+        dispatcher.stop()
+    }
+
+    @Test
+    fun toolVersionCachePersistsVersionsUntilInvalidatedAndPrefersMarkerAndUpdater() = runTest {
+        var now = 1_000L
+        var resolveCalls = 0
+        var nextVersion: String? = "7.1.0"
+        val cache = ToolVersionCache(negativeTtlMs = 60_000L, nowMs = { now })
+
+        assertEquals("7.1.0", cache.getOrResolve {
+            resolveCalls += 1
+            nextVersion
+        })
+        now += 2L * 60L * 60L * 1000L
+        assertEquals("7.1.0", cache.getOrResolve {
+            resolveCalls += 1
+            "7.2.0"
+        })
+        assertEquals(1, resolveCalls)
+
+        cache.invalidate()
+        nextVersion = "7.2.0"
+        assertEquals("7.2.0", cache.getOrResolve {
+            resolveCalls += 1
+            nextVersion
+        })
+        assertEquals(2, resolveCalls)
+
+        val negativeCache = ToolVersionCache(negativeTtlMs = 60_000L, nowMs = { now })
+        var negCalls = 0
+        assertNull(negativeCache.getOrResolve {
+            negCalls += 1
+            null
+        })
+        now += 30_000L
+        assertNull(negativeCache.getOrResolve {
+            negCalls += 1
+            "1.0"
+        })
+        assertEquals(1, negCalls)
+        now += 40_000L
+        assertEquals("1.0", negativeCache.getOrResolve {
+            negCalls += 1
+            "1.0"
+        })
+        assertEquals(2, negCalls)
+
+        val tempDir = Files.createTempDirectory("sera-tools-version-test").toFile()
+        try {
+            val marker = File(tempDir, "yt-dlp.sera-version").apply { writeText("2026.11.01\n") }
+            var subprocessCalls = 0
+            val fromMarker = resolveYtdlpVersionFast(
+                markerFile = marker,
+                readInstalledVersion = { "2026.10.01" },
+                probeViaSubprocess = {
+                    subprocessCalls += 1
+                    "2026.09.01"
+                },
+            )
+            assertEquals("2026.11.01", fromMarker)
+            assertEquals(0, subprocessCalls)
+
+            marker.delete()
+            val fromUpdater = resolveYtdlpVersionFast(
+                markerFile = marker,
+                readInstalledVersion = { "2026.10.01" },
+                probeViaSubprocess = {
+                    subprocessCalls += 1
+                    "2026.09.01"
+                },
+            )
+            assertEquals("2026.10.01", fromUpdater)
+            assertEquals(0, subprocessCalls)
+
+            val fromSubprocess = resolveYtdlpVersionFast(
+                markerFile = marker,
+                readInstalledVersion = { null },
+                probeViaSubprocess = {
+                    subprocessCalls += 1
+                    "2026.09.01"
+                },
+            )
+            assertEquals("2026.09.01", fromSubprocess)
+            assertEquals(1, subprocessCalls)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun taskProgressDispatcherMarksCancelledByServerBeforeCallbackRuns() = runTest {
+        val backoffUntil = java.util.concurrent.atomic.AtomicLong(0L)
+        val callbackSawCancelled = CompletableDeferred<Boolean>()
+        lateinit var dispatcher: TaskProgressDispatcher
+        dispatcher = TaskProgressDispatcher(
+            scope = this,
+            activeTaskCountProvider = { 1 },
+            progressBackoffUntilMs = backoffUntil,
+            nowMsProvider = { 10_000L },
+            onServerCancelled = {
+                callbackSawCancelled.complete(dispatcher.isCancelledByServer())
+            },
+            pushRemote = { false },
+        )
+        dispatcher.start()
+        dispatcher.onProgress(dev.sera.node.model.TaskProgress(percent = 10.0, step = "Downloading"))
+        val observed = kotlinx.coroutines.withTimeout(2_000L) { callbackSawCancelled.await() }
+        assertTrue(observed)
+        assertTrue(dispatcher.isCancelledByServer())
+        dispatcher.stop()
     }
 }

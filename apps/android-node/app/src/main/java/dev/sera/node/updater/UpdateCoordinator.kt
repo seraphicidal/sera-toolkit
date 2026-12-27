@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 private data class ResolvedUpdateManifest(
     val manifest: NodeUpdateManifest,
@@ -205,6 +206,7 @@ class UpdateCoordinator(
                             logStore.warn("UPDATER", permMsg)
                             summaryParts += permMsg
                         } else {
+                            val lastPct = AtomicInteger(-1)
                             val outcome = appSelfUpdater.downloadAndVerifyApk(
                                 info = remoteApp,
                                 apiBaseUrl = settings.apiBaseUrl,
@@ -216,7 +218,10 @@ class UpdateCoordinator(
                                 } else {
                                     null
                                 }
-                                _state.update { it.copy(apkDownloadProgressPercent = pct) }
+                                val encoded = pct ?: -1
+                                if (lastPct.getAndSet(encoded) != encoded) {
+                                    _state.update { it.copy(apkDownloadProgressPercent = pct) }
+                                }
                             }
                             when (outcome) {
                                 is ApkDownloadOutcome.Verified -> {

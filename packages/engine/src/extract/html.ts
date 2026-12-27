@@ -779,11 +779,8 @@ export function discoverMedia(html: string, pageUrl: URL): PageMedia {
     });
   };
 
-  const meta = (property: string): string | undefined =>
-    $(`meta[property="${property}"]`).attr('content') ??
-    $(`meta[name="${property}"]`).attr('content');
-
-  const numericMeta = (property: string): number | undefined => parsePositiveInt(meta(property));
+  const metaByProperty = new Map<string, string>();
+  const metaByName = new Map<string, string>();
 
   const ogVideoBlocks: {
     urls: string[];
@@ -794,8 +791,22 @@ export function discoverMedia(html: string, pageUrl: URL): PageMedia {
 
   $('meta').each((_, element) => {
     const node = $(element);
-    const key = (node.attr('property') ?? node.attr('name') ?? '').trim().toLowerCase();
-    const content = node.attr('content')?.trim();
+    const rawProperty = node.attr('property');
+    const rawName = node.attr('name');
+    const rawContent = node.attr('content');
+    if (rawContent !== undefined) {
+      const propertyKey = rawProperty?.trim().toLowerCase();
+      if (propertyKey && !metaByProperty.has(propertyKey)) {
+        metaByProperty.set(propertyKey, rawContent);
+      }
+      const nameKey = rawName?.trim().toLowerCase();
+      if (nameKey && !metaByName.has(nameKey)) {
+        metaByName.set(nameKey, rawContent);
+      }
+    }
+
+    const key = (rawProperty ?? rawName ?? '').trim().toLowerCase();
+    const content = rawContent?.trim();
     if (!key.startsWith('og:video') || !content) return;
 
     if (key === 'og:video') {
@@ -823,6 +834,13 @@ export function discoverMedia(html: string, pageUrl: URL): PageMedia {
       if (h) current.height = h;
     }
   });
+
+  const meta = (property: string): string | undefined => {
+    const key = property.toLowerCase();
+    return metaByProperty.get(key) ?? metaByName.get(key);
+  };
+
+  const numericMeta = (property: string): number | undefined => parsePositiveInt(meta(property));
 
   const fallbackOgWidth = numericMeta('og:video:width');
   const fallbackOgHeight = numericMeta('og:video:height');

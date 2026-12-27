@@ -2,12 +2,16 @@ package dev.sera.toolkit.data
 
 import dev.sera.toolkit.domain.DeviceFileSaver
 import dev.sera.toolkit.domain.DownloadPipeline
+import dev.sera.toolkit.domain.PipelineProgress
 import dev.sera.toolkit.domain.PipelineResult
 import dev.sera.toolkit.domain.SavedMediaFile
 import dev.sera.toolkit.model.CreateJobRequest
 import dev.sera.toolkit.model.ErrorCodes
 import dev.sera.toolkit.model.JobState
 import dev.sera.toolkit.model.MediaKind
+import dev.sera.toolkit.model.PackagingMode
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
@@ -18,6 +22,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class SeraApiClientAndPipelineTest {
     private lateinit var server: MockWebServer
@@ -141,11 +149,6 @@ class SeraApiClientAndPipelineTest {
         )
         server.enqueue(
             MockResponse()
-                .setResponseCode(404)
-                .setBody("""{"error":{"code":"NOT_FOUND","message":"That download has expired.","retryable":false}}"""),
-        )
-        server.enqueue(
-            MockResponse()
                 .setResponseCode(200)
                 .setBody(sampleMediaInfoJson("info-refreshed", "opt-1080-fresh")),
         )
@@ -192,8 +195,8 @@ class SeraApiClientAndPipelineTest {
         val req1 = server.takeRequest()
         assertEquals("/api/jobs", req1.path)
         assertTrue(req1.body.readUtf8().contains("opt-1080-old"))
-        server.takeRequest()
-        server.takeRequest()
+        val reqEvents = server.takeRequest()
+        assertEquals("/api/jobs/1111111111111111/events", reqEvents.path)
         val reqResolve = server.takeRequest()
         assertEquals("/api/media/info", reqResolve.path)
         val reqRecreate = server.takeRequest()
@@ -268,6 +271,152 @@ class SeraApiClientAndPipelineTest {
         val apiEx = caught as SeraApiException
         assertEquals(ErrorCodes.NETWORK_ERROR, apiEx.apiError.code)
         assertTrue(apiEx.apiError.retryable)
+    }
+
+    @Test(timeout = 15_000)
+    fun fetchServiceInfoCachesWithinTtlAndHonorsForceRefreshAndInvalidation() = runBlocking {
+        val infoV1 =
+            """{"name":"sera","version":"2.0.1","providers":[],"limits":{"maxFilesizeBytes":1000,"maxDurationSeconds":600,"maxItemsPerJob":10,"retentionSeconds":3600}}"""
+        val infoV2 =
+            """{"name":"sera","version":"2.0.2","providers":[],"limits":{"maxFilesizeBytes":2000,"maxDurationSeconds":600,"maxItemsPerJob":20,"retentionSeconds":3600}}"""
+        val infoV3 =
+            """{"name":"sera","version":"2.0.3","providers":[],"limits":{"maxFilesizeBytes":3000,"maxDurationSeconds":600,"maxItemsPerJob":30,"retentionSeconds":3600}}"""
+        val infoV4 =
+            """{"name":"sera","version":"2.0.4","providers":[],"limits":{"maxFilesizeBytes":4000,"maxDurationSeconds":600,"maxItemsPerJob":40,"retentionSeconds":3600}}"""
+
+        server.enqueue(MockResponse().setResponseCode(200).setBody(infoV1))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(infoV2))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(infoV3))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(infoV4))
+
+        val clock = AtomicLong(1_000L)
+        val client = SeraApiClient(
+            sleeper = {},
+            nowMillis = { clock.get() },
+            serviceInfoCacheTtlMs = 60_000L,
+        )
+
+        val first = client.fetchServiceInfo(baseUrl)
+        assertEquals("2.0.1", first.version)
+        assertEquals(1, server.requestCount)
+
+        clock.addAndGet(30_000L)
+        val cached = client.fetchServiceInfo("$baseUrl/")
+        assertEquals("2.0.1", cached.version)
+        assertEquals(1, server.requestCount)
+
+        val forced = client.fetchServiceInfo(baseUrl, forceRefresh = true)
+        assertEquals("2.0.2", forced.version)
+        assertEquals(2, server.requestCount)
+
+        client.invalidateServiceInfoCache(baseUrl)
+        val afterInvalidate = client.fetchServiceInfo(baseUrl)
+        assertEquals("2.0.3", afterInvalidate.version)
+        assertEquals(3, server.requestCount)
+
+        clock.addAndGet(61_000L)
+        val afterExpiry = client.fetchServiceInfo(baseUrl)
+        assertEquals("2.0.4", afterExpiry.version)
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test(timeout = 15_000)
+    fun pipelineDownloadsIndividualCarouselConcurrentlyPreservingOrderAndRecovery() = runBlocking {
+        val multiFilesJson = (1..5).joinToString(",") { idx ->
+            """{"name":"slide-$idx.jpg","downloadPath":"/api/jobs/3333333333333333/files/slide-$idx.jpg","sizeBytes":1000,"mimeType":"image/jpeg"}"""
+        }
+        val multiReadyJob =
+            """{"id":"3333333333333333","state":"ready","step":"Ready","progress":{"percent":100},"provider":"instagram","createdAt":"2026-11-28T00:00:00Z","updatedAt":"2026-11-28T00:00:05Z","result":{"downloadPath":"/api/jobs/3333333333333333/download","filename":"slide-1.jpg","sizeBytes":5000,"mimeType":"image/jpeg","isArchive":false,"expiresAt":"2026-11-28T00:30:00Z","files":[$multiFilesJson]}}"""
+
+        server.enqueue(MockResponse().setResponseCode(202).setBody(multiReadyJob))
+
+        val inFlight = AtomicInteger(0)
+        val peakInFlight = AtomicInteger(0)
+        val progressEvents = CopyOnWriteArrayList<PipelineProgress>()
+
+        val client = SeraApiClient(sleeper = {}, streamGraceMs = 200L, pollIntervalMs = 10L)
+        val pipeline = DownloadPipeline(
+            apiClient = client,
+            fileSaver = DeviceFileSaver { _, _, filename, mimeType, expectedSize, onProgress ->
+                val current = inFlight.incrementAndGet()
+                peakInFlight.accumulateAndGet(current, ::maxOf)
+                try {
+                    val delayMs = if (filename == "slide-1.jpg") 120L else 40L
+                    delay(delayMs / 2)
+                    onProgress(TransferProgress(percent = 50, bytesRead = 500L, totalBytes = expectedSize ?: 1000L, speedBytesPerSecond = 10_000.0))
+                    delay(delayMs / 2)
+                    onProgress(TransferProgress(percent = 100, bytesRead = 1000L, totalBytes = expectedSize ?: 1000L, speedBytesPerSecond = 10_000.0))
+                    SavedMediaFile("content://downloads/$filename", filename, mimeType, 1000L)
+                } finally {
+                    inFlight.decrementAndGet()
+                }
+            },
+        )
+
+        val task = DownloadTaskRecord(
+            id = "task-carousel",
+            sourceUrl = "https://instagram.com/p/abc",
+            serverUrl = baseUrl,
+            title = "Gallery",
+            infoId = "info-carousel",
+            optionIds = listOf("o1", "o2", "o3", "o4", "o5"),
+            packaging = PackagingMode.INDIVIDUAL,
+        )
+
+        val result = pipeline.execute(task) { progressEvents.add(it) }
+        assertTrue(result is PipelineResult.Completed)
+        val completed = result as PipelineResult.Completed
+        assertEquals(
+            listOf("slide-1.jpg", "slide-2.jpg", "slide-3.jpg", "slide-4.jpg", "slide-5.jpg"),
+            completed.files.map { it.filename },
+        )
+        assertEquals("slide-1.jpg", completed.primaryFile.filename)
+        assertTrue("Expected concurrent downloads > 1, got ${peakInFlight.get()}", peakInFlight.get() > 1)
+        assertTrue("Expected max concurrency <= 3, got ${peakInFlight.get()}", peakInFlight.get() <= 3)
+        assertEquals(100, progressEvents.last().percent)
+
+        val recoveredFilesJson = (1..3).joinToString(",") { idx ->
+            """{"name":"rec-$idx.jpg","downloadPath":"/api/jobs/4444444444444444/files/rec-$idx.jpg","sizeBytes":1000,"mimeType":"image/jpeg"}"""
+        }
+        val firstJob =
+            """{"id":"4444444444444444","state":"ready","step":"Ready","progress":{"percent":100},"provider":"instagram","createdAt":"2026-11-28T00:00:00Z","updatedAt":"2026-11-28T00:00:05Z","result":{"downloadPath":"/api/jobs/4444444444444444/download","filename":"rec-1.jpg","sizeBytes":3000,"mimeType":"image/jpeg","isArchive":false,"expiresAt":"2026-11-28T00:30:00Z","files":[$recoveredFilesJson]}}"""
+        val secondFilesJson = (1..3).joinToString(",") { idx ->
+            """{"name":"rec-$idx.jpg","downloadPath":"/api/jobs/5555555555555555/files/rec-$idx.jpg","sizeBytes":1000,"mimeType":"image/jpeg"}"""
+        }
+        val secondJob =
+            """{"id":"5555555555555555","state":"ready","step":"Ready","progress":{"percent":100},"provider":"instagram","createdAt":"2026-11-28T00:00:00Z","updatedAt":"2026-11-28T00:00:05Z","result":{"downloadPath":"/api/jobs/5555555555555555/download","filename":"rec-1.jpg","sizeBytes":3000,"mimeType":"image/jpeg","isArchive":false,"expiresAt":"2026-11-28T00:30:00Z","files":[$secondFilesJson]}}"""
+
+        server.enqueue(MockResponse().setResponseCode(202).setBody(firstJob))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(sampleMediaInfoJson("info-rec", "opt-rec")))
+        server.enqueue(MockResponse().setResponseCode(202).setBody(secondJob))
+
+        val expiredOnce = AtomicBoolean(false)
+        val firstSaved = CompletableDeferred<Unit>()
+        val saveCounts = CopyOnWriteArrayList<String>()
+        val recoveryPipeline = DownloadPipeline(
+            apiClient = client,
+            fileSaver = DeviceFileSaver { _, _, filename, mimeType, _, _ ->
+                if (filename == "rec-2.jpg" && expiredOnce.compareAndSet(false, true)) {
+                    firstSaved.await()
+                    throw DownloadExpiredException("expired mid carousel")
+                }
+                if (filename == "rec-3.jpg" && !expiredOnce.get()) {
+                    firstSaved.await()
+                    delay(50L)
+                }
+                saveCounts.add(filename)
+                SavedMediaFile("content://downloads/$filename", filename, mimeType, 1000L)
+            },
+        )
+        val recResult = recoveryPipeline.execute(task.copy(id = "task-rec")) { progress ->
+            if ((progress.currentFile ?: 0) >= 2) {
+                firstSaved.complete(Unit)
+            }
+        }
+        assertTrue(recResult is PipelineResult.Completed)
+        val recCompleted = recResult as PipelineResult.Completed
+        assertEquals(listOf("rec-1.jpg", "rec-2.jpg", "rec-3.jpg"), recCompleted.files.map { it.filename })
+        assertEquals(1, saveCounts.count { it == "rec-1.jpg" })
     }
 
     private fun sampleMediaInfoJson(infoId: String, videoOptionId: String): String {

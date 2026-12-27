@@ -29,6 +29,7 @@ import dev.sera.toolkit.domain.SubtitleChoices
 import dev.sera.toolkit.domain.TrimSummary
 import dev.sera.toolkit.domain.TrimValidator
 import dev.sera.toolkit.domain.runCatchingCancellable
+import dev.sera.toolkit.model.DownloadOption
 import dev.sera.toolkit.model.ErrorCodes
 import dev.sera.toolkit.model.HealthReport
 import dev.sera.toolkit.model.JobError
@@ -86,48 +87,53 @@ data class HomeUiState(
     val error: JobError? = null,
     val batchUrls: List<String> = emptyList(),
 ) {
-    val activeKinds: List<MediaKind>
-        get() = mediaInfo?.let { SelectionLogic.availableKinds(it, selectedIds) }.orEmpty()
+    val activeKinds: List<MediaKind> by lazy(LazyThreadSafetyMode.NONE) {
+        mediaInfo?.let { SelectionLogic.availableKinds(it, selectedIds) }.orEmpty()
+    }
 
-    val effectiveKind: MediaKind
-        get() = if (selectedKind in activeKinds) selectedKind else activeKinds.firstOrNull() ?: selectedKind
+    val effectiveKind: MediaKind by lazy(LazyThreadSafetyMode.NONE) {
+        if (selectedKind in activeKinds) selectedKind else activeKinds.firstOrNull() ?: selectedKind
+    }
 
-    val activeLabels: List<String>
-        get() = mediaInfo?.let { SelectionLogic.qualityLabels(it, effectiveKind, selectedIds) }.orEmpty()
+    val activeLabels: List<String> by lazy(LazyThreadSafetyMode.NONE) {
+        mediaInfo?.let { SelectionLogic.qualityLabels(it, effectiveKind, selectedIds) }.orEmpty()
+    }
 
-    val effectiveLabel: String?
-        get() = selectedLabel?.takeIf { it in activeLabels }
+    val effectiveLabel: String? by lazy(LazyThreadSafetyMode.NONE) {
+        selectedLabel?.takeIf { it in activeLabels }
             ?: mediaInfo?.let { SelectionLogic.preferredLabelForKind(it, effectiveKind, selectedIds) }
             ?: activeLabels.firstOrNull()
+    }
 
-    val selection: ResolvedSelection?
-        get() = mediaInfo?.let { SelectionLogic.resolveSelection(it, selectedIds, effectiveKind, effectiveLabel) }
+    val selection: ResolvedSelection? by lazy(LazyThreadSafetyMode.NONE) {
+        mediaInfo?.let { SelectionLogic.resolveSelection(it, selectedIds, effectiveKind, effectiveLabel) }
+    }
 
-    val singleItem: MediaItem?
-        get() {
-            val info = mediaInfo ?: return null
-            val resolved = selection ?: return null
-            if (resolved.fileCount != 1) return null
-            val firstOpt = resolved.optionIds.firstOrNull()
-            return info.items.firstOrNull { item -> item.options.any { it.id == firstOpt } }
-                ?: info.items.firstOrNull { it.id in selectedIds }
-        }
+    val singleItem: MediaItem? by lazy(LazyThreadSafetyMode.NONE) {
+        val info = mediaInfo ?: return@lazy null
+        val resolved = selection ?: return@lazy null
+        if (resolved.fileCount != 1) return@lazy null
+        val firstOpt = resolved.optionIds.firstOrNull()
+        info.items.firstOrNull { item -> item.options.any { it.id == firstOpt } }
+            ?: info.items.firstOrNull { it.id in selectedIds }
+    }
 
-    val singleOption
-        get() = singleItem?.options?.firstOrNull { it.id == selection?.optionIds?.firstOrNull() }
+    val singleOption: DownloadOption? by lazy(LazyThreadSafetyMode.NONE) {
+        singleItem?.options?.firstOrNull { it.id == selection?.optionIds?.firstOrNull() }
+    }
 
-    val subtitleChoices: SubtitleChoices?
-        get() = SelectionLogic.subtitleChoices(singleItem, singleOption)
+    val subtitleChoices: SubtitleChoices? by lazy(LazyThreadSafetyMode.NONE) {
+        SelectionLogic.subtitleChoices(singleItem, singleOption)
+    }
 
-    val canTrim: Boolean
-        get() {
-            val item = singleItem ?: return false
-            val kind = singleOption?.kind ?: effectiveKind
-            return item.id.isNotEmpty() && (kind == MediaKind.VIDEO || kind == MediaKind.AUDIO)
-        }
+    val canTrim: Boolean by lazy(LazyThreadSafetyMode.NONE) {
+        val item = singleItem ?: return@lazy false
+        val kind = singleOption?.kind ?: effectiveKind
+        item.id.isNotEmpty() && (kind == MediaKind.VIDEO || kind == MediaKind.AUDIO)
+    }
 
-    val rawTrimSummary: TrimSummary
-        get() = if (canTrim && singleItem != null) {
+    val rawTrimSummary: TrimSummary by lazy(LazyThreadSafetyMode.NONE) {
+        if (canTrim && singleItem != null) {
             TrimValidator.summarizeTrim(
                 start = trimStart,
                 end = trimEnd,
@@ -137,20 +143,24 @@ data class HomeUiState(
         } else {
             TrimSummary.None
         }
+    }
 
-    val rawSubtitlesRequest: SubtitleRequest?
-        get() = SelectionLogic.subtitleRequest(
+    val rawSubtitlesRequest: SubtitleRequest? by lazy(LazyThreadSafetyMode.NONE) {
+        SelectionLogic.subtitleRequest(
             choices = subtitleChoices,
             value = subtitleTrack,
             format = subtitleFormat,
             only = subtitlesOnly,
         )
+    }
 
-    val effectiveSubtitlesRequest: SubtitleRequest?
-        get() = if (rawTrimSummary != TrimSummary.None) null else rawSubtitlesRequest
+    val effectiveSubtitlesRequest: SubtitleRequest? by lazy(LazyThreadSafetyMode.NONE) {
+        if (rawTrimSummary != TrimSummary.None) null else rawSubtitlesRequest
+    }
 
-    val effectiveTrimSummary: TrimSummary
-        get() = if (effectiveSubtitlesRequest != null) TrimSummary.None else rawTrimSummary
+    val effectiveTrimSummary: TrimSummary by lazy(LazyThreadSafetyMode.NONE) {
+        if (effectiveSubtitlesRequest != null) TrimSummary.None else rawTrimSummary
+    }
 }
 
 sealed interface ConnectionTestState {
@@ -235,6 +245,12 @@ class MainViewModel internal constructor(
 
     private fun resolveString(resId: Int, vararg args: Any): String = stringProvider(resId, args)
 
+    val loadedSettings: StateFlow<UserSettings?> = preferences.settings.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = null,
+    )
+
     val settings: StateFlow<UserSettings> = preferences.settings.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
@@ -307,10 +323,19 @@ class MainViewModel internal constructor(
 
     init {
         viewModelScope.launch {
+            var initialized = false
             preferences.settings
                 .map { it.serverUrl }
                 .distinctUntilChanged()
                 .collect { serverUrl ->
+                    if (initialized) {
+                        analyzeJob?.cancel()
+                        apiClient.invalidateServiceInfoCache()
+                        _homeState.update { state ->
+                            HomeUiState(urlInput = state.urlInput)
+                        }
+                    }
+                    initialized = true
                     _healthState.value = HealthState()
                     _serviceInfo.value = null
                     refreshServerStatus(serverUrl)
@@ -318,7 +343,7 @@ class MainViewModel internal constructor(
         }
     }
 
-    fun refreshServerStatus(serverUrl: String? = null) {
+    fun refreshServerStatus(serverUrl: String? = null, manual: Boolean = false) {
         statusJob?.cancel()
         statusJob = viewModelScope.launch {
             val resolvedServerUrl = serverUrl ?: preferences.settings.first().serverUrl
@@ -326,7 +351,7 @@ class MainViewModel internal constructor(
                 runCatchingCancellable { apiClient.fetchHealth(resolvedServerUrl) }
             }
             val infoDeferred = async {
-                runCatchingCancellable { apiClient.fetchServiceInfo(resolvedServerUrl) }
+                runCatchingCancellable { apiClient.fetchServiceInfo(resolvedServerUrl, forceRefresh = manual) }
             }
             val healthResult = healthDeferred.await()
             val infoResult = infoDeferred.await()
@@ -334,7 +359,14 @@ class MainViewModel internal constructor(
             _healthState.update { current ->
                 healthResult.fold(
                     onSuccess = { HealthModel.nextHealth(current, HealthObservation.Ok(it)) },
-                    onFailure = { HealthModel.nextHealth(current, HealthObservation.Failed) },
+                    onFailure = {
+                        val next = HealthModel.nextHealth(current, HealthObservation.Failed)
+                        if (manual && next.failures < HealthModel.FAILURES_BEFORE_DOWN) {
+                            HealthModel.nextHealth(next, HealthObservation.Failed)
+                        } else {
+                            next
+                        }
+                    },
                 )
             }
             infoResult.onSuccess { loaded ->
@@ -342,7 +374,7 @@ class MainViewModel internal constructor(
                 clampSelectionToLimit(loaded.limits.maxItemsPerJob)
             }
             val updated = _healthState.value
-            if (healthResult.isFailure && updated.light == HealthLight.UNKNOWN && updated.failures > 0) {
+            if (!manual && healthResult.isFailure && updated.failures in 1 until HealthModel.FAILURES_BEFORE_DOWN) {
                 delay(3_000L)
                 val retryResult = runCatchingCancellable { apiClient.fetchHealth(resolvedServerUrl) }
                 _healthState.update { current ->
@@ -446,17 +478,15 @@ class MainViewModel internal constructor(
 
     private fun analyzeUrl(cleanUrl: String, keepBatch: List<String> = emptyList()) {
         analyzeJob?.cancel()
+        _homeState.value = HomeUiState(
+            urlInput = cleanUrl,
+            analyzing = true,
+            analyzedUrl = cleanUrl,
+            batchUrls = keepBatch,
+        )
         analyzeJob = viewModelScope.launch {
             val currentSettings = preferences.settings.first()
             val serverUrl = currentSettings.serverUrl
-            _homeState.update {
-                HomeUiState(
-                    urlInput = cleanUrl,
-                    analyzing = true,
-                    analyzedUrl = cleanUrl,
-                    batchUrls = keepBatch,
-                )
-            }
             try {
                 val resolved = apiClient.resolveMedia(serverUrl, cleanUrl)
                 val limit = maxItemsPerJob
@@ -771,7 +801,7 @@ class MainViewModel internal constructor(
             try {
                 val (health, info) = coroutineScope {
                     val healthDeferred = async { apiClient.fetchHealth(target) }
-                    val infoDeferred = async { apiClient.fetchServiceInfo(target) }
+                    val infoDeferred = async { apiClient.fetchServiceInfo(target, forceRefresh = true) }
                     healthDeferred.await() to infoDeferred.await()
                 }
                 _connectionTestState.value = ConnectionTestState.Success(health, info)

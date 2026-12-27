@@ -131,16 +131,36 @@ export class RemoteOverHttp implements RemoteExtraction {
     return [...new Set(this.live().map((node) => node.networkClass))];
   }
 
+  async acknowledgeDispatch(dispatchId: string): Promise<void> {
+    if (!VALID_TASK_ID.test(dispatchId)) return;
+    const response = await this.call(
+      'POST',
+      `/internal/extraction/dispatch/${dispatchId}/ack`,
+    ).catch(() => undefined);
+    await response?.body?.cancel().catch(() => undefined);
+  }
+
   async dispatch(
     task: Omit<RemoteTask, 'id' | 'createdAt'>,
     options: {
       onProgress?: (progress: RemoteProgress) => void;
       onClaimed?: (nodeId: string) => void;
       onTaskId?: (taskId: string) => void;
+      onDispatchId?: (dispatchId: string) => void;
       signal?: AbortSignal;
     } = {},
   ): Promise<ResolvedMedia> {
-    const outcome = await this.run(task, options);
+    let dispatchId: string | undefined;
+    const outcome = await this.run(task, {
+      ...options,
+      onDispatchId: (id) => {
+        dispatchId = id;
+        options.onDispatchId?.(id);
+      },
+    });
+    if (dispatchId) {
+      await this.acknowledgeDispatch(dispatchId);
+    }
     if (!outcome.media) {
       throw seraError('PROVIDER_UNAVAILABLE', { detail: 'remote: node returned no media' });
     }
@@ -153,6 +173,7 @@ export class RemoteOverHttp implements RemoteExtraction {
       onProgress?: (progress: RemoteProgress) => void;
       onClaimed?: (nodeId: string) => void;
       onTaskId?: (taskId: string) => void;
+      onDispatchId?: (dispatchId: string) => void;
       signal?: AbortSignal;
     } = {},
   ): Promise<readonly RemoteFile[]> {
@@ -169,6 +190,7 @@ export class RemoteOverHttp implements RemoteExtraction {
       onProgress?: (progress: RemoteProgress) => void;
       onClaimed?: (nodeId: string) => void;
       onTaskId?: (taskId: string) => void;
+      onDispatchId?: (dispatchId: string) => void;
       signal?: AbortSignal;
     },
   ): Promise<{ media?: ResolvedMedia; files?: readonly RemoteFile[] }> {
@@ -177,7 +199,7 @@ export class RemoteOverHttp implements RemoteExtraction {
       if (options.signal?.aborted) throw seraError('CANCELLED');
     }
     const started = await this.call('POST', '/internal/extraction/dispatch', task, options.signal);
-    const { taskId } = await this.readJson<{ taskId?: string }>(
+    const { taskId, nodeTaskId } = await this.readJson<{ taskId?: string; nodeTaskId?: string }>(
       started,
       'invalid extraction dispatch response',
     );
@@ -186,11 +208,17 @@ export class RemoteOverHttp implements RemoteExtraction {
         detail: 'invalid taskId from extraction dispatch',
       });
     }
-    options.onTaskId?.(taskId);
+    options.onDispatchId?.(taskId);
+    let seenNodeTaskId: string | undefined;
+    if (nodeTaskId && VALID_TASK_ID.test(nodeTaskId)) {
+      seenNodeTaskId = nodeTaskId;
+      options.onTaskId?.(nodeTaskId);
+    }
 
     let seenStep: string | undefined;
     let seenPercent: number | undefined;
     let seenClaimedBy: string | undefined;
+    let seenBytesDownloaded: number | undefined;
     let settledRemotely = false;
 
     try {
@@ -213,6 +241,7 @@ export class RemoteOverHttp implements RemoteExtraction {
 
         const state = await this.readJson<{
           state: 'pending' | 'done' | 'failed';
+          nodeTaskId?: string;
           claimedBy?: string;
           progress?: RemoteProgress;
           media?: ResolvedMedia;
@@ -220,6 +249,19 @@ export class RemoteOverHttp implements RemoteExtraction {
           error?: { code: string; message?: string; detail?: string };
         }>(response, 'invalid extraction status response');
 
+        const prevClaimedBy = seenClaimedBy;
+        const prevStep = seenStep;
+        const prevPercent = seenPercent;
+        const prevBytesDownloaded = seenBytesDownloaded;
+
+        if (
+          state.nodeTaskId &&
+          VALID_TASK_ID.test(state.nodeTaskId) &&
+          state.nodeTaskId !== seenNodeTaskId
+        ) {
+          seenNodeTaskId = state.nodeTaskId;
+          options.onTaskId?.(state.nodeTaskId);
+        }
         if (state.claimedBy) {
           seenClaimedBy = state.claimedBy;
           options.onClaimed?.(state.claimedBy);
@@ -228,6 +270,7 @@ export class RemoteOverHttp implements RemoteExtraction {
           options.onProgress?.(state.progress);
           seenStep = state.progress.step;
           seenPercent = state.progress.percent;
+          seenBytesDownloaded = state.progress.bytesDownloaded;
         }
         if (state.state === 'done') {
           settledRemotely = true;
@@ -246,8 +289,14 @@ export class RemoteOverHttp implements RemoteExtraction {
           });
         }
 
-        if (reqDuration < 200) {
-          await new Promise((done) => setTimeout(done, this.pollIntervalMs));
+        const changed =
+          seenClaimedBy !== prevClaimedBy ||
+          seenStep !== prevStep ||
+          seenPercent !== prevPercent ||
+          seenBytesDownloaded !== prevBytesDownloaded;
+
+        if (state.state === 'pending' && !changed && reqDuration < 200) {
+          await abortableSleep(this.pollIntervalMs, options.signal);
         }
       }
     } catch (error) {
@@ -301,4 +350,20 @@ export class RemoteOverHttp implements RemoteExtraction {
     }
     return response;
   }
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(seraError('CANCELLED'));
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(seraError('CANCELLED'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }

@@ -8,6 +8,7 @@ import {
   type JobHandler,
   type JobPatch,
   type JobRecord,
+  type JobResolutionSnapshot,
   type WorkerHandle,
 } from './types.js';
 
@@ -18,6 +19,8 @@ export const WORKER_STALLED_INTERVAL_MS = 60_000;
 const WORKER_CLOSE_TIMEOUT_MS = 7_500;
 const RESUBSCRIBE_RETRY_MS = 1_000;
 const RECORD_PREFIX = 'sera:job:';
+const SNAPSHOT_PREFIX = 'sera:job:snapshot:';
+const SNAPSHOT_TTL_SECONDS = 1800;
 const CLIENT_PREFIX = 'sera:client:';
 const UPDATE_CHANNEL = 'sera:job-updates';
 
@@ -49,6 +52,7 @@ current.updatedAt = ARGV[4]
 if current.spec then
   current.spec.resolvedMedia = nil
   current.spec.rawInfoJson = nil
+  current.spec.rawInfoUrl = nil
 end
 local encoded = cjson.encode(current)
 redis.call('set', KEYS[1], encoded, 'EX', ARGV[2])
@@ -167,22 +171,27 @@ export class RedisJobBackend implements JobBackend {
 
   async submit(record: JobRecord): Promise<void> {
     await this.ready();
-    const {
-      resolvedMedia: _droppedMedia,
-      rawInfoJson: _droppedInfo,
-      resolvedAt: _droppedAt,
-      ...slimSpec
-    } = record.spec;
+    const { resolvedMedia, rawInfoJson, rawInfoUrl, resolvedAt, ...slimSpec } = record.spec;
     const storedRecord: JobRecord = {
       ...record,
       spec: slimSpec,
     };
-    await this.connection
+    const hasSnapshot = resolvedMedia !== undefined || rawInfoJson !== undefined;
+    const multi = this.connection
       .multi()
       .set(RECORD_PREFIX + record.id, JSON.stringify(storedRecord), 'EX', this.recordTtlSeconds)
       .sadd(CLIENT_PREFIX + record.clientKey, record.id)
-      .expire(CLIENT_PREFIX + record.clientKey, this.recordTtlSeconds)
-      .exec();
+      .expire(CLIENT_PREFIX + record.clientKey, this.recordTtlSeconds);
+    if (hasSnapshot) {
+      const snapshot: JobResolutionSnapshot = {
+        ...(resolvedMedia !== undefined ? { resolvedMedia } : {}),
+        ...(rawInfoJson !== undefined ? { rawInfoJson } : {}),
+        ...(rawInfoJson !== undefined && rawInfoUrl !== undefined ? { rawInfoUrl } : {}),
+        ...(resolvedAt !== undefined ? { resolvedAt } : {}),
+      };
+      multi.set(SNAPSHOT_PREFIX + record.id, JSON.stringify(snapshot), 'EX', SNAPSHOT_TTL_SECONDS);
+    }
+    await multi.exec();
     try {
       await this.queue.add(
         'download',
@@ -197,6 +206,7 @@ export class RedisJobBackend implements JobBackend {
     } catch (error) {
       await Promise.allSettled([
         this.connection.del(RECORD_PREFIX + record.id),
+        ...(hasSnapshot ? [this.connection.del(SNAPSHOT_PREFIX + record.id)] : []),
         this.connection.srem(CLIENT_PREFIX + record.clientKey, record.id),
       ]);
       throw error;
@@ -207,6 +217,20 @@ export class RedisJobBackend implements JobBackend {
     const raw = await this.connection.get(RECORD_PREFIX + id);
     if (!raw) return undefined;
     return parseRedisRecord(raw);
+  }
+
+  async consumeSnapshot(id: string): Promise<JobResolutionSnapshot | undefined> {
+    const key = SNAPSHOT_PREFIX + id;
+    const results = await this.connection.multi().get(key).del(key).exec();
+    const raw = results?.[0]?.[1];
+    if (typeof raw !== 'string') return undefined;
+    try {
+      const parsed = JSON.parse(raw) as JobResolutionSnapshot;
+      if (!parsed || typeof parsed !== 'object') return undefined;
+      return parsed;
+    } catch {
+      return undefined;
+    }
   }
 
   async patch(id: string, patch: JobPatch): Promise<JobRecord | undefined> {
@@ -224,7 +248,10 @@ export class RedisJobBackend implements JobBackend {
     const updated = parseRedisRecord(res);
     if (!updated) return undefined;
     if (!isActive(updated.state)) {
-      await this.connection.srem(CLIENT_PREFIX + updated.clientKey, updated.id);
+      await Promise.allSettled([
+        this.connection.srem(CLIENT_PREFIX + updated.clientKey, updated.id),
+        this.connection.del(SNAPSHOT_PREFIX + updated.id),
+      ]);
     }
     return updated;
   }
@@ -279,7 +306,26 @@ export class RedisJobBackend implements JobBackend {
           this.logger.warn({ jobId: job.data.jobId }, 'queued job has no record; skipping');
           return;
         }
-        await handler(record);
+        const snapshot = await this.consumeSnapshot(record.id).catch(() => undefined);
+        const hydrated: JobRecord = snapshot
+          ? {
+              ...record,
+              spec: {
+                ...record.spec,
+                ...(snapshot.resolvedMedia !== undefined
+                  ? { resolvedMedia: snapshot.resolvedMedia }
+                  : {}),
+                ...(snapshot.rawInfoJson !== undefined
+                  ? { rawInfoJson: snapshot.rawInfoJson }
+                  : {}),
+                ...(snapshot.rawInfoJson !== undefined && snapshot.rawInfoUrl !== undefined
+                  ? { rawInfoUrl: snapshot.rawInfoUrl }
+                  : {}),
+                ...(snapshot.resolvedAt !== undefined ? { resolvedAt: snapshot.resolvedAt } : {}),
+              },
+            }
+          : record;
+        await handler(hydrated);
       },
       {
         connection: workerConnection,

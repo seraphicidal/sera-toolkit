@@ -20,6 +20,36 @@ export interface CreateZipRequest {
 }
 
 const PROGRESS_INTERVAL_MS = 150;
+const ZIP_HIGH_WATER_MARK = 512 * 1024;
+
+const ALREADY_COMPRESSED = new Set([
+  'mp4',
+  'm4v',
+  'webm',
+  'mov',
+  'mkv',
+  'ts',
+  'mp3',
+  'm4a',
+  'aac',
+  'opus',
+  'ogg',
+  'flac',
+  'jpg',
+  'jpeg',
+  'png',
+  'webp',
+  'avif',
+  'gif',
+  'heic',
+  'zip',
+  '7z',
+  'gz',
+  'xz',
+  'zst',
+  'apk',
+  'epub',
+]);
 
 export async function createZip(request: CreateZipRequest): Promise<{ sizeBytes: number }> {
   if (!request.entries.length) {
@@ -50,9 +80,18 @@ export async function createZip(request: CreateZipRequest): Promise<{ sizeBytes:
   }
 
   const zip = new ZipFile();
-  const output = createWriteStream(request.destination);
+  const output = createWriteStream(request.destination, { highWaterMark: ZIP_HIGH_WATER_MARK });
   const finished = once(output, 'close');
   finished.catch(() => undefined);
+  output.on('error', () => undefined);
+  const waitOutputClosed = (): Promise<void> =>
+    new Promise<void>((resolve) => {
+      if (output.closed) {
+        resolve();
+        return;
+      }
+      output.once('close', resolve);
+    });
 
   let writtenBytes = 0;
   let lastProgressAt = 0;
@@ -60,6 +99,7 @@ export async function createZip(request: CreateZipRequest): Promise<{ sizeBytes:
   let streamFailure: Error | undefined;
 
   const meter = new Transform({
+    highWaterMark: ZIP_HIGH_WATER_MARK,
     transform(chunk: Buffer, _encoding, callback) {
       writtenBytes += chunk.length;
       if (request.maxOutputBytes !== undefined && writtenBytes > request.maxOutputBytes) {
@@ -136,7 +176,7 @@ export async function createZip(request: CreateZipRequest): Promise<{ sizeBytes:
     }
     meter.destroy();
     output.destroy();
-    await finished.catch(() => undefined);
+    await waitOutputClosed();
     await rm(request.destination, { force: true }).catch(() => undefined);
     if (streamFailure instanceof SeraError) throw streamFailure;
     if (request.signal?.aborted) throw seraError('CANCELLED', { cause: error });
@@ -152,23 +192,5 @@ export async function createZip(request: CreateZipRequest): Promise<{ sizeBytes:
 
 function shouldCompress(name: string): boolean {
   const extension = name.split('.').pop()?.toLowerCase() ?? '';
-  const alreadyCompressed = new Set([
-    'mp4',
-    'webm',
-    'mov',
-    'mkv',
-    'mp3',
-    'm4a',
-    'aac',
-    'opus',
-    'ogg',
-    'flac',
-    'jpg',
-    'jpeg',
-    'png',
-    'webp',
-    'avif',
-    'gif',
-  ]);
-  return !alreadyCompressed.has(extension);
+  return !ALREADY_COMPRESSED.has(extension);
 }

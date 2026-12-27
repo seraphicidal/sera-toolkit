@@ -61,6 +61,7 @@ data class YtdlpDownloadOptions(
     val sections: YtdlpSectionSpec? = null,
     val loadInfoJsonPath: File? = null,
     val allowPrivateAddresses: Boolean = false,
+    val isMeteredNetwork: Boolean = false,
     val isCancelled: () -> Boolean = { false },
     val onProgress: (YtdlpProgress) -> Unit = {},
 )
@@ -199,6 +200,38 @@ interface HttpFetcher {
         return HttpHeadResponse(status = resp.status, url = resp.url)
     }
 
+    suspend fun probeGet(
+        url: HttpUrl,
+        headers: Map<String, String> = emptyMap(),
+        allowPrivateAddresses: Boolean = false,
+        timeoutMs: Long = 30_000L,
+        userAgent: String = DEFAULT_INSTAGRAM_USER_AGENT,
+        isCancelled: () -> Boolean = { false },
+    ): HttpHeadResponse {
+        val mergedHeaders = LinkedHashMap<String, String>(headers.size + 1)
+        mergedHeaders.putAll(headers)
+        mergedHeaders["Range"] = "bytes=0-0"
+        val resp = fetchText(
+            url = url,
+            maxBytes = 1024L,
+            headers = mergedHeaders,
+            allowPrivateAddresses = allowPrivateAddresses,
+            timeoutMs = timeoutMs,
+            userAgent = userAgent,
+            isCancelled = isCancelled,
+        )
+        return HttpHeadResponse(
+            status = resp.status,
+            contentType = resp.headers["content-type"],
+            contentLength = parseProbeContentLength(
+                status = resp.status,
+                contentRangeHeader = resp.headers["content-range"],
+                contentLengthHeader = resp.headers["content-length"],
+            ),
+            url = resp.url,
+        )
+    }
+
     suspend fun fetchNoFollow(
         url: HttpUrl,
         maxBytes: Long = 64L * 1024L,
@@ -259,4 +292,19 @@ interface HttpFetcher {
         isCancelled = isCancelled,
         onProgress = onProgress,
     )
+}
+
+internal fun parseProbeContentLength(
+    status: Int,
+    contentRangeHeader: String?,
+    contentLengthHeader: String?,
+): Long? {
+    if (status == 206) {
+        val totalPart = contentRangeHeader?.substringAfter('/', "")?.trim()
+        if (!totalPart.isNullOrEmpty() && totalPart != "*") {
+            return totalPart.toLongOrNull()?.takeIf { it > 0L }
+        }
+        return null
+    }
+    return contentLengthHeader?.trim()?.toLongOrNull()?.takeIf { it > 0L }
 }

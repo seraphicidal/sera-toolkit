@@ -118,6 +118,8 @@ export interface ProviderContext {
   readonly logger: Logger;
   readonly signal?: AbortSignal;
   readonly allowDegraded?: boolean;
+  readonly referer?: string;
+  readonly resetRawInfo?: () => void;
   readonly probe: (
     url: string,
     options?: {
@@ -139,9 +141,14 @@ export interface ProviderContext {
       readonly keepCookies?: boolean;
     },
   ) => Promise<{ body: string; url: string }>;
-  readonly head: (
-    url: URL,
-  ) => Promise<{ status: number; contentType?: string; contentLength?: number; url: string }>;
+  readonly head: (url: URL) => Promise<{
+    status: number;
+    contentType?: string;
+    contentLength?: number;
+    contentDisposition?: string;
+    usedRangeFallback?: boolean;
+    url: string;
+  }>;
   readonly open?: (
     url: URL,
     options?: {

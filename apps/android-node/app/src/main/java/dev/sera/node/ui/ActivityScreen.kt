@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -66,6 +67,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dev.sera.node.data.ActivitySyncState
 import dev.sera.node.data.TaskActivityStore
 import dev.sera.node.model.TaskActivityEntry
@@ -116,11 +120,14 @@ fun ActivityScreen(
     var editingLabelDraft by rememberSaveable { mutableStateOf("") }
     var showClearConfirm by rememberSaveable { mutableStateOf(false) }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(entries.size, syncState.lastSyncedAtMs) {
-        while (true) {
-            nowMs = System.currentTimeMillis()
-            delay(15_000L)
+    LaunchedEffect(lifecycleOwner, entries.size, syncState.lastSyncedAtMs) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                nowMs = System.currentTimeMillis()
+                delay(15_000L)
+            }
         }
     }
 
@@ -303,13 +310,11 @@ fun ActivityScreen(
                             }
                         }
                     }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        sources.forEach { source ->
+                        items(sources, key = { it.ip }) { source ->
                             SourceChipCard(
                                 source = source,
                                 selected = activeSourceFilter == source.ip,

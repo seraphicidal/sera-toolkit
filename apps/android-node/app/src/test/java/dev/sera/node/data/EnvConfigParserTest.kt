@@ -145,4 +145,41 @@ class EnvConfigParserTest {
         assertEquals(NodeRole.BACKUP, NodeRole.fromStorage("invalid"))
         assertEquals(NodeRole.PRIMARY, NodeRole.fromStorage("primary"))
     }
+
+    @Test
+    fun handlesQuotedInlineCommentsEscapeOrderingNodeIdMismatchAndInternalHosts() {
+        val raw = """
+            SERA_API_URL="http://[::1]:4000" # local ipv6 api
+            SERA_DOMAIN='public.sera.example.com' # external domain
+            SERA_EXTRACTION_NODE_TOKENS="phone-1:tok_alpha,phone-2:tok_beta" # node map
+            SERA_NODE_ID="phone-unknown" # unmatched id
+            SERA_YOUTUBE_PLAYER_CLIENTS="web\\nclient\"quoted\"#hash" # comment after double quote
+            SERA_INSTAGRAM_SESSION_ID='sess#123' # comment after single quote
+        """.trimIndent()
+
+        val parsed = EnvConfigParser.parse(raw)
+
+        assertEquals("https://public.sera.example.com", parsed.apiBaseUrl)
+        assertEquals("phone-unknown", parsed.nodeId)
+        assertNull(parsed.nodeToken)
+        assertFalse(parsed.importedFields.contains("Node Token"))
+        assertEquals("""web\nclient"quoted"#hash""", parsed.youtubePlayerClients)
+        assertEquals("sess#123", parsed.instagramSessionId)
+
+        val fallbackFirstWhenNodeIdOmitted = EnvConfigParser.parse(
+            """
+            SERA_EXTRACTION_NODE_TOKENS=phone-1:tok_alpha,phone-2:tok_beta
+            """.trimIndent(),
+        )
+        assertEquals("phone-1", fallbackFirstWhenNodeIdOmitted.nodeId)
+        assertEquals("tok_alpha", fallbackFirstWhenNodeIdOmitted.nodeToken)
+
+        val externalApiPreferred = EnvConfigParser.parse(
+            """
+            SERA_API_URL=https://custom-api.example.com:8443
+            SERA_DOMAIN=fallback.example.com
+            """.trimIndent(),
+        )
+        assertEquals("https://custom-api.example.com:8443", externalApiPreferred.apiBaseUrl)
+    }
 }

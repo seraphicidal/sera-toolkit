@@ -122,4 +122,32 @@ class ShareUrlParserTest {
         val extracted = ShareUrlParser.extractCleanUrls(listOf(plain, ShareUrlParser.unescapeHtml(html)))
         assertEquals(listOf("https://www.youtube.com/watch?v=abc123&t=30"), extracted)
     }
+
+    @Test
+    fun preservesIpv6HostBracketsAndBalancedBracesWhileTrimmingUnmatchedDelimiters() {
+        assertEquals(
+            "http://[::1]:8080/video",
+            ShareUrlParser.firstHttpUrl("http://[::1]:8080/video"),
+        )
+        assertEquals(
+            "http://[::1]:8080/video",
+            ShareUrlParser.firstHttpUrl("Check http://[::1]:8080/video!"),
+        )
+        assertEquals(
+            "http://[::1]/",
+            ShareUrlParser.firstHttpUrl("Local server http://[::1]."),
+        )
+        assertEquals(
+            "http://[::1]:8080/video",
+            ShareUrlParser.firstHttpUrl("[http://[::1]:8080/video]."),
+        )
+        assertEquals(
+            "https://example.com/item/%7Bid%7D",
+            ShareUrlParser.firstHttpUrl("See https://example.com/item/{id}!"),
+        )
+        assertEquals(
+            "https://example.com/video",
+            ShareUrlParser.firstHttpUrl("{https://example.com/video}"),
+        )
+    }
 }

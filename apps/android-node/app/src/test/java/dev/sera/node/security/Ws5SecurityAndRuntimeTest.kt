@@ -739,8 +739,11 @@ class Ws5SecurityAndRuntimeTest {
         val store = NodeLogStore(maxEntries = 10)
         store.info("TEST", "x".repeat(3_000))
         store.warn("TEST", "second")
+        assertEquals(0L, store.snapshotAllocations.get())
         assertEquals(2, store.entries.value.size)
+        assertEquals(1L, store.snapshotAllocations.get())
         assertEquals(2_000, store.entries.value[0].message.length)
+        assertEquals(1L, store.snapshotAllocations.get())
 
         val snapshot = store.clearAndSnapshot()
         assertEquals(2, snapshot.size)

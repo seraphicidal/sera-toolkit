@@ -6,11 +6,13 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ClipData
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -26,8 +28,13 @@ import dev.sera.toolkit.worker.DownloadActionReceiver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
@@ -45,14 +52,49 @@ class DeviceDownloadManager(
     private val context: Context,
     httpClient: OkHttpClient = SeraApiClient.defaultHttpClient(),
 ) {
+    private val connectivityManager: ConnectivityManager? =
+        context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+
     private val transferClient = httpClient.newBuilder()
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = 32
+                maxRequestsPerHost = 12
+            },
+        )
         .readTimeout(10, TimeUnit.MINUTES)
         .build()
 
-    private val resumableDownloader = ResumableDownloader(transferClient)
+    private val parallelRangeClient = httpClient.newBuilder()
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = 32
+                maxRequestsPerHost = 12
+            },
+        )
+        .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+        .readTimeout(10, TimeUnit.MINUTES)
+        .build()
+
+    private val resumableDownloader = ResumableDownloader(
+        httpClient = transferClient,
+        parallelHttpClient = parallelRangeClient,
+    )
 
     init {
         ensureNotificationChannels()
+    }
+
+    private fun resolveParallelConnections(expectedSizeBytes: Long?): Int {
+        val size = expectedSizeBytes ?: return 1
+        if (size < ResumableDownloader.DEFAULT_PARALLEL_MIN_SIZE_BYTES) return 1
+        val isMetered = connectivityManager?.isActiveNetworkMetered == true
+        return if (size >= ResumableDownloader.DEFAULT_PARALLEL_FOUR_WAY_MIN_SIZE_BYTES && !isMetered) {
+            4
+        } else {
+            2
+        }
     }
 
     suspend fun downloadAndSave(
@@ -87,6 +129,54 @@ class DeviceDownloadManager(
         }
     }
 
+    suspend fun cleanupOrphanedPendingMediaStoreDownloads(
+        canContinue: () -> Boolean = { true },
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (!canContinue()) return
+        withContext(Dispatchers.IO) {
+            currentCoroutineContext().ensureActive()
+            if (!canContinue()) return@withContext
+            val cutoffSeconds = (System.currentTimeMillis() / 1_000L) - ORPHAN_PENDING_AGE_SECONDS
+            val resolver = context.contentResolver
+            val pendingUri = MediaStore.setIncludePending(MediaStore.Downloads.EXTERNAL_CONTENT_URI)
+            val relativeDir = "${Environment.DIRECTORY_DOWNLOADS}/SERA"
+            val projection = arrayOf(MediaStore.Downloads._ID)
+            val selection = "${MediaStore.Downloads.IS_PENDING} = 1 AND " +
+                "${MediaStore.MediaColumns.OWNER_PACKAGE_NAME} = ? AND " +
+                "(${MediaStore.Downloads.RELATIVE_PATH} = ? OR ${MediaStore.Downloads.RELATIVE_PATH} = ?) AND " +
+                "${MediaStore.Downloads.DATE_MODIFIED} < ?"
+            val selectionArgs = arrayOf(
+                context.packageName,
+                relativeDir,
+                "$relativeDir/",
+                cutoffSeconds.toString(),
+            )
+            val idsToDelete = mutableListOf<Long>()
+            try {
+                resolver.query(pendingUri, projection, selection, selectionArgs, null)?.use { cursor ->
+                    val idColumn = cursor.getColumnIndex(MediaStore.Downloads._ID)
+                    if (idColumn >= 0) {
+                        while (cursor.moveToNext()) {
+                            currentCoroutineContext().ensureActive()
+                            if (!canContinue()) return@withContext
+                            idsToDelete.add(cursor.getLong(idColumn))
+                        }
+                    }
+                }
+                for (id in idsToDelete) {
+                    currentCoroutineContext().ensureActive()
+                    if (!canContinue()) return@withContext
+                    val itemUri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
+                    runCatching { resolver.delete(itemUri, null, null) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     @RequiresApi(Build.VERSION_CODES.Q)
     private suspend fun saveViaMediaStore(
         resolvedUrl: String,
@@ -98,7 +188,9 @@ class DeviceDownloadManager(
         val resolver = context.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, filename)
-            put(MediaStore.Downloads.MIME_TYPE, mimeType)
+            if (mimeType != "application/octet-stream") {
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+            }
             put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/SERA")
             put(MediaStore.Downloads.IS_PENDING, 1)
         }
@@ -108,16 +200,20 @@ class DeviceDownloadManager(
 
         try {
             val writtenBytes = withContext(Dispatchers.IO) {
-                val pfd = runCatching { resolver.openFileDescriptor(itemUri, "rw") }.getOrNull()
+                val rwPfd = runCatching { resolver.openFileDescriptor(itemUri, "rw") }.getOrNull()
+                val pfd = rwPfd
                     ?: resolver.openFileDescriptor(itemUri, "w")
                     ?: throw IllegalStateException("Could not open MediaStore file descriptor.")
+                val canSeekWrite = rwPfd != null
                 pfd.use { descriptor ->
                     FileOutputStream(descriptor.fileDescriptor).use { fos ->
-                        val sink = FileChannelSink(fos.channel)
+                        val sink = FileChannelSink(fos.channel, supportsPositionalWrite = canSeekWrite)
+                        val connections = if (canSeekWrite) resolveParallelConnections(expectedSizeBytes) else 1
                         val written = resumableDownloader.downloadToSink(
                             url = resolvedUrl,
                             sink = sink,
                             expectedSizeBytes = expectedSizeBytes,
+                            parallelConnections = connections,
                             onProgress = onProgress,
                         )
                         fos.flush()
@@ -126,15 +222,31 @@ class DeviceDownloadManager(
                 }
             }
 
-            withContext(Dispatchers.IO) {
+            val actualFilename = withContext(Dispatchers.IO) {
                 val finalizeValues = ContentValues().apply {
                     put(MediaStore.Downloads.IS_PENDING, 0)
                 }
                 resolver.update(itemUri, finalizeValues, null, null)
+                runCatching {
+                    resolver.query(
+                        itemUri,
+                        arrayOf(MediaStore.Downloads.DISPLAY_NAME),
+                        null,
+                        null,
+                        null,
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val col = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+                            if (col >= 0) cursor.getString(col)?.takeIf { it.isNotBlank() } else null
+                        } else {
+                            null
+                        }
+                    }
+                }.getOrNull() ?: filename
             }
             return SavedDownloadFile(
                 uri = itemUri,
-                filename = filename,
+                filename = actualFilename,
                 mimeType = mimeType,
                 sizeBytes = writtenBytes,
                 savedToPublicDownloads = true,
@@ -172,17 +284,21 @@ class DeviceDownloadManager(
         val destFile = withContext(Dispatchers.IO) { uniqueFile(targetDir, filename) }
         var raf: RandomAccessFile? = null
         try {
-            raf = withContext(Dispatchers.IO) { RandomAccessFile(destFile, "rw") }
-            val sink = FileChannelSink(raf.channel)
-            val writtenBytes = resumableDownloader.downloadToSink(
-                url = resolvedUrl,
-                sink = sink,
-                expectedSizeBytes = expectedSizeBytes,
-                onProgress = onProgress,
-            )
-            withContext(Dispatchers.IO) {
-                raf.close()
+            val writtenBytes = withContext(Dispatchers.IO) {
+                val file = RandomAccessFile(destFile, "rw")
+                raf = file
+                file.setLength(0L)
+                val sink = FileChannelSink(file.channel, supportsPositionalWrite = true)
+                val written = resumableDownloader.downloadToSink(
+                    url = resolvedUrl,
+                    sink = sink,
+                    expectedSizeBytes = expectedSizeBytes,
+                    parallelConnections = resolveParallelConnections(expectedSizeBytes),
+                    onProgress = onProgress,
+                )
+                file.close()
                 raf = null
+                written
             }
             MediaScannerConnection.scanFile(
                 context,
@@ -203,7 +319,6 @@ class DeviceDownloadManager(
                 runCatching { raf?.close() }
                 runCatching { if (destFile.exists()) destFile.delete() }
             }
-            if (t is CancellationException) throw t
             throw t
         }
     }
@@ -254,6 +369,28 @@ class DeviceDownloadManager(
             .build()
     }
 
+    fun postProgressNotification(
+        taskId: String,
+        title: String,
+        statusText: String,
+        percent: Int,
+        indeterminate: Boolean,
+    ) {
+        if (!canPostNotifications(context)) return
+        val notification = buildProgressNotification(
+            taskId = taskId,
+            title = title,
+            statusText = statusText,
+            percent = percent,
+            indeterminate = indeterminate,
+        )
+        try {
+            NotificationManagerCompat.from(context).notify(PROGRESS_NOTIFICATION_ID, notification)
+        } catch (_: SecurityException) {
+            Unit
+        }
+    }
+
     fun postCompletionNotification(
         taskId: String,
         title: String,
@@ -269,13 +406,13 @@ class DeviceDownloadManager(
 
         val openPending = PendingIntent.getActivity(
             context,
-            notifId,
+            notifId * 2,
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val sharePending = PendingIntent.getActivity(
             context,
-            notifId + 1,
+            notifId * 2 + 1,
             shareIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -323,7 +460,7 @@ class DeviceDownloadManager(
         }
         val contentPending = PendingIntent.getActivity(
             context,
-            notifId,
+            -notifId,
             openDownloadsIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -358,6 +495,9 @@ class DeviceDownloadManager(
             candidate = File(dir, "$stem ($counter)$ext")
             counter++
         }
+        if (candidate.exists()) {
+            candidate = File(dir, "$stem (${System.currentTimeMillis()})$ext")
+        }
         return candidate
     }
 
@@ -386,6 +526,7 @@ class DeviceDownloadManager(
         const val PROGRESS_NOTIFICATION_ID = 4_001
         private const val PROGRESS_CHANNEL_ID = "sera_downloads_progress"
         private const val COMPLETE_CHANNEL_ID = "sera_downloads_complete"
+        private const val ORPHAN_PENDING_AGE_SECONDS = 300L
 
         fun canPostNotifications(context: Context): Boolean {
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -411,10 +552,38 @@ class DeviceDownloadManager(
                 ) == PackageManager.PERMISSION_GRANTED
         }
 
+        private const val MAX_FILENAME_UTF8_BYTES = 220
+        private const val MAX_EXTENSION_UTF8_BYTES = 32
+        private val DECEPTIVE_OR_DEL_CHARS = Regex("[\\u007F\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]")
         private val INVALID_FILENAME_CHARS = Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]")
+
+        private fun utf8ByteLength(text: String): Int = text.toByteArray(Charsets.UTF_8).size
+
+        private fun truncateUtf8ByCodePoints(text: String, maxBytes: Int): String {
+            if (maxBytes <= 0 || text.isEmpty()) return ""
+            var usedBytes = 0
+            var index = 0
+            while (index < text.length) {
+                val cp = text.codePointAt(index)
+                val charCount = Character.charCount(cp)
+                val cpBytes = when {
+                    cp <= 0x7F -> 1
+                    cp <= 0x7FF -> 2
+                    cp <= 0xFFFF -> 3
+                    else -> 4
+                }
+                if (usedBytes + cpBytes > maxBytes) {
+                    break
+                }
+                usedBytes += cpBytes
+                index += charCount
+            }
+            return text.substring(0, index)
+        }
 
         fun sanitizeFilename(raw: String): String {
             val cleaned = raw
+                .replace(DECEPTIVE_OR_DEL_CHARS, "")
                 .trim()
                 .replace(INVALID_FILENAME_CHARS, "_")
                 .trimStart('.')
@@ -422,14 +591,26 @@ class DeviceDownloadManager(
             if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
                 return "sera-download"
             }
-            if (cleaned.length <= 180) return cleaned
+            if (utf8ByteLength(cleaned) <= MAX_FILENAME_UTF8_BYTES) return cleaned
             val dot = cleaned.lastIndexOf('.')
             if (dot in 1 until cleaned.length - 1) {
-                val ext = cleaned.substring(dot).take(16)
-                val stem = cleaned.substring(0, dot).take(180 - ext.length).ifEmpty { "sera-download" }
-                return "$stem$ext"
+                val rawExt = cleaned.substring(dot)
+                val ext = truncateUtf8ByCodePoints(rawExt, MAX_EXTENSION_UTF8_BYTES).trimEnd('.', ' ')
+                if (ext.length > 1 && ext.startsWith('.')) {
+                    val extBytes = utf8ByteLength(ext)
+                    val stemBudget = (MAX_FILENAME_UTF8_BYTES - extBytes).coerceAtLeast(0)
+                    val stem = truncateUtf8ByCodePoints(cleaned.substring(0, dot), stemBudget)
+                        .trimEnd('.', ' ')
+                    return if (stem.isNotEmpty()) {
+                        "$stem$ext"
+                    } else {
+                        "sera-download$ext"
+                    }
+                }
             }
-            return cleaned.take(180)
+            return truncateUtf8ByCodePoints(cleaned, MAX_FILENAME_UTF8_BYTES)
+                .trimEnd('.', ' ')
+                .ifEmpty { "sera-download" }
         }
 
         fun safeViewMimeType(rawMime: String?): String {
@@ -454,10 +635,12 @@ class DeviceDownloadManager(
         fun buildOpenIntent(context: Context, uri: Uri, mimeType: String?): Intent {
             val viewIntent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, safeViewMimeType(mimeType))
+                clipData = ClipData.newRawUri(null, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             return Intent.createChooser(viewIntent, context.getString(R.string.action_open_file)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                clipData = ClipData.newRawUri(null, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         }
 
@@ -469,16 +652,17 @@ class DeviceDownloadManager(
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             return Intent.createChooser(sendIntent, context.getString(R.string.action_share_media)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                clipData = ClipData.newRawUri(null, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         }
 
-        fun openFile(context: Context, uri: Uri, mimeType: String?) {
-            runCatching { context.startActivity(buildOpenIntent(context, uri, mimeType)) }
+        fun openFile(context: Context, uri: Uri, mimeType: String?): Boolean {
+            return runCatching { context.startActivity(buildOpenIntent(context, uri, mimeType)) }.isSuccess
         }
 
-        fun shareFile(context: Context, uri: Uri, mimeType: String?) {
-            runCatching { context.startActivity(buildShareIntent(context, uri, mimeType)) }
+        fun shareFile(context: Context, uri: Uri, mimeType: String?): Boolean {
+            return runCatching { context.startActivity(buildShareIntent(context, uri, mimeType)) }.isSuccess
         }
     }
 }

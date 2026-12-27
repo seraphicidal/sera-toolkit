@@ -6,6 +6,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
+import androidx.work.workDataOf
 import dev.sera.toolkit.data.DownloadTaskRecord
 import dev.sera.toolkit.data.DownloadTaskStatus
 import dev.sera.toolkit.data.SeraApiClient
@@ -19,8 +20,22 @@ import dev.sera.toolkit.model.SubtitleRequest
 import dev.sera.toolkit.model.TrimRequest
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+
+data class LiveTaskProgress(
+    val step: String,
+    val percent: Int = 0,
+    val indeterminate: Boolean = true,
+    val speedBytesPerSecond: Double? = null,
+    val etaSeconds: Double? = null,
+    val currentFile: Int? = null,
+    val totalFiles: Int? = null,
+)
 
 internal interface DownloadTaskStore {
     val tasks: Flow<List<DownloadTaskRecord>>
@@ -28,6 +43,7 @@ internal interface DownloadTaskStore {
     suspend fun currentDownloadTasks(): List<DownloadTaskRecord>
     suspend fun updateDownloadTasks(transform: (List<DownloadTaskRecord>) -> List<DownloadTaskRecord>)
     suspend fun addHistoryEntry(entry: HistoryEntry)
+    suspend fun completeTaskWithHistory(taskId: String, entry: HistoryEntry)
 }
 
 internal class PreferencesDownloadTaskStore(
@@ -44,6 +60,9 @@ internal class PreferencesDownloadTaskStore(
     ) = preferences.updateDownloadTasks(transform)
 
     override suspend fun addHistoryEntry(entry: HistoryEntry) = preferences.addHistoryEntry(entry)
+
+    override suspend fun completeTaskWithHistory(taskId: String, entry: HistoryEntry) =
+        preferences.completeTaskWithHistory(taskId, entry)
 }
 
 class DownloadCoordinator internal constructor(
@@ -70,8 +89,42 @@ class DownloadCoordinator internal constructor(
     private val runningJobs = ConcurrentHashMap<String, Job>()
     private val activeTaskIds = ConcurrentHashMap.newKeySet<String>()
     private val cancelledTaskIds = ConcurrentHashMap.newKeySet<String>()
+    private val liveProgress = MutableStateFlow<Map<String, LiveTaskProgress>>(emptyMap())
 
-    val tasks: Flow<List<DownloadTaskRecord>> = taskStore.tasks
+    val tasks: Flow<List<DownloadTaskRecord>> = combine(taskStore.tasks, liveProgress) { persisted, live ->
+        if (live.isEmpty()) {
+            persisted
+        } else {
+            persisted.map { task ->
+                val progress = live[task.id]
+                if (progress != null && task.status == DownloadTaskStatus.RUNNING) {
+                    task.copy(
+                        step = progress.step,
+                        percent = progress.percent,
+                        indeterminate = progress.indeterminate,
+                        speedBytesPerSecond = progress.speedBytesPerSecond,
+                        etaSeconds = progress.etaSeconds,
+                        currentFile = progress.currentFile,
+                        totalFiles = progress.totalFiles,
+                    )
+                } else {
+                    task
+                }
+            }
+        }
+    }
+
+    internal fun updateLiveProgress(taskId: String, progress: LiveTaskProgress) {
+        liveProgress.update { current ->
+            if (current[taskId] == progress) current else current + (taskId to progress)
+        }
+    }
+
+    internal fun clearLiveProgress(taskId: String) {
+        liveProgress.update { current ->
+            if (taskId in current) current - taskId else current
+        }
+    }
 
     internal fun markTaskActive(taskId: String) {
         activeTaskIds.add(taskId)
@@ -79,6 +132,10 @@ class DownloadCoordinator internal constructor(
 
     internal fun isTaskActive(taskId: String): Boolean {
         return taskId in activeTaskIds
+    }
+
+    internal fun hasActiveTasks(): Boolean {
+        return activeTaskIds.isNotEmpty() || runningJobs.isNotEmpty()
     }
 
     internal fun registerRunningTask(taskId: String, job: Job): Boolean {
@@ -98,6 +155,7 @@ class DownloadCoordinator internal constructor(
         runningJobs.remove(taskId)
         activeTaskIds.remove(taskId)
         cancelledTaskIds.remove(taskId)
+        clearLiveProgress(taskId)
     }
 
     internal fun isTaskCancelledByUser(taskId: String): Boolean {
@@ -176,6 +234,7 @@ class DownloadCoordinator internal constructor(
 
     suspend fun cancelTask(taskId: String) {
         cancelledTaskIds.add(taskId)
+        clearLiveProgress(taskId)
         var existing: DownloadTaskRecord? = null
         var remainingActive = false
         taskStore.updateDownloadTasks { list ->
@@ -193,7 +252,9 @@ class DownloadCoordinator internal constructor(
         if (activeJob != null) {
             activeJob.cancel()
         } else if (remoteJobId != null && serverUrl != null) {
-            apiClient.cancelJob(serverUrl, remoteJobId)
+            withTimeoutOrNull(REMOTE_CANCEL_TIMEOUT_MS) {
+                apiClient.cancelJob(serverUrl, remoteJobId)
+            }
         }
 
         if (activeJob == null && taskId !in activeTaskIds) {
@@ -208,6 +269,7 @@ class DownloadCoordinator internal constructor(
     suspend fun retryTask(taskId: String) {
         if (taskId in activeTaskIds || runningJobs.containsKey(taskId)) return
         cancelledTaskIds.remove(taskId)
+        clearLiveProgress(taskId)
         val settings = taskStore.currentSettings()
         val now = System.currentTimeMillis()
         var requeued = false
@@ -242,6 +304,7 @@ class DownloadCoordinator internal constructor(
     }
 
     suspend fun removeTask(taskId: String) {
+        clearLiveProgress(taskId)
         taskStore.updateDownloadTasks { list -> list.filterNot { it.id == taskId } }
     }
 
@@ -264,13 +327,17 @@ class DownloadCoordinator internal constructor(
 
     companion object {
         const val UNIQUE_WORK_NAME = "sera_download_queue"
+        const val EXTRA_CONSTRAINED_UNMETERED = "extra_constrained_unmetered"
+        private const val REMOTE_CANCEL_TIMEOUT_MS = 4_000L
 
         private fun enqueueWorkManager(context: Context, wifiOnly: Boolean, replaceIfIdle: Boolean) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
                 .build()
+            val inputData = workDataOf(EXTRA_CONSTRAINED_UNMETERED to wifiOnly)
             val request = OneTimeWorkRequestBuilder<DownloadWorker>()
                 .setConstraints(constraints)
+                .setInputData(inputData)
                 .build()
             val policy = if (replaceIfIdle) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.APPEND_OR_REPLACE
             WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_WORK_NAME, policy, request)

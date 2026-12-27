@@ -7,6 +7,7 @@ import dev.sera.toolkit.SeraApplication
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class DownloadActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -16,7 +17,11 @@ class DownloadActionReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                app.downloadCoordinator.cancelTask(taskId)
+                runCatching {
+                    withTimeoutOrNull(RECEIVER_TIMEOUT_MS) {
+                        app.downloadCoordinator.cancelTask(taskId)
+                    }
+                }
             } finally {
                 pendingResult.finish()
             }
@@ -26,5 +31,6 @@ class DownloadActionReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_CANCEL_DOWNLOAD = "dev.sera.toolkit.action.CANCEL_DOWNLOAD"
         const val EXTRA_TASK_ID = "extra_task_id"
+        private const val RECEIVER_TIMEOUT_MS = 8_000L
     }
 }

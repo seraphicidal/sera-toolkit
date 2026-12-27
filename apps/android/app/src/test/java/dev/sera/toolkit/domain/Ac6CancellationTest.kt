@@ -178,9 +178,20 @@ class Ac6CancellationTest {
             createdAtEpochMs = 2L,
             updatedAtEpochMs = 2L,
         )
+        val secondTask = DownloadTaskRecord(
+            id = "task-progress-fg-2",
+            sourceUrl = "https://youtu.be/dQw4w9WgXcQ",
+            serverUrl = baseUrl,
+            title = "Second Task FG Test",
+            infoId = "info-1",
+            optionIds = listOf("opt-1"),
+            status = DownloadTaskStatus.QUEUED,
+            createdAtEpochMs = 3L,
+            updatedAtEpochMs = 3L,
+        )
         val progressStore = InMemoryDownloadTaskStore(
             initialSettings = UserSettings(serverUrl = baseUrl),
-            initialTasks = listOf(progressTask),
+            initialTasks = listOf(progressTask, secondTask),
         )
         val progressCoordinator = DownloadCoordinator(
             taskStore = progressStore,
@@ -188,14 +199,13 @@ class Ac6CancellationTest {
             scheduleWorkerAction = { _, _ -> },
             cancelWorkAction = {},
         )
-        val progressFileSaved = AtomicBoolean(false)
-        val completionPosted = AtomicBoolean(false)
+        val savedIds = mutableListOf<String>()
         val fgCalls = AtomicInteger(0)
         val progressPipeline = DownloadPipeline(
             apiClient = client,
             fileSaver = DeviceFileSaver { _, _, filename, mimeType, _, _ ->
-                progressFileSaved.set(true)
-                SavedMediaFile("content://downloads/2", filename, mimeType, 1024L)
+                savedIds.add(filename)
+                SavedMediaFile("content://downloads/${savedIds.size}", filename, mimeType, 1024L)
             },
         )
         try {
@@ -204,18 +214,21 @@ class Ac6CancellationTest {
                 coordinator = progressCoordinator,
                 pipeline = progressPipeline,
                 onSetForeground = { _, _, _, _, _ ->
-                    if (fgCalls.incrementAndGet() >= 2) {
-                        throw CancellationException("progress setForeground cancelled")
+                    fgCalls.incrementAndGet()
+                },
+                onUpdateProgressNotification = { taskId, _, _, _, _ ->
+                    if (taskId == secondTask.id) {
+                        throw CancellationException("second task notification cancelled")
                     }
                 },
-                onPostCompletion = { _, _, _, _, _ -> completionPosted.set(true) },
+                onPostCompletion = { _, _, _, _, _ -> },
                 onPostFailure = { _, _, _, _ -> },
             )
         } catch (_: CancellationException) {
             Unit
         }
-        assertFalse(progressFileSaved.get())
-        assertFalse(completionPosted.get())
+        assertEquals(1, fgCalls.get())
+        assertEquals(1, savedIds.size)
     }
 
     @Test(timeout = 10_000)

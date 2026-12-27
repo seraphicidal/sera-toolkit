@@ -300,6 +300,32 @@ private fun buildCloudMedia(
     )
 }
 
+private val HEAD_FALLBACK_STATUSES = setOf(403, 405, 501)
+
+private suspend fun probeHead(
+    httpFetcher: HttpFetcher,
+    url: HttpUrl,
+    allowPrivateAddresses: Boolean,
+    timeoutMs: Long,
+    isCancelled: () -> Boolean,
+): HttpHeadResponse {
+    val head = httpFetcher.head(
+        url = url,
+        allowPrivateAddresses = allowPrivateAddresses,
+        timeoutMs = timeoutMs,
+        isCancelled = isCancelled,
+    )
+    if (head.status !in HEAD_FALLBACK_STATUSES) {
+        return head
+    }
+    return httpFetcher.probeGet(
+        url = url,
+        allowPrivateAddresses = allowPrivateAddresses,
+        timeoutMs = timeoutMs,
+        isCancelled = isCancelled,
+    )
+}
+
 class GoogleDriveExtractor(
     executor: MediaCommandExecutor,
     private val httpFetcher: HttpFetcher,
@@ -325,7 +351,8 @@ class GoogleDriveExtractor(
             .build()
 
         val allowPrivate = context.runtimeConfig.allowPrivateAddresses
-        var head = httpFetcher.head(
+        var head = probeHead(
+            httpFetcher = httpFetcher,
             url = downloadTarget,
             allowPrivateAddresses = allowPrivate,
             timeoutMs = context.resolveTimeoutMs,
@@ -353,7 +380,8 @@ class GoogleDriveExtractor(
                     detail = "gdrive: file requires sign-in or confirmation could not be bypassed",
                 )
             downloadTarget = confirmed
-            head = httpFetcher.head(
+            head = probeHead(
+                httpFetcher = httpFetcher,
                 url = downloadTarget,
                 allowPrivateAddresses = allowPrivate,
                 timeoutMs = context.resolveTimeoutMs,
@@ -406,7 +434,8 @@ class DropboxExtractor(
         context: ExtractionExecutionContext,
     ): ExtractorResolveResult {
         val normalized = normalize(url)
-        val head = httpFetcher.head(
+        val head = probeHead(
+            httpFetcher = httpFetcher,
             url = normalized,
             allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
             timeoutMs = context.resolveTimeoutMs,
@@ -468,7 +497,8 @@ class MediaFireExtractor(
             parseUserUrl(extracted, allowPrivateAddresses = allowPrivate).url
         }
 
-        val head = httpFetcher.head(
+        val head = probeHead(
+            httpFetcher = httpFetcher,
             url = directUrl,
             allowPrivateAddresses = allowPrivate,
             timeoutMs = context.resolveTimeoutMs,
@@ -527,7 +557,8 @@ class DirectFileExtractor(
         url: HttpUrl,
         context: ExtractionExecutionContext,
     ): ExtractorResolveResult {
-        val head = httpFetcher.head(
+        val head = probeHead(
+            httpFetcher = httpFetcher,
             url = url,
             allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
             timeoutMs = context.resolveTimeoutMs,

@@ -71,6 +71,7 @@ export async function runStrategies(
       }
     }
     const started = Date.now();
+    context.resetRawInfo?.();
     try {
       const media = await strategy.run(url, context);
       if (index > 0) {
@@ -88,6 +89,7 @@ export async function runStrategies(
       }
       return { media, strategy: strategy.id, attempts };
     } catch (error) {
+      context.resetRawInfo?.();
       if (context.signal?.aborted || SeraError.from(error).code === 'CANCELLED') {
         throw withLadder(
           SeraError.from(error).code === 'CANCELLED'

@@ -38,6 +38,8 @@ export class TwitterProvider extends YtdlpProvider {
     gif: true,
   });
 
+  private readonly resolveState = new WeakMap<ProviderContext, { sawEmptyPost: boolean }>();
+
   override normalize(url: URL): URL {
     if (stripWww(url.hostname.toLowerCase()) === 't.co') return url;
     const out = new URL(url.toString());
@@ -52,7 +54,23 @@ export class TwitterProvider extends YtdlpProvider {
       stripWww(url.hostname.toLowerCase()) === 't.co'
         ? await this.expandShortLink(url, context)
         : url;
-    return super.resolve(target, context);
+    const scopedContext: ProviderContext = { ...context };
+    const state = { sawEmptyPost: false };
+    this.resolveState.set(scopedContext, state);
+    try {
+      return await super.resolve(target, scopedContext);
+    } catch (error) {
+      const sera = SeraError.from(error);
+      if (state.sawEmptyPost && sera.code === 'UNSUPPORTED_SOURCE') {
+        throw seraError('MEDIA_UNAVAILABLE', {
+          message: 'That post has no media to download.',
+          detail: sera.detail ?? 'twitter: post contains no media',
+        });
+      }
+      throw error;
+    } finally {
+      this.resolveState.delete(scopedContext);
+    }
   }
 
   private async expandShortLink(url: URL, context: ProviderContext): Promise<URL> {
@@ -284,27 +302,40 @@ export class TwitterProvider extends YtdlpProvider {
       throw seraError('UNSUPPORTED_SOURCE', { detail: 'fxtwitter: no tweet in response' });
     }
 
-    const rawList = tweet.media?.all ?? tweet.media?.photos ?? tweet.media?.videos ?? [];
-    const media = rawList.filter((item) => {
-      if (typeof item.url !== 'string' || !item.url.startsWith('https://')) return false;
-      try {
-        if (context.allowUrl) context.allowUrl(item.url);
-        else new URL(item.url);
-        return true;
-      } catch {
-        return false;
-      }
-    });
+    const extractFxMedia = (candidate: FxTweet | undefined): FxTweetMediaItem[] => {
+      const list =
+        candidate?.media?.all ?? candidate?.media?.photos ?? candidate?.media?.videos ?? [];
+      return list.filter((item) => {
+        if (typeof item.url !== 'string' || !item.url.startsWith('https://')) return false;
+        try {
+          if (context.allowUrl) context.allowUrl(item.url);
+          else new URL(item.url);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+    };
+
+    const primaryMedia = extractFxMedia(tweet);
+    const mediaSource = primaryMedia.length ? tweet : (tweet.quote ?? tweet);
+    const media = primaryMedia.length ? primaryMedia : extractFxMedia(tweet.quote);
 
     if (!media.length) {
-      throw seraError('MEDIA_UNAVAILABLE', {
+      const state = this.resolveState.get(context);
+      if (state) state.sawEmptyPost = true;
+      throw seraError('UNSUPPORTED_SOURCE', {
         message: 'That post has no media to download.',
         detail: 'fxtwitter: post contains no media',
       });
     }
 
-    const author = nonEmpty(tweet.author?.name) ?? nonEmpty(tweet.author?.screen_name);
-    const text = nonEmpty(tweet.text);
+    const author =
+      nonEmpty(mediaSource.author?.name) ??
+      nonEmpty(mediaSource.author?.screen_name) ??
+      nonEmpty(tweet.author?.name) ??
+      nonEmpty(tweet.author?.screen_name);
+    const text = nonEmpty(mediaSource.text) ?? nonEmpty(tweet.text);
 
     const items = media
       .slice(0, context.config.maxItemsPerJob)
@@ -312,7 +343,7 @@ export class TwitterProvider extends YtdlpProvider {
       .filter((item): item is ResolvedItem => item !== undefined);
 
     if (!items.length) {
-      throw seraError('MEDIA_UNAVAILABLE', { detail: 'fxtwitter: no usable attachments' });
+      throw seraError('UNSUPPORTED_SOURCE', { detail: 'fxtwitter: no usable attachments' });
     }
 
     return {
@@ -375,6 +406,7 @@ interface FxTweet {
     readonly photos?: readonly FxTweetMediaItem[];
     readonly videos?: readonly FxTweetMediaItem[];
   };
+  readonly quote?: FxTweet;
 }
 
 interface FxTweetResponse {
@@ -426,7 +458,7 @@ function buildTwitterMediaItem(
     const rawPhoto = originalPhotoUrl(normalized.source);
     const url = validateTwitterMediaUrl(rawPhoto, allowUrl);
     if (!url) return undefined;
-    const container = containerFor(normalized.source);
+    const container = containerFor(normalized.source, 'jpg');
     return {
       sourceId,
       index,
@@ -468,7 +500,7 @@ function buildTwitterMediaItem(
       variant.bitrate && durationSeconds ? (variant.bitrate / 8) * durationSeconds : undefined;
     plans.push({
       kind: isGif ? 'gif' : 'video',
-      container: 'mp4',
+      container: containerFor(variant.url, 'mp4'),
       label,
       detail: ['MP4 · H.264', approximateBytes ? `~${formatBytes(approximateBytes)}` : undefined]
         .filter(Boolean)
@@ -536,7 +568,7 @@ function buildTwitterMediaItem(
     ...(itemWidth ? { width: itemWidth } : {}),
     ...(itemHeight ? { height: itemHeight } : {}),
     ...(durationSeconds ? { duration: durationSeconds } : {}),
-    container: 'mp4',
+    container: containerFor(best, 'mp4'),
     plans: ensureRecommendations(plans),
   };
 }
@@ -647,13 +679,18 @@ function originalPhotoUrl(url: string): string | undefined {
   }
 }
 
-function containerFor(url: string): ContainerFormat {
-  const extension = /\.([a-z0-9]{2,5})(?:[?#]|$)/i.exec(url)?.[1]?.toLowerCase();
+function containerFor(url: string, defaultContainer: ContainerFormat = 'mp4'): ContainerFormat {
+  let formatParam: string | undefined;
+  try {
+    const rawFormat = new URL(url).searchParams.get('format')?.trim().toLowerCase();
+    if (rawFormat) formatParam = rawFormat;
+  } catch {}
+  const extension = formatParam ?? /\.([a-z0-9]{2,5})(?:[?#]|$)/i.exec(url)?.[1]?.toLowerCase();
   if (extension === 'jpeg' || extension === 'jpg') return 'jpg';
-  if (extension === 'png' || extension === 'webp' || extension === 'gif') {
+  if (extension === 'png' || extension === 'webp' || extension === 'gif' || extension === 'mp4') {
     return extension;
   }
-  return 'mp4';
+  return defaultContainer;
 }
 
 function toItem(

@@ -72,8 +72,8 @@ export abstract class YtdlpProvider implements MediaProvider {
     return undefined;
   }
 
-  protected requestHeaders(_url: URL, _context: ProviderContext): FetchHeaders | undefined {
-    return undefined;
+  protected requestHeaders(_url: URL, context: ProviderContext): FetchHeaders | undefined {
+    return context.referer ? { referer: context.referer } : undefined;
   }
 
   protected treatsSilentShortVideoAsGif(): boolean {
@@ -132,7 +132,12 @@ export abstract class YtdlpProvider implements MediaProvider {
       ...(effectiveHeaders ? { headers: effectiveHeaders } : {}),
       ...(proxy ? { proxy } : {}),
     });
-    return this.toResolvedMedia(info, url, context, effectiveHeaders);
+    try {
+      return this.toResolvedMedia(info, url, context, effectiveHeaders);
+    } catch (error) {
+      context.resetRawInfo?.();
+      throw error;
+    }
   }
 
   protected toResolvedMedia(

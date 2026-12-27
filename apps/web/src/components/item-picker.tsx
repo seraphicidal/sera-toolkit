@@ -105,16 +105,18 @@ export const ItemPicker = memo(function ItemPicker({
       const prevIndex = lastClickedIndexRef.current;
       const currentSelected = selectedIdsRef.current;
       if (event?.shiftKey && prevIndex !== undefined) {
-        const rangeSet = selectItemRange(visibleItems, prevIndex, item.index, maxItems);
-        const merged = selectItemsUpToMax(
-          visibleItems.filter((candidate) => rangeSet.has(candidate.id)),
-          maxItems,
-          currentSelected,
-        );
+        const rangeSet = selectItemRange(visibleItems, prevIndex, item.index);
+        const orderedRange = visibleItems
+          .filter((candidate) => rangeSet.has(candidate.id))
+          .sort((a, b) => (item.index < prevIndex ? b.index - a.index : a.index - b.index));
+        const merged = selectItemsUpToMax(orderedRange, maxItems, currentSelected);
         applySelection(merged);
         lastClickedIndexRef.current = item.index;
-        if (maxItems !== undefined && merged.size >= maxItems) {
+        const dropped = orderedRange.some((candidate) => !merged.has(candidate.id));
+        if (maxItems !== undefined && dropped) {
           setCapNotice(`Selection limit reached (${maxItems} items max per download).`);
+        } else {
+          setCapNotice(undefined);
         }
         return;
       }
@@ -255,18 +257,20 @@ const ItemTile = memo(function ItemTile({
   readonly disabled: boolean;
   readonly onToggle: (item: MediaItem, event?: MouseEvent) => void;
 }) {
-  const [retries, setRetries] = useState(0);
-  const [thumbnailFailed, setThumbnailFailed] = useState(false);
+  const [retryState, setRetryState] = useState<{ readonly url: string; readonly count: number }>({
+    url: '',
+    count: 0,
+  });
+  const [failedThumbnail, setFailedThumbnail] = useState<string | undefined>(undefined);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const Icon = KIND_ICON[item.kind];
   const safeThumbnail =
     item.thumbnail && isSafeDownloadPath(item.thumbnail) ? item.thumbnail : undefined;
-  const showThumbnail = Boolean(safeThumbnail) && !thumbnailFailed;
+  const retries = safeThumbnail && retryState.url === safeThumbnail ? retryState.count : 0;
+  const showThumbnail = Boolean(safeThumbnail) && failedThumbnail !== safeThumbnail;
   const displayTitle = item.title ?? KIND_LABELS[item.kind === 'unknown' ? 'video' : item.kind];
 
   useEffect(() => {
-    setRetries(0);
-    setThumbnailFailed(false);
     if (retryTimerRef.current) {
       clearTimeout(retryTimerRef.current);
       retryTimerRef.current = undefined;
@@ -290,7 +294,7 @@ const ItemTile = memo(function ItemTile({
         }
       }}
       className={cx(
-        'group relative flex flex-col overflow-hidden rounded-xl border transition-all duration-150',
+        'group relative flex flex-col overflow-hidden rounded-xl border transition-all duration-150 [contain-intrinsic-size:auto_150px] [content-visibility:auto]',
         disabled
           ? 'cursor-not-allowed border-[var(--color-line)] bg-[var(--color-surface)] opacity-45'
           : selected
@@ -320,14 +324,17 @@ const ItemTile = memo(function ItemTile({
             loading="lazy"
             decoding="async"
             onError={() => {
-              if (retries < 2) {
+              if (!safeThumbnail) return;
+              const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+              if (!isOffline && retries < 1) {
+                const nextRetry = retries + 1;
                 if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
                 retryTimerRef.current = setTimeout(
-                  () => setRetries((r) => r + 1),
-                  1000 * (retries + 1),
+                  () => setRetryState({ url: safeThumbnail, count: nextRetry }),
+                  1000,
                 );
               } else {
-                setThumbnailFailed(true);
+                setFailedThumbnail(safeThumbnail);
               }
             }}
             className="size-full object-cover"

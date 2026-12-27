@@ -37,10 +37,19 @@ sealed interface UpdateCheckResult {
 }
 
 class GitHubUpdateChecker(
-    private val httpClient: OkHttpClient,
+    httpClient: OkHttpClient,
     private val releasesUrl: String = DEFAULT_RELEASES_URL,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
+    private val client: OkHttpClient = if (httpClient.followRedirects && !httpClient.followSslRedirects) {
+        httpClient
+    } else {
+        httpClient.newBuilder()
+            .followRedirects(true)
+            .followSslRedirects(false)
+            .build()
+    }
+
     suspend fun checkForUpdates(
         currentVersionName: String,
         currentVersionCode: Int,
@@ -53,14 +62,21 @@ class GitHubUpdateChecker(
             .build()
 
         return try {
-            val call = httpClient.newCall(request)
-            withCallCancellation(call) {
-                call.awaitResponse().use { res ->
-                    withContext(ioDispatcher) {
+            withContext(ioDispatcher) {
+                val call = client.newCall(request)
+                withCallCancellation(call) {
+                    call.awaitResponse().use { res ->
                         if (!res.isSuccessful) {
-                            return@withContext UpdateCheckResult.Error("Update check failed (HTTP ${res.code}).")
+                            val isRateLimited = (res.code == 403 || res.code == 429) &&
+                                res.header("X-RateLimit-Remaining")?.trim() == "0"
+                            val message = if (isRateLimited || res.code == 429) {
+                                "GitHub API rate limit exceeded. Try again later."
+                            } else {
+                                "Update check failed (HTTP ${res.code})."
+                            }
+                            return@withContext UpdateCheckResult.Error(message)
                         }
-                        val body = res.body?.string().orEmpty()
+                        val body = readBoundedUtf8Body(res.body)
                         val releases = try {
                             SeraJson.decodeFromString<List<GitHubReleaseDto>>(body)
                         } catch (_: Exception) {
@@ -95,6 +111,8 @@ class GitHubUpdateChecker(
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (_: ResponseBodyTooLargeException) {
+            UpdateCheckResult.Error("Unexpected response from GitHub Releases.")
         } catch (_: IOException) {
             currentCoroutineContext().ensureActive()
             UpdateCheckResult.Error("Could not reach GitHub to check for updates.")

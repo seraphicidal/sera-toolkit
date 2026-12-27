@@ -25,6 +25,6 @@ export function proxy(request: NextRequest) {
 
 export const config = {
   matcher: [
-    '/((?!api/|health$|ready$|_next/static|_next/image|favicon\\.ico|icon\\.svg|icons/|manifest\\.webmanifest).*)',
+    '/((?!api/|health$|ready$|livez$|_next/static|_next/image|favicon\\.ico|icon\\.svg|icons/|manifest\\.webmanifest).*)',
   ],
 };

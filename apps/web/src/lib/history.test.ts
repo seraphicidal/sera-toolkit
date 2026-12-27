@@ -130,6 +130,64 @@ describe('the history', () => {
     });
     expect(readHistory(poisoned).map((e) => e.jobId)).toEqual(['job4']);
   });
+
+  it('strips older file lists before dropping entries when storage hits quota', () => {
+    const bigFiles = (prefix: string) =>
+      Array.from({ length: 12 }, (_, idx) => ({
+        name: `${prefix}-clip-${String(idx)}.mp4`,
+        downloadPath: `/api/jobs/${prefix}/files/clip-${String(idx)}.mp4`,
+      }));
+    const first = entry(1, { fileCount: 12, isArchive: false, files: bigFiles('job1') });
+    const second = entry(2, { fileCount: 12, isArchive: false, files: bigFiles('job2') });
+    const { files: _stripped, ...firstWithoutFiles } = first;
+    const budget = JSON.stringify([second, firstWithoutFiles]).length + 10;
+
+    const data = new Map<string, string>();
+    const quotaStore = {
+      getItem: (key: string) => data.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        if (value.length > budget) {
+          throw Object.assign(new Error('QuotaExceededError'), { name: 'QuotaExceededError' });
+        }
+        data.set(key, value);
+      },
+      removeItem: (key: string) => void data.delete(key),
+    };
+
+    addToHistory(first, quotaStore);
+    const saved = addToHistory(second, quotaStore);
+    expect(saved.map((e) => e.jobId)).toEqual(['job2', 'job1']);
+    expect(saved[0]?.files).toHaveLength(12);
+    expect(saved[1]?.files).toBeUndefined();
+    expect(readHistory(quotaStore)).toEqual(saved);
+  });
+
+  it('drops older entries and strips newest files when quota only fits a minimal entry', () => {
+    const bigFiles = Array.from({ length: 15 }, (_, idx) => ({
+      name: `segment-${String(idx)}.mp4`,
+      downloadPath: `/api/jobs/job3/files/segment-${String(idx)}.mp4`,
+    }));
+    const newest = entry(3, { fileCount: 15, isArchive: false, files: bigFiles });
+    const { files: _stripped, ...newestWithoutFiles } = newest;
+    const tightBudget = JSON.stringify([newestWithoutFiles]).length + 5;
+
+    const data = new Map<string, string>();
+    const tightStore = {
+      getItem: (key: string) => data.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        if (value.length > tightBudget) {
+          throw Object.assign(new Error('Quota'), { code: 22 });
+        }
+        data.set(key, value);
+      },
+      removeItem: (key: string) => void data.delete(key),
+    };
+
+    addToHistory(entry(1), tightStore);
+    const saved = addToHistory(newest, tightStore);
+    expect(saved).toEqual([newestWithoutFiles]);
+    expect(readHistory(tightStore)).toEqual([newestWithoutFiles]);
+  });
 });
 
 describe('isExpired', () => {

@@ -5,6 +5,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 @Serializable
 data class HistoryEntry(
@@ -24,6 +25,15 @@ data class HistoryEntry(
 
 object HistoryModel {
     const val HISTORY_LIMIT = 50
+
+    private val shortDateFormatters = ConcurrentHashMap<Pair<Locale, ZoneId>, DateTimeFormatter>()
+
+    private fun shortDateFormatter(): DateTimeFormatter {
+        val key = Locale.getDefault() to ZoneId.systemDefault()
+        return shortDateFormatters.computeIfAbsent(key) { (locale, zone) ->
+            DateTimeFormatter.ofPattern("MMM d", locale).withZone(zone)
+        }
+    }
 
     fun addEntry(entries: List<HistoryEntry>, entry: HistoryEntry): List<HistoryEntry> {
         return (listOf(entry) + entries.filterNot { it.jobId == entry.jobId }).take(HISTORY_LIMIT)
@@ -60,8 +70,6 @@ object HistoryModel {
         val hours = minutes / 60L
         if (hours < 24L) return "$hours h ago"
         if (hours < 48L) return "yesterday"
-        val formatter = DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())
-            .withZone(ZoneId.systemDefault())
-        return formatter.format(Instant.ofEpochMilli(then))
+        return shortDateFormatter().format(Instant.ofEpochMilli(then))
     }
 }

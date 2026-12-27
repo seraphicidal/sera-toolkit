@@ -5,6 +5,7 @@ import kotlinx.coroutines.test.runTest
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
@@ -117,5 +118,211 @@ class TwitterSyndicationTokenTest {
         assertEquals("2oy99wnkl1a000000000", doubleToBase36(1e30))
         assertEquals("", computeSyndicationToken("0"))
         assertEquals("", computeSyndicationToken("not-a-number"))
+    }
+
+    @Test
+    fun fxTwitterReturnsTwitterProviderExtractsQuoteMediaAndFallsBackOnNonDefinitiveFailure() = runTest {
+        val context = ExtractionExecutionContext(
+            runtimeConfig = NodeRuntimeConfig(apiBaseUrl = "https://api.example.com", nodeToken = "tok"),
+            hotConfig = null,
+        )
+
+        val primaryFetcher = object : HttpFetcher {
+            override suspend fun fetchText(
+                url: HttpUrl,
+                maxBytes: Long,
+                headers: Map<String, String>,
+                keepCookies: Boolean,
+                allowPrivateAddresses: Boolean,
+                timeoutMs: Long,
+                userAgent: String,
+                isCancelled: () -> Boolean,
+            ): HttpTextResponse {
+                val u = url.toString()
+                if (u.contains("cdn.syndication.twimg.com")) {
+                    throw seraError(SeraErrorCode.NETWORK_ERROR, detail = "syndication unavailable")
+                }
+                return HttpTextResponse(
+                    body = """
+                        {
+                          "code": 200,
+                          "tweet": {
+                            "text": "Direct FxTweet photo",
+                            "author": { "name": "Alice", "screen_name": "alice" },
+                            "media": {
+                              "all": [
+                                {
+                                  "type": "photo",
+                                  "id": "p1",
+                                  "url": "https://pbs.twimg.com/media/FxPhoto.jpg",
+                                  "width": 1200,
+                                  "height": 800
+                                }
+                              ]
+                            }
+                          }
+                        }
+                    """.trimIndent(),
+                    url = u,
+                )
+            }
+
+            override suspend fun downloadDirect(
+                url: String,
+                destination: File,
+                maxBytes: Long,
+                timeoutMs: Long,
+                allowPrivateAddresses: Boolean,
+                allowUrl: (HttpUrl) -> Boolean,
+                isCancelled: () -> Boolean,
+                onProgress: (DirectDownloadProgress) -> Unit,
+            ): DirectDownloadResult = throw UnsupportedOperationException()
+        }
+
+        val primaryResolved = TwitterExtractor(noopExecutor, primaryFetcher)
+            .resolve("https://x.com/alice/status/1899999999999999999".toHttpUrl(), context)
+            .media
+        assertEquals("twitter", primaryResolved.provider)
+        assertEquals("fxtwitter", primaryResolved.metadata?.get("source")?.content)
+        assertEquals("Direct FxTweet photo", primaryResolved.title)
+        assertEquals(1, primaryResolved.items.size)
+
+        val quoteFetcher = object : HttpFetcher {
+            override suspend fun fetchText(
+                url: HttpUrl,
+                maxBytes: Long,
+                headers: Map<String, String>,
+                keepCookies: Boolean,
+                allowPrivateAddresses: Boolean,
+                timeoutMs: Long,
+                userAgent: String,
+                isCancelled: () -> Boolean,
+            ): HttpTextResponse {
+                val u = url.toString()
+                if (u.contains("cdn.syndication.twimg.com")) {
+                    throw seraError(SeraErrorCode.NETWORK_ERROR, detail = "syndication unavailable")
+                }
+                return HttpTextResponse(
+                    body = """
+                        {
+                          "code": 200,
+                          "tweet": {
+                            "text": "Look at this",
+                            "author": { "name": "Quoter", "screen_name": "quoter" },
+                            "quote": {
+                              "text": "Quoted video caption",
+                              "author": { "name": "OriginalAuthor", "screen_name": "orig" },
+                              "media": {
+                                "videos": [
+                                  {
+                                    "type": "video",
+                                    "id": "qvid1",
+                                    "url": "https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/clip.mp4",
+                                    "thumbnail_url": "https://pbs.twimg.com/ext_tw_video_thumb/1/pu/img/thumb.jpg",
+                                    "width": 720,
+                                    "height": 1280,
+                                    "duration": 12.5,
+                                    "variants": [
+                                      {
+                                        "url": "https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/clip.mp4",
+                                        "bitrate": 2176000,
+                                        "content_type": "video/mp4"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            }
+                          }
+                        }
+                    """.trimIndent(),
+                    url = u,
+                )
+            }
+
+            override suspend fun downloadDirect(
+                url: String,
+                destination: File,
+                maxBytes: Long,
+                timeoutMs: Long,
+                allowPrivateAddresses: Boolean,
+                allowUrl: (HttpUrl) -> Boolean,
+                isCancelled: () -> Boolean,
+                onProgress: (DirectDownloadProgress) -> Unit,
+            ): DirectDownloadResult = throw UnsupportedOperationException()
+        }
+
+        val quoteResolved = TwitterExtractor(noopExecutor, quoteFetcher)
+            .resolve("https://x.com/quoter/status/1850000000000000000".toHttpUrl(), context)
+            .media
+        assertEquals("twitter", quoteResolved.provider)
+        assertEquals("OriginalAuthor", quoteResolved.author)
+        assertEquals("Quoted video caption", quoteResolved.title)
+        assertEquals("video", quoteResolved.items.single().kind)
+
+        var ytdlpCalled = false
+        val ytdlpFallbackExecutor = object : MediaCommandExecutor {
+            override suspend fun dumpInfo(url: String, options: YtdlpProbeOptions): ParsedYtdlpOutput {
+                ytdlpCalled = true
+                return parseYtdlpInfo(
+                    """
+                    {
+                      "id": "1850000000000000001",
+                      "title": "Fallback via yt-dlp",
+                      "webpage_url": "$url",
+                      "formats": [
+                        { "format_id": "mp4-720", "ext": "mp4", "protocol": "https", "vcodec": "avc1", "acodec": "mp4a", "width": 1280, "height": 720 }
+                      ]
+                    }
+                    """.trimIndent(),
+                )
+            }
+
+            override suspend fun download(options: YtdlpDownloadOptions) = Unit
+            override suspend fun downloadSubtitles(options: YtdlpSubtitleOptions) = throw UnsupportedOperationException()
+            override suspend fun probeMedia(path: File, timeoutMs: Long, isCancelled: () -> Boolean) = throw UnsupportedOperationException()
+            override suspend fun keyframeAtOrBefore(path: File, seconds: Double, timeoutMs: Long, isCancelled: () -> Boolean) = null
+            override suspend fun runFfmpeg(args: List<String>, workDir: File, timeoutMs: Long, onStdoutLine: ((String) -> Unit)?, isCancelled: () -> Boolean) = throw UnsupportedOperationException()
+        }
+        val noMediaFxFetcher = object : HttpFetcher {
+            override suspend fun fetchText(
+                url: HttpUrl,
+                maxBytes: Long,
+                headers: Map<String, String>,
+                keepCookies: Boolean,
+                allowPrivateAddresses: Boolean,
+                timeoutMs: Long,
+                userAgent: String,
+                isCancelled: () -> Boolean,
+            ): HttpTextResponse {
+                val u = url.toString()
+                if (u.contains("cdn.syndication.twimg.com")) {
+                    return HttpTextResponse(body = """{"id_str":"1850000000000000001","text":"No media"}""", url = u)
+                }
+                return HttpTextResponse(
+                    body = """{"code":200,"tweet":{"text":"No media in fx","author":{"name":"Bob"}}}""",
+                    url = u,
+                )
+            }
+
+            override suspend fun downloadDirect(
+                url: String,
+                destination: File,
+                maxBytes: Long,
+                timeoutMs: Long,
+                allowPrivateAddresses: Boolean,
+                allowUrl: (HttpUrl) -> Boolean,
+                isCancelled: () -> Boolean,
+                onProgress: (DirectDownloadProgress) -> Unit,
+            ): DirectDownloadResult = throw UnsupportedOperationException()
+        }
+
+        val fallbackResolved = TwitterExtractor(ytdlpFallbackExecutor, noMediaFxFetcher)
+            .resolve("https://x.com/bob/status/1850000000000000001".toHttpUrl(), context)
+            .media
+        assertTrue(ytdlpCalled)
+        assertEquals("twitter", fallbackResolved.provider)
+        assertEquals("ytdlp", fallbackResolved.metadata?.get("extractionStrategy")?.content)
+        assertEquals("Fallback via yt-dlp", fallbackResolved.title)
     }
 }

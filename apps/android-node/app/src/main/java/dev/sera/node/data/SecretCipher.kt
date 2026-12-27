@@ -2,9 +2,12 @@ package dev.sera.node.data
 
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.SecureRandom
+import java.security.UnrecoverableKeyException
 import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -34,6 +37,7 @@ object SecretCipher {
         fun isAndroidRuntime(): Boolean
         fun isKeyStoreAvailable(): Boolean
         fun getOrCreateKey(): SecretKey
+        fun regenerateKey(): SecretKey = getOrCreateKey()
         fun useKeystoreIv(): Boolean = true
     }
 
@@ -54,22 +58,47 @@ object SecretCipher {
 
         override fun getOrCreateKey(): SecretKey = synchronized(lock) {
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
-            if (existing != null) {
-                existing
-            } else {
-                val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-                val spec = KeyGenParameterSpec.Builder(
-                    KEY_ALIAS,
-                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-                )
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setKeySize(256)
-                    .build()
-                generator.init(spec)
-                generator.generateKey()
+            val existing = try {
+                ks.getKey(KEY_ALIAS, null) as? SecretKey
+            } catch (_: UnrecoverableKeyException) {
+                deleteKeyLocked(ks)
+                null
+            } catch (_: KeyPermanentlyInvalidatedException) {
+                deleteKeyLocked(ks)
+                null
+            } catch (_: InvalidKeyException) {
+                deleteKeyLocked(ks)
+                null
             }
+            existing ?: generateFreshKey()
+        }
+
+        override fun regenerateKey(): SecretKey = synchronized(lock) {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            deleteKeyLocked(ks)
+            generateFreshKey()
+        }
+
+        private fun deleteKeyLocked(ks: KeyStore) {
+            runCatching {
+                if (ks.containsAlias(KEY_ALIAS)) {
+                    ks.deleteEntry(KEY_ALIAS)
+                }
+            }
+        }
+
+        private fun generateFreshKey(): SecretKey {
+            val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+            val spec = KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            generator.init(spec)
+            return generator.generateKey()
         }
     }
 
@@ -120,9 +149,51 @@ object SecretCipher {
         } catch (error: SecretCipherException) {
             throw error
         } catch (error: Exception) {
-            throw SecretCipherException("Failed to obtain Android Keystore key", error)
+            if (isRecoverableKeyFailure(error)) {
+                try {
+                    backend.regenerateKey()
+                } catch (regenError: SecretCipherException) {
+                    throw regenError
+                } catch (regenError: Exception) {
+                    throw SecretCipherException("Failed to regenerate Android Keystore key", regenError)
+                }
+            } else {
+                throw SecretCipherException("Failed to obtain Android Keystore key", error)
+            }
         }
-        return encryptWithKey(plaintext, key, useKeystoreIv = backend.useKeystoreIv())
+        return try {
+            encryptWithKey(plaintext, key, useKeystoreIv = backend.useKeystoreIv())
+        } catch (error: SecretCipherException) {
+            if (isRecoverableKeyFailure(error.cause)) {
+                val freshKey = try {
+                    backend.regenerateKey()
+                } catch (regenError: SecretCipherException) {
+                    throw regenError
+                } catch (regenError: Exception) {
+                    throw SecretCipherException("Failed to regenerate Android Keystore key", regenError)
+                }
+                encryptWithKey(plaintext, freshKey, useKeystoreIv = backend.useKeystoreIv())
+            } else {
+                throw error
+            }
+        }
+    }
+
+    private fun isRecoverableKeyFailure(error: Throwable?): Boolean {
+        var current = error
+        var depth = 0
+        while (current != null && depth < 4) {
+            if (
+                current is UnrecoverableKeyException ||
+                current is KeyPermanentlyInvalidatedException ||
+                current is InvalidKeyException
+            ) {
+                return true
+            }
+            current = current.cause
+            depth += 1
+        }
+        return false
     }
 
     fun decrypt(stored: String): String = decryptWithStatus(stored).value

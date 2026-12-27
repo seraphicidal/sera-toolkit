@@ -81,11 +81,21 @@ describe('readImportFragment', () => {
   });
 
   it('ignores a fragment that is not this transport version', () => {
-    expect(
-      readImportFragment(windowWith(`#v=1&p=${encodeURIComponent('{}')}`).win),
-    ).toBeUndefined();
-    expect(readImportFragment(windowWith('#something-else').win)).toBeUndefined();
-    expect(readImportFragment(windowWith('').win)).toBeUndefined();
+    const oldVersion = windowWith(`#v=1&p=${encodeURIComponent('{}')}`);
+    expect(readImportFragment(oldVersion.win)).toBeUndefined();
+    expect(oldVersion.replacedTo()).toBe('/import');
+
+    const payloadOnly = windowWith('#p=%7B%7D');
+    expect(readImportFragment(payloadOnly.win)).toBeUndefined();
+    expect(payloadOnly.replacedTo()).toBe('/import');
+
+    const unrelated = windowWith('#something-else');
+    expect(readImportFragment(unrelated.win)).toBeUndefined();
+    expect(unrelated.replacedTo()).toBeUndefined();
+
+    const empty = windowWith('');
+    expect(readImportFragment(empty.win)).toBeUndefined();
+    expect(empty.replacedTo()).toBeUndefined();
   });
 
   it('refuses a malformed payload but still clears it from history', () => {

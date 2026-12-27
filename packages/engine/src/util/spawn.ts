@@ -29,12 +29,13 @@ const KILL_GRACE_MS = 3_000;
 function childEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const base: NodeJS.ProcessEnv = {
     PATH: process.env.PATH ?? '',
-    TMPDIR: process.env.TMPDIR ?? '',
-    TEMP: process.env.TEMP ?? '',
-    TMP: process.env.TMP ?? '',
     LC_ALL: 'C',
     LANG: 'C',
   };
+  for (const key of ['TMPDIR', 'TEMP', 'TMP', 'XDG_CACHE_HOME'] as const) {
+    const value = process.env[key];
+    if (value) base[key] = value;
+  }
   if (process.platform === 'win32') {
     base.SYSTEMROOT = process.env.SYSTEMROOT ?? '';
     base.WINDIR = process.env.WINDIR ?? '';
@@ -138,11 +139,12 @@ export async function run(command: string, options: RunOptions): Promise<RunResu
   let code: number;
   let exitDrainTimer: NodeJS.Timeout | undefined;
   child.once('exit', () => {
+    const drainMs = terminated ? 500 : 5_000;
     exitDrainTimer = setTimeout(() => {
       if (terminated) signalTree(child, 'SIGKILL');
       child.stdout?.destroy();
       child.stderr?.destroy();
-    }, 500);
+    }, drainMs);
     exitDrainTimer.unref();
   });
 

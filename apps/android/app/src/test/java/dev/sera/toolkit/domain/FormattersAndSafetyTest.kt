@@ -1,6 +1,8 @@
 package dev.sera.toolkit.domain
 
 import dev.sera.toolkit.data.DeviceDownloadManager
+import dev.sera.toolkit.model.DownloadOption
+import dev.sera.toolkit.model.MediaKind
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -58,5 +60,78 @@ class FormattersAndSafetyTest {
         assertEquals("application/x-7z-compressed", DeviceDownloadManager.safeViewMimeType("application/x-7z-compressed"))
         assertEquals("application/x-tar", DeviceDownloadManager.safeViewMimeType("application/x-tar"))
         assertEquals("application/octet-stream", DeviceDownloadManager.safeViewMimeType("image/svg+xml"))
+    }
+
+    @Test
+    fun sanitizeFilenameEnforcesUtf8ByteBudgetForCjkAndSurrogatePairBoundaries() {
+        val cjkRaw = "漢".repeat(100) + ".mp4"
+        assertTrue(cjkRaw.toByteArray(Charsets.UTF_8).size > 255)
+        val cjkSanitized = DeviceDownloadManager.sanitizeFilename(cjkRaw)
+        assertTrue(cjkSanitized.toByteArray(Charsets.UTF_8).size <= 220)
+        assertTrue(cjkSanitized.endsWith(".mp4"))
+        assertEquals(cjkSanitized, String(cjkSanitized.toByteArray(Charsets.UTF_8), Charsets.UTF_8))
+
+        val clapperEmoji = "\uD83C\uDFAC"
+        for (prefix in listOf("", "a", "ab", "abc")) {
+            val emojiRaw = prefix + clapperEmoji.repeat(80) + ".mp4"
+            assertTrue(emojiRaw.toByteArray(Charsets.UTF_8).size > 255)
+            val sanitized = DeviceDownloadManager.sanitizeFilename(emojiRaw)
+            val utf8Bytes = sanitized.toByteArray(Charsets.UTF_8)
+            assertTrue("Expected <= 220 UTF-8 bytes for prefix '$prefix', got ${utf8Bytes.size}", utf8Bytes.size <= 220)
+            assertTrue(sanitized.endsWith(".mp4"))
+            assertEquals(sanitized, String(utf8Bytes, Charsets.UTF_8))
+            assertNoUnpairedSurrogates(sanitized)
+        }
+
+        val longExtRaw = "clip." + clapperEmoji.repeat(12)
+        val longExtSanitized = DeviceDownloadManager.sanitizeFilename(longExtRaw)
+        assertTrue(longExtSanitized.toByteArray(Charsets.UTF_8).size <= 220)
+        assertNoUnpairedSurrogates(longExtSanitized)
+    }
+
+    @Test
+    fun sanitizeFilenameStripsBidiOverridesZeroWidthAndDelCharacters() {
+        assertEquals(
+            "video4pm.exe",
+            DeviceDownloadManager.sanitizeFilename("video\u202E4pm.exe"),
+        )
+        assertEquals(
+            "clip.mp4",
+            DeviceDownloadManager.sanitizeFilename(
+                "\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069\u200B\u200E\u200F\uFEFF\u007Fclip.mp4",
+            ),
+        )
+        assertEquals(
+            "sera-download",
+            DeviceDownloadManager.sanitizeFilename("\u202E\u200B..."),
+        )
+    }
+
+    @Test
+    fun optionBadgesIgnoresNonFiniteFpsAndAcceptsFiniteHighFps() {
+        val base = DownloadOption(
+            id = "opt-1",
+            itemId = "item-1",
+            kind = MediaKind.VIDEO,
+            container = "mp4",
+            label = "1080p",
+        )
+        assertFalse(Formatters.optionBadges(base.copy(fps = Double.POSITIVE_INFINITY)).any { it.endsWith("fps") })
+        assertFalse(Formatters.optionBadges(base.copy(fps = Double.NaN)).any { it.endsWith("fps") })
+        assertTrue(Formatters.optionBadges(base.copy(fps = 60.0)).contains("60fps"))
+    }
+
+    private fun assertNoUnpairedSurrogates(value: String) {
+        var i = 0
+        while (i < value.length) {
+            val ch = value[i]
+            if (Character.isHighSurrogate(ch)) {
+                assertTrue("Unpaired high surrogate at index $i", i + 1 < value.length && Character.isLowSurrogate(value[i + 1]))
+                i += 2
+            } else {
+                assertFalse("Unpaired low surrogate at index $i", Character.isLowSurrogate(ch))
+                i += 1
+            }
+        }
     }
 }

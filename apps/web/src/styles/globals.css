@@ -112,7 +112,6 @@
     font-family: var(--font-sans);
     font-feature-settings: 'cv02', 'cv03', 'cv04', 'ss01';
     -webkit-font-smoothing: antialiased;
-    text-rendering: optimizeLegibility;
   }
 
   :focus-visible {

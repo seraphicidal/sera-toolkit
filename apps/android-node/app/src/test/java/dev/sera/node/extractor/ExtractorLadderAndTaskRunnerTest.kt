@@ -15,6 +15,8 @@ import dev.sera.node.model.ToolUpdateResult
 import dev.sera.node.model.ToolsVersionInfo
 import dev.sera.node.model.YoutubeHotConfig
 import dev.sera.node.model.YtdlpUpdateInfo
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.test.runTest
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -1002,7 +1004,7 @@ class ExtractorLadderAndTaskRunnerTest {
         )
         val dlArgsIdx = args.indexOf("--downloader-args")
         assertTrue(dlArgsIdx >= 0)
-        assertEquals("ffmpeg_i:-protocol_whitelist http,https,tls,tcp,httpproxy", args[dlArgsIdx + 1])
+        assertEquals("ffmpeg_i:-protocol_whitelist http,https,tls,tcp,httpproxy,crypto", args[dlArgsIdx + 1])
         val addHeaderIdx = args.indexOf("--add-header")
         assertTrue(addHeaderIdx >= 0)
         assertEquals("Referer:https://page.example.com/watch", args[addHeaderIdx + 1])
@@ -1021,5 +1023,367 @@ class ExtractorLadderAndTaskRunnerTest {
         assertEquals(200, response.status)
         assertTrue(response.body.contains("https://www.instagram.com/reel/ABC123/"))
         assertTrue(response.body.toByteArray().size <= 4096)
+    }
+
+    @Test
+    fun redditShortlinkEmbedUsesCommentsPathAndDirectExtractorFallsBackToRangeGetOn405() = runTest {
+        val requestedUrls = mutableListOf<String>()
+        val redditFetcher = object : HttpFetcher {
+            override suspend fun fetchText(
+                url: HttpUrl,
+                maxBytes: Long,
+                headers: Map<String, String>,
+                keepCookies: Boolean,
+                allowPrivateAddresses: Boolean,
+                timeoutMs: Long,
+                userAgent: String,
+                isCancelled: () -> Boolean,
+            ): HttpTextResponse {
+                requestedUrls.add(url.toString())
+                if (url.host == "embed.reddit.com") {
+                    return HttpTextResponse(
+                        body = """<img src="https://i.redd.it/sample123.jpg" />""",
+                        url = url.toString(),
+                    )
+                }
+                return HttpTextResponse(
+                    body = """{"title":"Shortlink Post","author_name":"poster"}""",
+                    url = url.toString(),
+                )
+            }
+
+            override suspend fun downloadDirect(
+                url: String,
+                destination: File,
+                maxBytes: Long,
+                timeoutMs: Long,
+                allowPrivateAddresses: Boolean,
+                allowUrl: (HttpUrl) -> Boolean,
+                isCancelled: () -> Boolean,
+                onProgress: (DirectDownloadProgress) -> Unit,
+            ): DirectDownloadResult = throw UnsupportedOperationException()
+        }
+        val redditCtx = ExtractionExecutionContext(
+            runtimeConfig = NodeRuntimeConfig(apiBaseUrl = "https://api.example.com", nodeToken = "tok"),
+            hotConfig = null,
+        )
+        val redditMedia = readRedditViaEmbed("https://redd.it/xyz789".toHttpUrl(), redditCtx, redditFetcher)
+        assertTrue(requestedUrls.contains("https://embed.reddit.com/comments/xyz789"))
+        assertEquals("Shortlink Post", redditMedia.title)
+        assertEquals("image", redditMedia.items.single().kind)
+
+        server.enqueue(MockResponse().setResponseCode(405))
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(206)
+                .addHeader("Content-Type", "video/mp4")
+                .addHeader("Content-Range", "bytes 0-0/2048")
+                .setBody("x"),
+        )
+        val directExtractor = DirectFileExtractor(
+            executor = object : MediaCommandExecutor {
+                override suspend fun dumpInfo(url: String, options: YtdlpProbeOptions) = throw UnsupportedOperationException()
+                override suspend fun download(options: YtdlpDownloadOptions) = Unit
+                override suspend fun downloadSubtitles(options: YtdlpSubtitleOptions) = throw UnsupportedOperationException()
+                override suspend fun probeMedia(path: File, timeoutMs: Long, isCancelled: () -> Boolean) = throw UnsupportedOperationException()
+                override suspend fun keyframeAtOrBefore(path: File, seconds: Double, timeoutMs: Long, isCancelled: () -> Boolean) = null
+                override suspend fun runFfmpeg(args: List<String>, workDir: File, timeoutMs: Long, onStdoutLine: ((String) -> Unit)?, isCancelled: () -> Boolean) = throw UnsupportedOperationException()
+            },
+            httpFetcher = OkHttpFetcher(OkHttpClient()),
+        )
+        val directRes = directExtractor.resolve(
+            server.url("/media/demo.mp4"),
+            ExtractionExecutionContext(
+                runtimeConfig = NodeRuntimeConfig(
+                    apiBaseUrl = "https://api.example.com",
+                    nodeToken = "tok",
+                    allowPrivateAddresses = true,
+                ),
+                hotConfig = null,
+            ),
+        )
+        assertEquals(2048L, directRes.media.items.single().filesizeBytes)
+        val headReq = server.takeRequest()
+        assertEquals("HEAD", headReq.method)
+        val getReq = server.takeRequest()
+        assertEquals("GET", getReq.method)
+        assertEquals("bytes=0-0", getReq.getHeader("Range"))
+
+        server.enqueue(MockResponse().setResponseCode(200).setBody("User-agent: *\nDisallow: /\n"))
+        val genericExtractor = GenericExtractor(
+            executor = object : MediaCommandExecutor {
+                override suspend fun dumpInfo(url: String, options: YtdlpProbeOptions) = throw UnsupportedOperationException()
+                override suspend fun download(options: YtdlpDownloadOptions) = Unit
+                override suspend fun downloadSubtitles(options: YtdlpSubtitleOptions) = throw UnsupportedOperationException()
+                override suspend fun probeMedia(path: File, timeoutMs: Long, isCancelled: () -> Boolean) = throw UnsupportedOperationException()
+                override suspend fun keyframeAtOrBefore(path: File, seconds: Double, timeoutMs: Long, isCancelled: () -> Boolean) = null
+                override suspend fun runFfmpeg(args: List<String>, workDir: File, timeoutMs: Long, onStdoutLine: ((String) -> Unit)?, isCancelled: () -> Boolean) = throw UnsupportedOperationException()
+            },
+            httpFetcher = OkHttpFetcher(OkHttpClient()),
+        )
+        val robotsEx = org.junit.Assert.assertThrows(SeraException::class.java) {
+            kotlinx.coroutines.runBlocking {
+                genericExtractor.resolve(
+                    server.url("/private-page"),
+                    ExtractionExecutionContext(
+                        runtimeConfig = NodeRuntimeConfig(
+                            apiBaseUrl = "https://api.example.com",
+                            nodeToken = "tok",
+                            allowPrivateAddresses = true,
+                        ),
+                        hotConfig = null,
+                    ),
+                )
+            }
+        }
+        assertEquals(SeraErrorCode.UNSUPPORTED_SOURCE, robotsEx.code)
+    }
+
+    @Test
+    fun coalescesConcurrentResolvesSharesSingleInfoJsonAndRunsDirectDownloadsConcurrently() = runTest {
+        val sampleJson = """
+            {
+              "id": "pl_coal",
+              "title": "Coalesced Playlist",
+              "webpage_url": "https://www.youtube.com/playlist?list=PLCOAL",
+              "entries": [
+                {
+                  "id": "v1",
+                  "title": "Item One",
+                  "duration": 10,
+                  "formats": [
+                    { "format_id": "18", "ext": "mp4", "protocol": "https", "vcodec": "avc1", "acodec": "mp4a", "width": 640, "height": 360 }
+                  ]
+                },
+                {
+                  "id": "v2",
+                  "title": "Item Two",
+                  "duration": 12,
+                  "formats": [
+                    { "format_id": "18", "ext": "mp4", "protocol": "https", "vcodec": "avc1", "acodec": "mp4a", "width": 640, "height": 360 }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val dumpCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val seenInfoPaths = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val fakeMp4 = byteArrayOf(0, 0, 0, 0x20) + "ftypisom".toByteArray() + ByteArray(64)
+
+        val executor = object : MediaCommandExecutor {
+            override suspend fun dumpInfo(url: String, options: YtdlpProbeOptions): ParsedYtdlpOutput {
+                dumpCalls.incrementAndGet()
+                kotlinx.coroutines.delay(150L)
+                return parseYtdlpInfo(sampleJson)
+            }
+
+            override suspend fun download(options: YtdlpDownloadOptions) {
+                options.loadInfoJsonPath?.let { seenInfoPaths.add(it.absolutePath) }
+                File(options.workdir, "media.mp4").writeBytes(fakeMp4)
+            }
+
+            override suspend fun downloadSubtitles(options: YtdlpSubtitleOptions) = throw UnsupportedOperationException()
+            override suspend fun probeMedia(path: File, timeoutMs: Long, isCancelled: () -> Boolean) = FfprobeResult(
+                durationSeconds = 10.0,
+                formatName = "mp4",
+                sizeBytes = path.length(),
+                video = FfprobeVideoStream("h264", 640, 360, 30.0),
+                audio = FfprobeAudioStream("aac", 2, 44100),
+            )
+            override suspend fun keyframeAtOrBefore(path: File, seconds: Double, timeoutMs: Long, isCancelled: () -> Boolean) = null
+            override suspend fun runFfmpeg(args: List<String>, workDir: File, timeoutMs: Long, onStdoutLine: ((String) -> Unit)?, isCancelled: () -> Boolean) =
+                CommandOutput(0, "", "")
+        }
+
+        val runner = SeraNodeTaskRunner(
+            toolsManager = noopToolsManager(),
+            executor = executor,
+            httpFetcher = OkHttpFetcher(OkHttpClient()),
+            defaultWorkRoot = tempDir,
+        )
+        val config = NodeRuntimeConfig(
+            apiBaseUrl = "https://api.example.com",
+            nodeToken = "tok",
+            preferredCapacity = 2,
+            workDirPath = tempDir.absolutePath,
+            allowPrivateAddresses = true,
+        )
+
+        val resultPair = coroutineScope {
+            val a = async {
+                runner.executeTask(
+                    task = RemoteTask(
+                        id = "coal_1",
+                        kind = "resolve",
+                        url = "https://www.youtube.com/playlist?list=PLCOAL",
+                        providerId = "youtube",
+                    ),
+                    config = config,
+                    hotConfig = null,
+                    onProgress = { true },
+                )
+            }
+            val b = async {
+                runner.executeTask(
+                    task = RemoteTask(
+                        id = "coal_2",
+                        kind = "resolve",
+                        url = "https://www.youtube.com/playlist?list=PLCOAL",
+                        providerId = "youtube",
+                    ),
+                    config = config,
+                    hotConfig = null,
+                    onProgress = { true },
+                )
+            }
+            Pair(a.await(), b.await())
+        }
+        val first = resultPair.first
+        val second = resultPair.second
+        assertTrue(first is TaskExecutionOutcome.Resolved)
+        assertTrue(second is TaskExecutionOutcome.Resolved)
+        assertEquals(1, dumpCalls.get())
+
+        val multiJob = runner.executeTask(
+            task = RemoteTask(
+                id = "coal_job",
+                kind = "job",
+                url = "https://www.youtube.com/playlist?list=PLCOAL",
+                providerId = "youtube",
+                planKeys = listOf("video/mp4/360p", "video/mp4/360p"),
+                items = listOf(RemoteTaskItem(0, "v1"), RemoteTaskItem(1, "v2")),
+            ),
+            config = config,
+            hotConfig = null,
+            onProgress = { true },
+        )
+        assertTrue(multiJob is TaskExecutionOutcome.JobFiles)
+        assertEquals(2, seenInfoPaths.size)
+        assertEquals(1, seenInfoPaths.distinct().size)
+        assertTrue(seenInfoPaths.first().endsWith("${File.separator}info.json"))
+
+        val activeDownloads = java.util.concurrent.atomic.AtomicInteger(0)
+        val maxConcurrentDownloads = java.util.concurrent.atomic.AtomicInteger(0)
+        val jpgBytes = byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte(), 0xe0.toByte()) + ByteArray(32)
+        val galleryFetcher = object : HttpFetcher {
+            override suspend fun fetchText(
+                url: HttpUrl,
+                maxBytes: Long,
+                headers: Map<String, String>,
+                keepCookies: Boolean,
+                allowPrivateAddresses: Boolean,
+                timeoutMs: Long,
+                userAgent: String,
+                isCancelled: () -> Boolean,
+            ): HttpTextResponse {
+                if (url.host == "embed.reddit.com") {
+                    val imgs = (1..5).joinToString("") { """<img src="https://i.redd.it/pic$it.jpg" />""" }
+                    return HttpTextResponse(body = imgs, url = url.toString())
+                }
+                return HttpTextResponse(body = """{"title":"Gallery","author_name":"op"}""", url = url.toString())
+            }
+
+            override suspend fun downloadDirect(
+                url: String,
+                destination: File,
+                maxBytes: Long,
+                timeoutMs: Long,
+                allowPrivateAddresses: Boolean,
+                allowUrl: (HttpUrl) -> Boolean,
+                isCancelled: () -> Boolean,
+                onProgress: (DirectDownloadProgress) -> Unit,
+            ): DirectDownloadResult {
+                val nowActive = activeDownloads.incrementAndGet()
+                maxConcurrentDownloads.accumulateAndGet(nowActive, ::maxOf)
+                try {
+                    kotlinx.coroutines.delay(120L)
+                    destination.parentFile?.mkdirs()
+                    destination.writeBytes(jpgBytes)
+                    return DirectDownloadResult(bytes = jpgBytes.size.toLong(), contentType = "image/jpeg", url = url)
+                } finally {
+                    activeDownloads.decrementAndGet()
+                }
+            }
+        }
+
+        val directRunner = SeraNodeTaskRunner(
+            toolsManager = noopToolsManager(),
+            executor = executor,
+            httpFetcher = galleryFetcher,
+            defaultWorkRoot = tempDir,
+        )
+        val directOutcome = directRunner.executeTask(
+            task = RemoteTask(
+                id = "gallery_fast",
+                kind = "job",
+                url = "https://www.reddit.com/r/pics/comments/gal123/test/",
+                providerId = "reddit",
+                planKeys = List(5) { "image/jpg/Original" },
+                items = (0 until 5).map { RemoteTaskItem(index = it) },
+            ),
+            config = config.copy(preferredCapacity = 1, isMeteredNetwork = false),
+            hotConfig = null,
+            onProgress = { true },
+        )
+        assertTrue(directOutcome is TaskExecutionOutcome.JobFiles)
+        assertEquals(5, (directOutcome as TaskExecutionOutcome.JobFiles).files.size)
+        assertTrue("Expected direct concurrency >= 4, got ${maxConcurrentDownloads.get()}", maxConcurrentDownloads.get() >= 4)
+    }
+
+    @Test
+    fun redditEmbedFetchesEmbedHtmlAndOembedConcurrently() = runTest {
+        val oembedStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val embedStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val parallelFetcher = object : HttpFetcher {
+            override suspend fun fetchText(
+                url: HttpUrl,
+                maxBytes: Long,
+                headers: Map<String, String>,
+                keepCookies: Boolean,
+                allowPrivateAddresses: Boolean,
+                timeoutMs: Long,
+                userAgent: String,
+                isCancelled: () -> Boolean,
+            ): HttpTextResponse {
+                return if (url.host == "embed.reddit.com") {
+                    embedStarted.complete(Unit)
+                    kotlinx.coroutines.withTimeout(2_000L) { oembedStarted.await() }
+                    HttpTextResponse(
+                        body = """<img src="https://i.redd.it/parallel123.jpg" />""",
+                        url = url.toString(),
+                    )
+                } else {
+                    oembedStarted.complete(Unit)
+                    kotlinx.coroutines.withTimeout(2_000L) { embedStarted.await() }
+                    HttpTextResponse(
+                        body = """{"title":"Parallel Post","author_name":"speedy"}""",
+                        url = url.toString(),
+                    )
+                }
+            }
+
+            override suspend fun downloadDirect(
+                url: String,
+                destination: File,
+                maxBytes: Long,
+                timeoutMs: Long,
+                allowPrivateAddresses: Boolean,
+                allowUrl: (HttpUrl) -> Boolean,
+                isCancelled: () -> Boolean,
+                onProgress: (DirectDownloadProgress) -> Unit,
+            ): DirectDownloadResult = throw UnsupportedOperationException()
+        }
+
+        val media = readRedditViaEmbed(
+            url = "https://www.reddit.com/r/pics/comments/par123/test/".toHttpUrl(),
+            context = ExtractionExecutionContext(
+                runtimeConfig = NodeRuntimeConfig(apiBaseUrl = "https://api.example.com", nodeToken = "tok"),
+                hotConfig = null,
+            ),
+            httpFetcher = parallelFetcher,
+        )
+        assertEquals("Parallel Post", media.title)
+        assertEquals("u/speedy", media.author)
+        assertEquals(1, media.items.size)
     }
 }

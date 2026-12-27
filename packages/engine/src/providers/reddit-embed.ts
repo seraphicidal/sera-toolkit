@@ -93,6 +93,7 @@ function imageItem(url: string, index: number): ResolvedItem {
 }
 
 function videoItem(base: string): ResolvedItem {
+  const manifestUrl = `${base}/HLSPlaylist.m3u8`;
   return {
     sourceId: base.split('/').pop() ?? 'video',
     index: 0,
@@ -111,6 +112,7 @@ function videoItem(base: string): ResolvedItem {
           via: 'ytdlp',
           selector: 'bestvideo*+bestaudio/best',
           merge: 'mp4',
+          target: manifestUrl,
           useExtractors: MANIFEST_EXTRACTORS,
         },
       },
@@ -126,6 +128,7 @@ function videoItem(base: string): ResolvedItem {
           via: 'ytdlp',
           selector: 'bestaudio/best',
           audio: { format: 'mp3', quality: '192K' },
+          target: manifestUrl,
           useExtractors: MANIFEST_EXTRACTORS,
         },
       },
@@ -149,7 +152,7 @@ export async function readViaEmbed(
     return {
       provider: 'reddit',
       providerLabel: 'Reddit',
-      url: `${direct}/HLSPlaylist.m3u8`,
+      url: url.toString(),
       type: 'single',
       title: 'Reddit video',
       items: [videoItem(direct)],
@@ -170,11 +173,9 @@ export async function readViaEmbed(
   const videoBase = videoBaseFrom(html);
 
   let items: ResolvedItem[];
-  let extractFrom = url.toString();
 
   if (videoBase) {
     items = [videoItem(videoBase)];
-    extractFrom = `${videoBase}/HLSPlaylist.m3u8`;
   } else if (images.length) {
     items = images.slice(0, limit).map((image, index) => imageItem(image, index));
   } else {
@@ -190,7 +191,7 @@ export async function readViaEmbed(
   return {
     provider: 'reddit',
     providerLabel: 'Reddit',
-    url: extractFrom,
+    url: url.toString(),
     type: items.length > 1 ? 'collection' : 'single',
     title: title ? truncate(title, 200) : 'Reddit post',
     ...(author ? { author: `u/${author}` } : {}),

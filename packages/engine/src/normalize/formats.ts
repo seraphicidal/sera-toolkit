@@ -233,6 +233,21 @@ export function fitsInMp4(vcodec: string | undefined, acodec: string | undefined
   return videoOk && audioOk;
 }
 
+export function fitsInWebm(vcodec: string | undefined, acodec: string | undefined): boolean {
+  const v = (vcodec ?? '').toLowerCase();
+  const a = (acodec ?? '').toLowerCase();
+  const videoOk =
+    v === 'none' ||
+    v.startsWith('vp8') ||
+    v.startsWith('vp08') ||
+    v.startsWith('vp9') ||
+    v.startsWith('vp09') ||
+    v.startsWith('av01') ||
+    v.startsWith('av1');
+  const audioOk = !a || a === 'none' || a.startsWith('opus') || a.startsWith('vorbis');
+  return videoOk && audioOk;
+}
+
 export function fitsInMov(vcodec: string | undefined, acodec: string | undefined): boolean {
   const v = (vcodec ?? '').toLowerCase();
   const videoOk =

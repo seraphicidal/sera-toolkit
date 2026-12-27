@@ -177,6 +177,26 @@ describe('DirectFileProvider', () => {
     expect(media.items[0]?.filesizeBytes).toBe(123456);
   });
 
+  it('does not repeat the Range GET fallback when head already performed it', async () => {
+    let openCalled = false;
+    const url = new URL('https://example.com/denied.mp4');
+    await expect(
+      provider.resolve(url, {
+        config,
+        logger: silentLogger(),
+        probe: () => Promise.reject(new Error('not used')),
+        fetchText: () => Promise.reject(new Error('not used')),
+        head: (target) =>
+          Promise.resolve({ url: target.toString(), status: 403, usedRangeFallback: true }),
+        open: () => {
+          openCalled = true;
+          return Promise.reject(new Error('should not be called'));
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'NETWORK_ERROR' });
+    expect(openCalled).toBe(false);
+  });
+
   it('uses ytdlp fetch plan for .m3u8 and .mpd manifests', async () => {
     const hlsUrl = new URL('https://cdn.example.com/live/master.m3u8');
     const media = await provider.resolve(hlsUrl, contextWithHead('application/vnd.apple.mpegurl'));

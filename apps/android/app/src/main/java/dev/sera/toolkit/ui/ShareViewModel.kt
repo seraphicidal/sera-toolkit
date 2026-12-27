@@ -22,15 +22,18 @@ import dev.sera.toolkit.model.ServiceInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 
 sealed interface PendingShareAction {
@@ -39,9 +42,16 @@ sealed interface PendingShareAction {
     data class Single(val state: ShareUiState.SingleReady) : PendingShareAction
 }
 
+sealed interface ShareCompletionEvent {
+    val generation: Long
+    data class QuickQueued(override val generation: Long, val count: Int) : ShareCompletionEvent
+    data class MultipleQueued(override val generation: Long, val count: Int) : ShareCompletionEvent
+    data class SingleQueued(override val generation: Long) : ShareCompletionEvent
+}
+
 sealed interface ShareUiState {
     data object Initializing : ShareUiState
-    data class QuickPending(val urls: List<String>) : ShareUiState
+    data class QuickPending(val urls: List<String>, val generation: Long) : ShareUiState
     data class NoUrlFound(val receivedPreview: String) : ShareUiState
     data class MultipleUrls(
         val urls: List<String>,
@@ -68,22 +78,27 @@ sealed interface ShareUiState {
         val maxItems: Int = MAX_SELECTED_ITEMS,
         val nodesOffline: Boolean = false,
     ) : ShareUiState {
-        val activeKinds: List<MediaKind>
-            get() = SelectionLogic.availableKinds(info, selectedIds)
+        val activeKinds: List<MediaKind> by lazy(LazyThreadSafetyMode.NONE) {
+            SelectionLogic.availableKinds(info, selectedIds)
+        }
 
-        val effectiveKind: MediaKind
-            get() = if (selectedKind in activeKinds) selectedKind else activeKinds.firstOrNull() ?: selectedKind
+        val effectiveKind: MediaKind by lazy(LazyThreadSafetyMode.NONE) {
+            if (selectedKind in activeKinds) selectedKind else activeKinds.firstOrNull() ?: selectedKind
+        }
 
-        val activeLabels: List<String>
-            get() = SelectionLogic.qualityLabels(info, effectiveKind, selectedIds)
+        val activeLabels: List<String> by lazy(LazyThreadSafetyMode.NONE) {
+            SelectionLogic.qualityLabels(info, effectiveKind, selectedIds)
+        }
 
-        val effectiveLabel: String?
-            get() = selectedLabel?.takeIf { it in activeLabels }
+        val effectiveLabel: String? by lazy(LazyThreadSafetyMode.NONE) {
+            selectedLabel?.takeIf { it in activeLabels }
                 ?: SelectionLogic.preferredLabelForKind(info, effectiveKind, selectedIds)
                 ?: activeLabels.firstOrNull()
+        }
 
-        val selection: ResolvedSelection
-            get() = SelectionLogic.resolveSelection(info, selectedIds, effectiveKind, effectiveLabel)
+        val selection: ResolvedSelection by lazy(LazyThreadSafetyMode.NONE) {
+            SelectionLogic.resolveSelection(info, selectedIds, effectiveKind, effectiveLabel)
+        }
     }
 }
 
@@ -121,11 +136,21 @@ class ShareViewModel internal constructor(
     private val _uiState = MutableStateFlow<ShareUiState>(ShareUiState.Initializing)
     val uiState: StateFlow<ShareUiState> = _uiState.asStateFlow()
 
+    private val _completionEvents = Channel<ShareCompletionEvent>(Channel.BUFFERED)
+    val completionEvents: Flow<ShareCompletionEvent> = _completionEvents.receiveAsFlow()
+
     private var serviceInfo: ServiceInfo? = null
     private var resolveJob: Job? = null
+    private var enqueueJob: Job? = null
     private var initialIntentHandled = false
+    private var intentGeneration = 0L
+    private var quickPermissionRequestedGeneration: Long? = null
     private var pendingAction: PendingShareAction? = null
+    private var pendingActionGeneration: Long? = null
     private val submitting = AtomicBoolean(false)
+
+    val currentGeneration: Long
+        get() = intentGeneration
 
     fun handleInitialTexts(texts: List<String?>) {
         if (initialIntentHandled) return
@@ -133,26 +158,79 @@ class ShareViewModel internal constructor(
         handleIncomingTexts(texts)
     }
 
-    fun setPendingAction(action: PendingShareAction?) {
-        pendingAction = action
+    fun shouldRequestQuickPermission(generation: Long): Boolean {
+        if (generation != intentGeneration) return false
+        if (quickPermissionRequestedGeneration == generation) return false
+        quickPermissionRequestedGeneration = generation
+        return true
     }
 
-    fun consumePendingAction(): PendingShareAction? {
-        val current = pendingAction
+    fun setPendingAction(action: PendingShareAction?, generation: Long = intentGeneration) {
+        if (action == null) {
+            pendingAction = null
+            pendingActionGeneration = null
+        } else if (generation == intentGeneration) {
+            pendingAction = action
+            pendingActionGeneration = generation
+        }
+    }
+
+    fun onPermissionsResult() {
+        val action = pendingAction
+        val gen = pendingActionGeneration
         pendingAction = null
-        return current
+        pendingActionGeneration = null
+        if (action != null && gen == intentGeneration) {
+            submitAction(action, gen)
+        }
     }
 
-    fun tryBeginSubmit(): Boolean = submitting.compareAndSet(false, true)
-
-    fun resetSubmit() {
-        submitting.set(false)
+    fun submitAction(action: PendingShareAction, generation: Long = intentGeneration) {
+        if (generation != intentGeneration) return
+        if (!submitting.compareAndSet(false, true)) return
+        enqueueJob = viewModelScope.launch {
+            try {
+                val event = when (action) {
+                    is PendingShareAction.Quick -> {
+                        enqueueQuick(action.urls)
+                        ShareCompletionEvent.QuickQueued(generation, action.urls.size)
+                    }
+                    is PendingShareAction.Multiple -> {
+                        enqueueMultiple(action.urls, action.preferredKind)
+                        ShareCompletionEvent.MultipleQueued(generation, action.urls.size)
+                    }
+                    is PendingShareAction.Single -> {
+                        val queued = enqueueSingleReady(action.state)
+                        if (queued) ShareCompletionEvent.SingleQueued(generation) else null
+                    }
+                }
+                if (event != null && generation == intentGeneration) {
+                    _completionEvents.send(event)
+                } else if (generation == intentGeneration) {
+                    submitting.set(false)
+                }
+            } catch (e: CancellationException) {
+                if (generation == intentGeneration) {
+                    submitting.set(false)
+                }
+                throw e
+            } catch (_: Exception) {
+                if (generation == intentGeneration) {
+                    submitting.set(false)
+                }
+            }
+        }
     }
 
     fun handleIncomingTexts(texts: List<String?>) {
         initialIntentHandled = true
-        submitting.set(false)
+        val generation = ++intentGeneration
+        quickPermissionRequestedGeneration = null
         pendingAction = null
+        pendingActionGeneration = null
+        submitting.set(false)
+        enqueueJob?.cancel()
+        enqueueJob = null
         resolveJob?.cancel()
         resolveJob = viewModelScope.launch {
             val currentSettings = loadCurrentSettings()
@@ -171,7 +249,7 @@ class ShareViewModel internal constructor(
             }
 
             if (currentSettings.quickDownload) {
-                _uiState.value = ShareUiState.QuickPending(cleaned)
+                _uiState.value = ShareUiState.QuickPending(urls = cleaned, generation = generation)
                 return@launch
             }
 
@@ -201,6 +279,7 @@ class ShareViewModel internal constructor(
         val loaded = runCatchingCancellable { apiClient.fetchServiceInfo(serverUrl) }.getOrNull() ?: return
         serviceInfo = loaded
         val offline = loaded.nodeAvailability?.enabled == true && loaded.nodeAvailability.healthyNodes == 0
+        val clampedLimit = loaded.limits.maxItemsPerJob.coerceIn(1, 200)
         _uiState.update { state ->
             when (state) {
                 is ShareUiState.MultipleUrls -> state.copy(nodesOffline = offline)
@@ -208,7 +287,8 @@ class ShareViewModel internal constructor(
                 is ShareUiState.SingleError -> state.copy(nodesOffline = offline)
                 is ShareUiState.SingleReady -> state.copy(
                     nodesOffline = offline,
-                    maxItems = loaded.limits.maxItemsPerJob.coerceIn(1, 200),
+                    maxItems = clampedLimit,
+                    selectedIds = clampSelectedIds(state.info, state.selectedIds, clampedLimit),
                 )
                 else -> state
             }
@@ -226,7 +306,9 @@ class ShareViewModel internal constructor(
 
         try {
             val resolved = apiClient.resolveMedia(serverUrl, url)
-            val fetchedServiceInfo = infoDeferred.await() ?: serviceInfo
+            val fetchedServiceInfo = withTimeoutOrNull(SERVICE_INFO_AWAIT_TIMEOUT_MS) {
+                infoDeferred.await()
+            } ?: serviceInfo
             serviceInfo = fetchedServiceInfo
             val maxItems = fetchedServiceInfo?.limits?.maxItemsPerJob?.coerceIn(1, 200) ?: MAX_SELECTED_ITEMS
             val nodesOffline = fetchedServiceInfo?.nodeAvailability?.let { it.enabled && it.healthyNodes == 0 } ?: false
@@ -252,7 +334,9 @@ class ShareViewModel internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: SeraApiException) {
-            val fetchedServiceInfo = infoDeferred.await() ?: serviceInfo
+            val fetchedServiceInfo = withTimeoutOrNull(SERVICE_INFO_AWAIT_TIMEOUT_MS) {
+                infoDeferred.await()
+            } ?: serviceInfo
             serviceInfo = fetchedServiceInfo
             val nodesOffline = fetchedServiceInfo?.nodeAvailability?.let { it.enabled && it.healthyNodes == 0 } ?: false
             _uiState.value = ShareUiState.SingleError(
@@ -272,6 +356,18 @@ class ShareViewModel internal constructor(
         } finally {
             infoDeferred.cancel()
         }
+    }
+
+    private fun clampSelectedIds(info: MediaInfo, selectedIds: Set<String>, limit: Int): Set<String> {
+        if (selectedIds.size <= limit) return selectedIds
+        val clamped = LinkedHashSet<String>(limit)
+        for (item in info.items) {
+            if (item.id in selectedIds) {
+                clamped.add(item.id)
+                if (clamped.size >= limit) break
+            }
+        }
+        return clamped
     }
 
     fun selectSingleKind(kind: MediaKind) {
@@ -305,7 +401,7 @@ class ShareViewModel internal constructor(
     fun selectSingleItems(ids: Set<String>) {
         _uiState.update { state ->
             if (state !is ShareUiState.SingleReady) return@update state
-            state.copy(selectedIds = ids)
+            state.copy(selectedIds = clampSelectedIds(state.info, ids, state.maxItems))
         }
     }
 
@@ -366,5 +462,9 @@ class ShareViewModel internal constructor(
             maxItemsPerJob = serviceInfo?.limits?.maxItemsPerJob ?: MAX_SELECTED_ITEMS,
         )
         return true
+    }
+
+    companion object {
+        private const val SERVICE_INFO_AWAIT_TIMEOUT_MS = 1_000L
     }
 }

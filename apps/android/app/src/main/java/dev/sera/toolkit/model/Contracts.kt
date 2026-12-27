@@ -5,6 +5,7 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.descriptors.SerialDescriptor
@@ -12,6 +13,7 @@ import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
@@ -36,11 +38,12 @@ object FlexibleLongSerializer : KSerializer<Long> {
 
     override fun deserialize(decoder: Decoder): Long {
         if (decoder is JsonDecoder) {
-            val element = decoder.decodeJsonElement() as? JsonPrimitive
-            if (element != null) {
-                element.longOrNull?.let { return it }
-                element.doubleOrNull?.takeIf { it.isFinite() }?.let { return it.roundToLong() }
-            }
+            val element = decoder.decodeJsonElement()
+            val primitive = element as? JsonPrimitive
+                ?: throw SerializationException("Expected JSON primitive for FlexibleLong, got $element")
+            primitive.longOrNull?.let { return it }
+            primitive.doubleOrNull?.takeIf { it.isFinite() }?.let { return it.roundToLong() }
+            throw SerializationException("Cannot decode FlexibleLong from $primitive")
         }
         return decoder.decodeLong()
     }
@@ -316,7 +319,7 @@ data class MediaInfo(
     val duration: Double? = null,
     val createdAt: String? = null,
     val items: List<MediaItem> = emptyList(),
-    val metadata: Map<String, JsonPrimitive>? = null,
+    val metadata: Map<String, JsonElement>? = null,
     val expiresIn: Long = 0,
 )
 

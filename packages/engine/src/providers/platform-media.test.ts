@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../config.js';
 import { SeraError, seraError } from '../errors.js';
+import { resetGalleryDlAvailabilityCache } from '../extract/gallerydl.js';
 import { silentLogger } from '../logging.js';
 import { InstagramProvider } from './instagram.js';
 import { createProviders, ProviderRegistry } from './index.js';
@@ -112,6 +113,22 @@ const gifTweet = {
 describe('TwitterProvider', () => {
   const provider = new TwitterProvider();
   const url = new URL('https://x.com/NASA/status/2095585125627003244');
+  let previousGalleryDlPath: string | undefined;
+
+  beforeAll(() => {
+    previousGalleryDlPath = process.env.SERA_GALLERYDL_PATH;
+    process.env.SERA_GALLERYDL_PATH = 'nonexistent-gallery-dl-test';
+    resetGalleryDlAvailabilityCache();
+  });
+
+  afterAll(() => {
+    if (previousGalleryDlPath === undefined) {
+      delete process.env.SERA_GALLERYDL_PATH;
+    } else {
+      process.env.SERA_GALLERYDL_PATH = previousGalleryDlPath;
+    }
+    resetGalleryDlAvailabilityCache();
+  });
 
   it('offers every photograph in post order, at the size that was uploaded', async () => {
     const media = await provider.resolve(url, contextWith({ json: photoTweet }));
@@ -221,6 +238,113 @@ describe('TwitterProvider', () => {
       url: 'https://pbs.twimg.com/media/ARTIST_PIC.jpg?name=orig',
     });
     expect(media.metadata?.source).toBe('fxtwitter');
+  });
+
+  it('extracts quoted media and query-parameter image formats from FixTweet', async () => {
+    const fxQuoteFixture = {
+      code: 200,
+      tweet: {
+        text: 'Quoting a graphic',
+        author: { name: 'Quoter', screen_name: 'quoter' },
+        quote: {
+          text: 'Original graphic',
+          author: { name: 'Creator', screen_name: 'creator' },
+          media: {
+            photos: [
+              {
+                type: 'photo',
+                url: 'https://pbs.twimg.com/media/AbCdEfGh?format=png&name=large',
+                width: 1200,
+                height: 900,
+              },
+              {
+                type: 'photo',
+                url: 'https://pbs.twimg.com/media/NoExtPhoto?name=large',
+                width: 800,
+                height: 600,
+              },
+            ],
+          },
+        },
+      },
+    };
+    const context = contextWith({
+      fetchText: (fetchUrl: URL) => {
+        if (fetchUrl.hostname === 'cdn.syndication.twimg.com') {
+          return Promise.reject(seraError('UNSUPPORTED_SOURCE', { detail: 'blocked' }));
+        }
+        return Promise.resolve({
+          body: JSON.stringify(fxQuoteFixture),
+          url: fetchUrl.toString(),
+        });
+      },
+    });
+    const media = await provider.resolve(url, context);
+    expect(media.items).toHaveLength(2);
+    expect(media.items[0]?.container).toBe('png');
+    expect(media.items[1]?.container).toBe('jpg');
+  });
+
+  it('falls back to yt-dlp when FixTweet returns a tweet without media, while failing fast on 404', async () => {
+    let probed = false;
+    const fallbackContext: ProviderContext = {
+      ...contextWith({
+        fetchText: (fetchUrl: URL) =>
+          Promise.resolve({
+            body: JSON.stringify(
+              fetchUrl.hostname === 'cdn.syndication.twimg.com'
+                ? { id_str: '20', text: 'video broadcast' }
+                : { code: 200, tweet: { text: 'video broadcast' } },
+            ),
+            url: fetchUrl.toString(),
+          }),
+      }),
+      probe: () => {
+        probed = true;
+        return Promise.resolve({
+          id: '20',
+          title: 'Broadcast',
+          webpage_url: url.toString(),
+          formats: [
+            {
+              format_id: 'mp4-720',
+              ext: 'mp4',
+              protocol: 'https',
+              vcodec: 'avc1.4d401f',
+              acodec: 'mp4a.40.2',
+              width: 1280,
+              height: 720,
+            },
+          ],
+        });
+      },
+    };
+    const resolved = await provider.resolve(url, fallbackContext);
+    expect(probed).toBe(true);
+    expect(resolved.items[0]?.kind).toBe('video');
+
+    let probedOn404 = false;
+    const deletedContext: ProviderContext = {
+      ...contextWith({
+        fetchText: (fetchUrl: URL) => {
+          if (fetchUrl.hostname === 'cdn.syndication.twimg.com') {
+            return Promise.reject(seraError('UNSUPPORTED_SOURCE', { detail: 'missing' }));
+          }
+          return Promise.resolve({
+            body: JSON.stringify({ code: 404, message: 'NOT_FOUND' }),
+            url: fetchUrl.toString(),
+          });
+        },
+      }),
+      probe: () => {
+        probedOn404 = true;
+        return Promise.reject(new Error('should not run'));
+      },
+    };
+    await expect(provider.resolve(url, deletedContext)).rejects.toMatchObject({
+      code: 'MEDIA_UNAVAILABLE',
+    });
+    expect(probedOn404).toBe(false);
   });
 });
 

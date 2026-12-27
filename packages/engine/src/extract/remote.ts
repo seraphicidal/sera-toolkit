@@ -202,6 +202,7 @@ function defaultPrimaryGraceMs(): number {
 export interface RemoteExtraction {
   status(): NodeStatus[];
   refreshStatus?(): Promise<void>;
+  acknowledgeDispatch?(dispatchId: string): Promise<void>;
   availableProviders(networkClass?: NetworkClass): string[];
   hasHealthyNode(networkClass?: NetworkClass): boolean;
   networkClasses(): NetworkClass[];
@@ -212,6 +213,7 @@ export interface RemoteExtraction {
       onProgress?: (progress: RemoteProgress) => void;
       onClaimed?: (nodeId: string) => void;
       onTaskId?: (taskId: string) => void;
+      onDispatchId?: (dispatchId: string) => void;
       signal?: AbortSignal;
     },
   ): Promise<ResolvedMedia>;
@@ -221,6 +223,7 @@ export interface RemoteExtraction {
       onProgress?: (progress: RemoteProgress) => void;
       onClaimed?: (nodeId: string) => void;
       onTaskId?: (taskId: string) => void;
+      onDispatchId?: (dispatchId: string) => void;
       signal?: AbortSignal;
     },
   ): Promise<readonly RemoteFile[]>;

@@ -101,6 +101,12 @@ describe('normalization', () => {
     expect(canonical('https://www.youtube.com/embed/dQw4w9WgXcQ')).toBe(
       'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
     );
+    expect(canonical('https://www.youtube.com/Shorts/dQw4w9WgXcQ')).toBe(
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    );
+    expect(canonical('https://www.youtube.com/LIVE/dQw4w9WgXcQ')).toBe(
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    );
   });
 
   it('keeps a playlist id when folding a short link', () => {

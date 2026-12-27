@@ -218,7 +218,10 @@ export function buildArgs(request: ConvertRequest, source: ProbeResult): string[
   switch (request.spec.kind) {
     case 'audio':
       args.push(...audioArgs(request.spec, source.audio?.codec));
-      args.push('-map_metadata', '0', '-id3v2_version', '3');
+      args.push('-map_metadata', '0');
+      if (request.spec.container === 'mp3') {
+        args.push('-id3v2_version', '3');
+      }
       break;
 
     case 'remux':
@@ -252,24 +255,30 @@ export function buildArgs(request: ConvertRequest, source: ProbeResult): string[
         if (videoCompatible && audioCompatible) {
           args.push('-c', 'copy', '-movflags', '+faststart');
         } else {
-          args.push(
-            '-c:v',
-            'libx264',
-            '-preset',
-            'veryfast',
-            '-crf',
-            '23',
-            '-pix_fmt',
-            'yuv420p',
-            '-vf',
-            'scale=trunc(iw/2)*2:trunc(ih/2)*2',
-            '-movflags',
-            '+faststart',
-          );
-          args.push(
-            source.audio ? '-c:a' : '-an',
-            ...(source.audio ? ['aac', '-b:a', '160k'] : []),
-          );
+          if (videoCompatible) {
+            args.push('-c:v', 'copy');
+          } else {
+            args.push(
+              '-c:v',
+              'libx264',
+              '-preset',
+              'veryfast',
+              '-crf',
+              '23',
+              '-pix_fmt',
+              'yuv420p',
+              '-vf',
+              'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+            );
+          }
+          if (!source.audio) {
+            args.push('-an');
+          } else if (audioCompatible) {
+            args.push('-c:a', 'copy');
+          } else {
+            args.push('-c:a', 'aac', '-b:a', '160k');
+          }
+          args.push('-movflags', '+faststart');
         }
       } else {
         const videoCompatible =
@@ -282,24 +291,31 @@ export function buildArgs(request: ConvertRequest, source: ProbeResult): string[
         if (videoCompatible && audioCompatible) {
           args.push('-c', 'copy');
         } else {
-          args.push(
-            '-c:v',
-            'libvpx-vp9',
-            '-deadline',
-            'good',
-            '-cpu-used',
-            '4',
-            '-crf',
-            '32',
-            '-b:v',
-            '0',
-            '-row-mt',
-            '1',
-          );
-          args.push(
-            source.audio ? '-c:a' : '-an',
-            ...(source.audio ? ['libopus', '-b:a', '128k'] : []),
-          );
+          if (videoCompatible) {
+            args.push('-c:v', 'copy');
+          } else {
+            args.push(
+              '-c:v',
+              'libvpx-vp9',
+              '-deadline',
+              'good',
+              '-cpu-used',
+              '4',
+              '-crf',
+              '32',
+              '-b:v',
+              '0',
+              '-row-mt',
+              '1',
+            );
+          }
+          if (!source.audio) {
+            args.push('-an');
+          } else if (audioCompatible) {
+            args.push('-c:a', 'copy');
+          } else {
+            args.push('-c:a', 'libopus', '-b:a', '128k');
+          }
         }
       }
       break;

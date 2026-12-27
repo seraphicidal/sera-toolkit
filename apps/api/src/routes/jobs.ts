@@ -7,17 +7,14 @@ import type { Job } from '@sera/contracts/types';
 import type { SeraEngine } from '@sera/engine';
 import { contentDispositionValue, isActive, mimeTypeFor, seraError, SeraError } from '@sera/engine';
 import { ZodError } from 'zod';
-import {
-  abuseGuardFor,
-  requesterSnapshotFor,
-  resolveRequesterWithBudget,
-} from '../plugins/client.js';
+import { abuseGuardFor, requesterSnapshotFor } from '../plugins/client.js';
 import { clientAbortSignal } from '../plugins/disconnect.js';
 
 const JOB_ID = /^[a-f0-9]{16,64}$/;
 const MAX_SSE_STREAMS_GLOBAL = 200;
 const MAX_SSE_STREAMS_PER_CLIENT = 8;
 const MAX_SSE_BUFFER_BYTES = 256 * 1024;
+const STREAM_HIGH_WATER_MARK = 512 * 1024;
 
 function assertJobId(id: string): string {
   if (!JOB_ID.test(id)) throw seraError('NOT_FOUND', { detail: 'malformed job id' });
@@ -66,7 +63,7 @@ export function registerJobRoutes(app: FastifyInstance, engine: SeraEngine): voi
     async (request, reply) => {
       const abuse = abuseGuardFor(engine, request);
       const startedAt = Date.now();
-      let requester = requesterSnapshotFor(engine, request);
+      const requester = requesterSnapshotFor(engine, request);
       let validated = false;
 
       try {
@@ -74,14 +71,9 @@ export function registerJobRoutes(app: FastifyInstance, engine: SeraEngine): voi
         const body = createJobRequestSchema.parse(request.body);
         validated = true;
 
-        let geoPromise:
-          | Promise<{ readonly place: string; readonly countryCode?: string } | undefined>
-          | undefined;
-        if (!request.canary) {
-          const resolvedReq = await resolveRequesterWithBudget(engine, request);
-          requester = resolvedReq.initial;
-          geoPromise = resolvedReq.geoPromise;
-        }
+        const geoPromise = request.canary
+          ? undefined
+          : engine.geoIp.resolve(request.clientIp, request.clientGeoHint);
 
         const job = await engine.jobs.create(body, request.clientKey, {
           uncounted: request.canary,
@@ -429,8 +421,7 @@ async function serveJobFile(
     ) => {
       streamHandedOff = true;
       let recorded = false;
-      const finalize = () => {
-        releaseLease();
+      const recordUsage = () => {
         if (!counted || recorded) return;
         recorded = true;
         const bytes = Math.min(expectedBytes, stream.bytesRead);
@@ -443,10 +434,19 @@ async function serveJobFile(
           })
           .catch(() => undefined);
       };
-      stream.once('close', finalize);
-      stream.once('error', releaseLease);
-      reply.raw.once('close', finalize);
-      reply.raw.once('finish', finalize);
+      const onReplyClose = () => {
+        if (!reply.raw.writableFinished && !stream.destroyed) {
+          stream.destroy();
+        }
+      };
+      stream.once('close', () => {
+        reply.raw.removeListener('close', onReplyClose);
+        reply.raw.removeListener('finish', recordUsage);
+        recordUsage();
+        releaseLease();
+      });
+      reply.raw.once('close', onReplyClose);
+      reply.raw.once('finish', recordUsage);
       return stream;
     };
 
@@ -462,14 +462,24 @@ async function serveJobFile(
           .status(206)
           .header('content-range', `bytes ${start}-${end}/${info.size}`)
           .header('content-length', chunkSize)
-          .send(wireDownloadStream(createReadStream(path, { start, end }), chunkSize));
+          .send(
+            wireDownloadStream(
+              createReadStream(path, { start, end, highWaterMark: STREAM_HIGH_WATER_MARK }),
+              chunkSize,
+            ),
+          );
       }
     }
 
     return reply
       .status(200)
       .header('content-length', info.size)
-      .send(wireDownloadStream(createReadStream(path), info.size));
+      .send(
+        wireDownloadStream(
+          createReadStream(path, { highWaterMark: STREAM_HIGH_WATER_MARK }),
+          info.size,
+        ),
+      );
   } finally {
     if (!streamHandedOff) releaseLease();
   }

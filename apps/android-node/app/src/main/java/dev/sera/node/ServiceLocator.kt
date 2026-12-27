@@ -13,6 +13,8 @@ import dev.sera.node.service.NodeNotificationManager
 import dev.sera.node.service.NodeRuntimeTracker
 import dev.sera.node.updater.AppSelfUpdater
 import dev.sera.node.updater.UpdateCoordinator
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -58,13 +60,21 @@ object ServiceLocator {
 
     fun httpClient(): OkHttpClient {
         return sharedHttpClient ?: synchronized(lock) {
-            sharedHttpClient ?: OkHttpClient.Builder()
-                .connectTimeout(20, TimeUnit.SECONDS)
-                .readTimeout(60, TimeUnit.SECONDS)
-                .writeTimeout(60, TimeUnit.SECONDS)
-                .retryOnConnectionFailure(true)
-                .build()
-                .also { sharedHttpClient = it }
+            sharedHttpClient ?: run {
+                val dispatcher = Dispatcher().apply {
+                    maxRequests = 64
+                    maxRequestsPerHost = 16
+                }
+                OkHttpClient.Builder()
+                    .dispatcher(dispatcher)
+                    .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+                    .connectTimeout(20, TimeUnit.SECONDS)
+                    .readTimeout(60, TimeUnit.SECONDS)
+                    .writeTimeout(60, TimeUnit.SECONDS)
+                    .retryOnConnectionFailure(true)
+                    .build()
+                    .also { sharedHttpClient = it }
+            }
         }
     }
 

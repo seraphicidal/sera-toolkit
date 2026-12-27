@@ -74,17 +74,6 @@ abstract class YtdlpBaseExtractor(
 
     protected open fun treatsSilentShortVideoAsGif(): Boolean = false
 
-    protected open fun strategies(
-        url: HttpUrl,
-        context: ExtractionExecutionContext,
-    ): List<ExtractionStrategy> = listOf(
-        ExtractionStrategy(
-            id = "ytdlp",
-            label = "the extractor",
-            run = { runExtractor(url, context).media },
-        ),
-    )
-
     open suspend fun resolve(
         url: HttpUrl,
         context: ExtractionExecutionContext,

@@ -18,7 +18,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircleOutline
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DownloadDone
@@ -40,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,7 +69,7 @@ fun DownloadsScreen(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalSeraPalette.current
-    var showClearDialog by remember { mutableStateOf(false) }
+    var showClearDialog by rememberSaveable { mutableStateOf(false) }
 
     val activeTasks = remember(tasks) {
         tasks.filter {
@@ -221,20 +221,29 @@ private fun ActiveDownloadCard(
     onCancel: () -> Unit,
 ) {
     val palette = LocalSeraPalette.current
-    val speed = Formatters.formatSpeed(task.speedBytesPerSecond)
-    val eta = Formatters.formatEta(task.etaSeconds)
     val fileInfo = if (task.currentFile != null && task.totalFiles != null && task.totalFiles > 1) {
         stringResource(R.string.downloads_file_progress, task.currentFile, task.totalFiles)
     } else {
         ""
     }
-    val metaLine = listOfNotNull(
-        task.step.takeIf { it.isNotBlank() },
-        if (!task.indeterminate && task.percent in 1..100) "${task.percent}%" else null,
-        speed.takeIf { it.isNotEmpty() },
-        eta.takeIf { it.isNotEmpty() },
-        fileInfo.takeIf { it.isNotEmpty() },
-    ).joinToString(" · ")
+    val metaLine = remember(
+        task.step,
+        task.indeterminate,
+        task.percent,
+        task.speedBytesPerSecond,
+        task.etaSeconds,
+        fileInfo,
+    ) {
+        val speed = Formatters.formatSpeed(task.speedBytesPerSecond)
+        val eta = Formatters.formatEta(task.etaSeconds)
+        listOfNotNull(
+            task.step.takeIf { it.isNotBlank() },
+            if (!task.indeterminate && task.percent in 1..100) "${task.percent}%" else null,
+            speed.takeIf { it.isNotEmpty() },
+            eta.takeIf { it.isNotEmpty() },
+            fileInfo.takeIf { it.isNotEmpty() },
+        ).joinToString(" · ")
+    }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -246,33 +255,20 @@ private fun ActiveDownloadCard(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = task.title.ifBlank { task.sourceUrl },
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.ink,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (task.providerLabel.isNotBlank()) {
                     Text(
-                        text = task.title.ifBlank { task.sourceUrl },
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = FontWeight.Medium,
-                        color = palette.ink,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (task.providerLabel.isNotBlank()) {
-                        Text(
-                            text = task.providerLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = palette.inkFaint,
-                        )
-                    }
-                }
-                IconButton(onClick = onCancel) {
-                    Icon(
-                        imageVector = Icons.Rounded.Cancel,
-                        contentDescription = stringResource(R.string.action_cancel),
-                        tint = palette.inkMuted,
+                        text = task.providerLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.inkFaint,
                     )
                 }
             }
@@ -408,19 +404,21 @@ private fun HistoryDownloadCard(
     onRemove: () -> Unit,
 ) {
     val palette = LocalSeraPalette.current
-    val sizeText = Formatters.formatBytes(entry.sizeBytes)
-    val timeAgo = HistoryModel.timeAgo(entry.savedAt)
+    val sizeText = remember(entry.sizeBytes) { Formatters.formatBytes(entry.sizeBytes) }
+    val timeAgo = remember(entry.savedAt) { HistoryModel.timeAgo(entry.savedAt) }
     val filesLabel = if (entry.fileCount != null && entry.fileCount > 1) {
         stringResource(R.string.downloads_files_saved, entry.fileCount)
     } else {
         ""
     }
-    val metaParts = listOfNotNull(
-        entry.source.takeIf { it.isNotBlank() },
-        filesLabel.takeIf { it.isNotEmpty() },
-        sizeText.takeIf { it.isNotEmpty() },
-        timeAgo.takeIf { it.isNotEmpty() },
-    ).joinToString(" · ")
+    val metaParts = remember(entry.source, filesLabel, sizeText, timeAgo) {
+        listOfNotNull(
+            entry.source.takeIf { it.isNotBlank() },
+            filesLabel.takeIf { it.isNotEmpty() },
+            sizeText.takeIf { it.isNotEmpty() },
+            timeAgo.takeIf { it.isNotEmpty() },
+        ).joinToString(" · ")
+    }
     val hasLocalFile = !entry.localUri.isNullOrBlank()
 
     Surface(

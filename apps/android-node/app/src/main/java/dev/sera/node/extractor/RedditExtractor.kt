@@ -9,6 +9,10 @@ import dev.sera.node.model.ResolvedMedia
 import dev.sera.node.model.ResolvedPlan
 import dev.sera.node.model.SeraJson
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -18,6 +22,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Base64
+import java.util.concurrent.TimeUnit
 
 const val REDDIT_EMBED_AGENT = "SERA.toolkit (+https://github.com/seraphicidal/sera-toolkit)"
 const val REDDIT_MANIFEST_EXTRACTORS = "generic"
@@ -144,6 +149,12 @@ private data class RedditTokenResponse(
     val expires_in: Long? = null,
 )
 
+private data class CachedToken(
+    val token: String,
+    val credsKey: String,
+    val expiresAtNs: Long,
+)
+
 class RedditExtractor(
     executor: MediaCommandExecutor,
     private val httpFetcher: HttpFetcher,
@@ -153,14 +164,10 @@ class RedditExtractor(
     override val label: String = "Reddit"
     override val hosts: List<String> = REDDIT_HOSTS
 
-    @Volatile
-    private var cachedToken: String? = null
+    private val tokenMutex = Mutex()
 
     @Volatile
-    private var cachedTokenExpiresAtMs: Long = 0L
-
-    @Volatile
-    private var cachedCredsKey: String? = null
+    private var cachedToken: CachedToken? = null
 
     override fun normalize(url: HttpUrl): HttpUrl {
         val host = stripWww(url.host.lowercase())
@@ -258,51 +265,72 @@ class RedditExtractor(
         clientSecret: String,
         userAgent: String,
         context: ExtractionExecutionContext,
+        failedToken: String? = null,
     ): String {
         val credsKey = "$clientId:$clientSecret"
-        val now = System.currentTimeMillis()
-        val existing = cachedToken
-        if (existing != null && cachedCredsKey == credsKey && cachedTokenExpiresAtMs - 60_000L > now) {
-            return existing
+        val marginNs = TimeUnit.SECONDS.toNanos(60L)
+        val nowNs = System.nanoTime()
+        cachedToken?.let { existing ->
+            if (
+                existing.credsKey == credsKey &&
+                existing.token != failedToken &&
+                existing.expiresAtNs - nowNs > marginNs
+            ) {
+                return existing.token
+            }
         }
-        val basic = Base64.getEncoder().encodeToString("$clientId:$clientSecret".toByteArray(Charsets.UTF_8))
-        val endpoint = "https://www.reddit.com/api/v1/access_token".toHttpUrlOrNull()!!
-        val response = httpFetcher.postForm(
-            url = endpoint,
-            formBody = "grant_type=client_credentials",
-            headers = mapOf("authorization" to "Basic $basic"),
-            maxBytes = 1024L * 1024L,
-            allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
-            timeoutMs = 15_000L,
-            userAgent = userAgent,
-            isCancelled = context.isCancelled,
-        )
-        if (response.status == 401 || response.status == 403) {
-            throw seraError(
-                SeraErrorCode.PROVIDER_CONFIGURATION_ERROR,
-                message = "Reddit rejected this server's credentials.",
-                detail = "reddit: token endpoint returned ${response.status}",
+        return tokenMutex.withLock {
+            val lockedNowNs = System.nanoTime()
+            cachedToken?.let { existing ->
+                if (
+                    existing.credsKey == credsKey &&
+                    existing.token != failedToken &&
+                    existing.expiresAtNs - lockedNowNs > marginNs
+                ) {
+                    return@withLock existing.token
+                }
+            }
+            val basic = Base64.getEncoder().encodeToString("$clientId:$clientSecret".toByteArray(Charsets.UTF_8))
+            val endpoint = "https://www.reddit.com/api/v1/access_token".toHttpUrlOrNull()!!
+            val response = httpFetcher.postForm(
+                url = endpoint,
+                formBody = "grant_type=client_credentials",
+                headers = mapOf("authorization" to "Basic $basic"),
+                maxBytes = 1024L * 1024L,
+                allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
+                timeoutMs = 15_000L,
+                userAgent = userAgent,
+                isCancelled = context.isCancelled,
             )
-        }
-        if (response.status >= 400) {
-            throw seraError(
-                SeraErrorCode.PROVIDER_UNAVAILABLE,
-                detail = "reddit: token endpoint returned ${response.status}",
+            if (response.status == 401 || response.status == 403) {
+                throw seraError(
+                    SeraErrorCode.PROVIDER_CONFIGURATION_ERROR,
+                    message = "Reddit rejected this server's credentials.",
+                    detail = "reddit: token endpoint returned ${response.status}",
+                )
+            }
+            if (response.status >= 400) {
+                throw seraError(
+                    SeraErrorCode.PROVIDER_UNAVAILABLE,
+                    detail = "reddit: token endpoint returned ${response.status}",
+                )
+            }
+            val parsed = try {
+                SeraJson.decodeFromString(RedditTokenResponse.serializer(), response.body)
+            } catch (cause: Exception) {
+                if (cause is CancellationException) throw cause
+                throw seraError(SeraErrorCode.PROVIDER_UNAVAILABLE, detail = "reddit: invalid JSON from token endpoint", cause = cause)
+            }
+            val token = parsed.access_token?.takeIf { it.isNotBlank() }
+                ?: throw seraError(SeraErrorCode.PROVIDER_UNAVAILABLE, detail = "reddit: token response had no token")
+            val lifetimeSeconds = (parsed.expires_in ?: 3600L).coerceAtLeast(60L)
+            cachedToken = CachedToken(
+                token = token,
+                credsKey = credsKey,
+                expiresAtNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(lifetimeSeconds),
             )
+            token
         }
-        val parsed = try {
-            SeraJson.decodeFromString(RedditTokenResponse.serializer(), response.body)
-        } catch (cause: Exception) {
-            if (cause is CancellationException) throw cause
-            throw seraError(SeraErrorCode.PROVIDER_UNAVAILABLE, detail = "reddit: invalid JSON from token endpoint", cause = cause)
-        }
-        val token = parsed.access_token?.takeIf { it.isNotBlank() }
-            ?: throw seraError(SeraErrorCode.PROVIDER_UNAVAILABLE, detail = "reddit: token response had no token")
-        val lifetimeSeconds = parsed.expires_in ?: 3600L
-        cachedToken = token
-        cachedCredsKey = credsKey
-        cachedTokenExpiresAtMs = System.currentTimeMillis() + lifetimeSeconds * 1000L
-        return token
     }
 
     private suspend fun fetchRedditPost(
@@ -324,10 +352,17 @@ class RedditExtractor(
                 isCancelled = context.isCancelled,
             )
 
-        var response = callWithToken(getAccessToken(clientId, clientSecret, userAgent, context))
+        val initialToken = getAccessToken(clientId, clientSecret, userAgent, context)
+        var response = callWithToken(initialToken)
         if (response.status == 401) {
-            cachedToken = null
-            response = callWithToken(getAccessToken(clientId, clientSecret, userAgent, context))
+            val refreshedToken = getAccessToken(
+                clientId = clientId,
+                clientSecret = clientSecret,
+                userAgent = userAgent,
+                context = context,
+                failedToken = initialToken,
+            )
+            response = callWithToken(refreshedToken)
         }
         when (response.status) {
             404 -> throw seraError(SeraErrorCode.MEDIA_UNAVAILABLE, detail = "reddit: 404")
@@ -729,34 +764,55 @@ suspend fun readRedditViaEmbed(
         )
     }
 
-    val embedUrl = url.newBuilder()
-        .host("embed.reddit.com")
-        .query(null)
-        .build()
+    val shortId = if (stripWww(url.host.lowercase()) == "redd.it") {
+        redditPostIdFrom(url)
+    } else {
+        null
+    }
+    val embedUrl = if (shortId != null) {
+        "https://embed.reddit.com/comments/$shortId".toHttpUrlOrNull()!!
+    } else {
+        url.newBuilder()
+            .host("embed.reddit.com")
+            .query(null)
+            .build()
+    }
+    val oembedTarget = if (shortId != null) {
+        "https://www.reddit.com/comments/$shortId"
+    } else {
+        url.toString()
+    }
     val oembedUrl = "https://www.reddit.com/oembed".toHttpUrlOrNull()!!
         .newBuilder()
-        .addQueryParameter("url", url.toString())
+        .addQueryParameter("url", oembedTarget)
         .build()
 
-    val htmlResponse = httpFetcher.fetchText(
-        url = embedUrl,
-        maxBytes = 2L * 1024L * 1024L,
-        allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
-        timeoutMs = context.resolveTimeoutMs,
-        userAgent = REDDIT_EMBED_AGENT,
-        isCancelled = context.isCancelled,
-    )
-    val oembed = runCatchingCancellable {
-        val resp = httpFetcher.fetchText(
-            url = oembedUrl,
-            maxBytes = 256L * 1024L,
-            allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
-            timeoutMs = context.resolveTimeoutMs,
-            userAgent = REDDIT_EMBED_AGENT,
-            isCancelled = context.isCancelled,
-        )
-        SeraJson.decodeFromString(RedditOembed.serializer(), resp.body)
-    }.getOrNull()
+    val (htmlResponse, oembed) = coroutineScope {
+        val htmlDeferred = async {
+            httpFetcher.fetchText(
+                url = embedUrl,
+                maxBytes = 2L * 1024L * 1024L,
+                allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
+                timeoutMs = context.resolveTimeoutMs,
+                userAgent = REDDIT_EMBED_AGENT,
+                isCancelled = context.isCancelled,
+            )
+        }
+        val oembedDeferred = async {
+            runCatchingCancellable {
+                val resp = httpFetcher.fetchText(
+                    url = oembedUrl,
+                    maxBytes = 256L * 1024L,
+                    allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
+                    timeoutMs = context.resolveTimeoutMs,
+                    userAgent = REDDIT_EMBED_AGENT,
+                    isCancelled = context.isCancelled,
+                )
+                SeraJson.decodeFromString(RedditOembed.serializer(), resp.body)
+            }.getOrNull()
+        }
+        htmlDeferred.await() to oembedDeferred.await()
+    }
 
     val html = htmlResponse.body
     val screenview = SCREENVIEW_ATTR_REGEX.find(html)?.groupValues?.get(1)?.let { rawAttr ->

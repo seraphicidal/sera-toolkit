@@ -263,5 +263,24 @@ class ConnectivityAndPolicyTest {
 
         assertTrue(NodeServicePolicy.shouldStopOnStickyRestart(serviceEnabled = false))
         assertFalse(NodeServicePolicy.shouldStopOnStickyRestart(serviceEnabled = true))
+
+        assertEquals(
+            4,
+            NodeServicePolicy.uploadConcurrencyFor(
+                NetworkState(isConnected = true, transport = NetworkTransport.WIFI, isMetered = false),
+            ),
+        )
+        assertEquals(
+            3,
+            NodeServicePolicy.uploadConcurrencyFor(
+                NetworkState(isConnected = true, transport = NetworkTransport.CELLULAR, isMetered = true),
+            ),
+        )
+        assertEquals(
+            3,
+            NodeServicePolicy.uploadConcurrencyFor(
+                NetworkState(isConnected = true, transport = NetworkTransport.WIFI, isMetered = true),
+            ),
+        )
     }
 }

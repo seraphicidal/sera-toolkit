@@ -82,6 +82,34 @@ export function extractMediaFireDirectUrl(html: string): string | undefined {
   return regexMatch?.[0];
 }
 
+export function filenameFromContentDisposition(
+  disposition: string | undefined,
+): string | undefined {
+  if (!disposition) return undefined;
+  const starMatch = /filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)/i.exec(disposition);
+  let raw: string | undefined;
+  if (starMatch?.[1]) {
+    const value = starMatch[1].trim().replace(/^"(.*)"$/, '$1');
+    try {
+      raw = decodeURIComponent(value);
+    } catch {
+      raw = value;
+    }
+  } else {
+    const quotedMatch = /filename\s*=\s*"((?:\\.|[^"\\])*)"/i.exec(disposition);
+    if (quotedMatch?.[1] !== undefined) {
+      raw = quotedMatch[1].replace(/\\(.)/g, '$1');
+    } else {
+      const bareMatch = /filename\s*=\s*([^;\s\r\n]+)/i.exec(disposition);
+      if (bareMatch?.[1]) raw = bareMatch[1];
+    }
+  }
+  if (!raw) return undefined;
+  const cleaned = raw.trim().split(/[/\\]/).pop()?.trim();
+  if (!cleaned || cleaned === '.' || cleaned === '..') return undefined;
+  return cleaned;
+}
+
 function filenameFromUrl(rawUrl: string, fallback: string): string {
   try {
     const parsed = new URL(rawUrl);
@@ -313,7 +341,9 @@ export class GoogleDriveProvider implements MediaProvider {
     }
 
     const finalUrl = head.url || downloadTarget.toString();
-    const filename = filenameFromUrl(finalUrl, `gdrive-${fileId}`);
+    const filename =
+      filenameFromContentDisposition(head.contentDisposition) ??
+      filenameFromUrl(finalUrl, `gdrive-${fileId}`);
 
     return buildCloudMedia({
       providerId: this.id,

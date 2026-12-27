@@ -120,6 +120,7 @@ data class FxTweet(
     val text: String? = null,
     val author: FxTweetAuthor? = null,
     val media: FxTweetMediaContainer? = null,
+    val quote: FxTweet? = null,
 )
 
 @Serializable
@@ -360,9 +361,9 @@ class TwitterExtractor(
         url: HttpUrl,
         context: ExtractionExecutionContext,
     ): ResolvedMedia {
-        val id = TWEET_ID_REGEX.find(url.encodedPath)?.groupValues?.get(1)
+        val tweetId = TWEET_ID_REGEX.find(url.encodedPath)?.groupValues?.get(1)
             ?: throw seraError(SeraErrorCode.UNSUPPORTED_SOURCE, detail = "fxtwitter: no tweet id")
-        val endpoint = "https://api.fxtwitter.com/status/$id".toHttpUrlOrNull()!!
+        val endpoint = "https://api.fxtwitter.com/status/$tweetId".toHttpUrlOrNull()!!
         val response = httpFetcher.fetchText(
             url = endpoint,
             maxBytes = 4L * 1024L * 1024L,
@@ -387,32 +388,38 @@ class TwitterExtractor(
             ?: throw seraError(SeraErrorCode.UNSUPPORTED_SOURCE, detail = "fxtwitter: no tweet in response")
 
         val allowPrivate = context.runtimeConfig.allowPrivateAddresses
-        val rawList = tweet.media?.all ?: tweet.media?.photos ?: tweet.media?.videos ?: emptyList()
-        val media = rawList.filter { item ->
-            validateTwitterMediaUrl(item.url, allowPrivate) != null
+        val primaryMedia = usableFxMedia(tweet.media, allowPrivate)
+        val sourceTweet = if (primaryMedia.isNotEmpty()) tweet else (tweet.quote ?: tweet)
+        val media = if (primaryMedia.isNotEmpty()) {
+            primaryMedia
+        } else {
+            usableFxMedia(tweet.quote?.media, allowPrivate)
         }
 
         if (media.isEmpty()) {
             throw seraError(
-                SeraErrorCode.MEDIA_UNAVAILABLE,
+                SeraErrorCode.UNSUPPORTED_SOURCE,
                 message = "That post has no media to download.",
                 detail = "fxtwitter: post contains no media",
             )
         }
 
-        val author = nonEmpty(tweet.author?.name) ?: nonEmpty(tweet.author?.screen_name)
-        val text = nonEmpty(tweet.text)
+        val author = nonEmpty(sourceTweet.author?.name)
+            ?: nonEmpty(sourceTweet.author?.screen_name)
+            ?: nonEmpty(tweet.author?.name)
+            ?: nonEmpty(tweet.author?.screen_name)
+        val text = nonEmpty(sourceTweet.text) ?: nonEmpty(tweet.text)
 
         val items = media
             .take(context.maxItemsPerJob)
             .mapIndexedNotNull { index, entry -> toFxItem(entry, index, allowPrivate) }
 
         if (items.isEmpty()) {
-            throw seraError(SeraErrorCode.MEDIA_UNAVAILABLE, detail = "fxtwitter: no usable attachments")
+            throw seraError(SeraErrorCode.UNSUPPORTED_SOURCE, detail = "fxtwitter: no usable attachments")
         }
 
         return ResolvedMedia(
-            provider = id,
+            provider = this.id,
             providerLabel = label,
             url = url.toString(),
             type = if (items.size > 1) "collection" else "single",
@@ -509,6 +516,17 @@ private fun usableSyndicatedMedia(tweet: SyndicatedTweet?): List<SyndicatedTweet
         val u = nonEmpty(entry.media_url_https)
         u != null && u.startsWith("https://")
     }
+
+private fun usableFxMedia(
+    container: FxTweetMediaContainer?,
+    allowPrivateAddresses: Boolean,
+): List<FxTweetMediaItem> {
+    val rawList = container?.all?.takeIf { it.isNotEmpty() }
+        ?: (container?.photos.orEmpty() + container?.videos.orEmpty())
+    return rawList.filter { item ->
+        validateTwitterMediaUrl(item.url, allowPrivateAddresses) != null
+    }
+}
 
 private fun validateTwitterMediaUrl(raw: String?, allowPrivateAddresses: Boolean): String? {
     if (raw == null || !raw.startsWith("https://")) return null

@@ -1,5 +1,6 @@
 import { lookup as dnsLookup, type LookupAddress } from 'node:dns';
-import type { Readable } from 'node:stream';
+import type { Readable, Transform } from 'node:stream';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import { Agent, buildConnector, request, type Dispatcher } from 'undici';
 import { seraError } from '../errors.js';
 import { isIpLiteral, isPublicAddress } from './ip.js';
@@ -85,6 +86,28 @@ export function header(headers: ResponseHeaders, name: string): string | undefin
   return value;
 }
 
+export function headerJoined(headers: ResponseHeaders, name: string): string | undefined {
+  const value = headers[name.toLowerCase()];
+  if (Array.isArray(value)) {
+    const joined = value
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0)
+      .join(', ');
+    return joined.length > 0 ? joined : undefined;
+  }
+  return value;
+}
+
+const MAX_CONTENT_ENCODINGS = 3;
+
+export function parseContentEncodings(contentEncoding: string | undefined): string[] {
+  if (!contentEncoding) return [];
+  return contentEncoding
+    .split(',')
+    .map((part) => part.trim().toLowerCase())
+    .filter((part) => part.length > 0 && part !== 'identity');
+}
+
 export interface SafeFetchOptions {
   readonly dispatcher: Dispatcher;
   readonly method?: 'GET' | 'HEAD';
@@ -113,9 +136,25 @@ export interface OpenResponse {
   readonly body: Readable;
 }
 
-export function discard(body: Readable): void {
-  body?.on?.('error', () => undefined);
-  body?.destroy?.();
+const DISCARD_DRAIN_LIMIT_BYTES = 8192;
+
+interface DumpableBody {
+  dump?: (options?: { limit?: number; signal?: AbortSignal }) => Promise<void>;
+}
+
+export function discard(body: Readable, options?: { readonly drain?: boolean }): void {
+  if (!body) return;
+  body.on?.('error', () => undefined);
+  if (options?.drain !== false) {
+    const dumpable = body as unknown as DumpableBody;
+    if (typeof dumpable.dump === 'function') {
+      void dumpable.dump({ limit: DISCARD_DRAIN_LIMIT_BYTES }).catch(() => {
+        if (!body.destroyed) body.destroy?.();
+      });
+      return;
+    }
+  }
+  body.destroy?.();
 }
 
 const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
@@ -286,11 +325,49 @@ function hopHeaders(
   return headers;
 }
 
+export function createDecompressors(contentEncoding: string | undefined): Transform[] {
+  const encodings = parseContentEncodings(contentEncoding);
+  if (encodings.length === 0) return [];
+  if (encodings.length > MAX_CONTENT_ENCODINGS) {
+    throw seraError('NETWORK_ERROR', {
+      detail: `too many content-encoding layers (${String(encodings.length)})`,
+    });
+  }
+  const decoders: Transform[] = [];
+  for (const encoding of encodings.reverse()) {
+    if (encoding === 'gzip' || encoding === 'x-gzip') {
+      decoders.push(createGunzip());
+    } else if (encoding === 'deflate') {
+      decoders.push(createInflate());
+    } else if (encoding === 'br') {
+      decoders.push(createBrotliDecompress());
+    } else {
+      for (const decoder of decoders) decoder.destroy();
+      throw seraError('NETWORK_ERROR', {
+        detail: `unsupported content-encoding: ${encoding}`,
+      });
+    }
+  }
+  return decoders;
+}
+
 export async function safeFetch(url: URL, options: SafeFetchOptions): Promise<SafeResponse> {
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
-  const opened = await safeOpen(url, options);
+  const method = options.method ?? 'GET';
+  const hasAcceptEncoding = findHeader(options.headers, 'accept-encoding') !== undefined;
+  const fetchOptions: SafeFetchOptions =
+    method === 'HEAD' || hasAcceptEncoding
+      ? options
+      : {
+          ...options,
+          headers: {
+            ...options.headers,
+            'accept-encoding': 'gzip, deflate, br',
+          },
+        };
+  const opened = await safeOpen(url, fetchOptions);
 
-  if ((options.method ?? 'GET') === 'HEAD') {
+  if (method === 'HEAD') {
     discard(opened.body);
     return {
       status: opened.status,
@@ -300,17 +377,39 @@ export async function safeFetch(url: URL, options: SafeFetchOptions): Promise<Sa
     };
   }
 
+  let decoders: Transform[];
+  try {
+    decoders = createDecompressors(headerJoined(opened.headers, 'content-encoding'));
+  } catch (error) {
+    discard(opened.body, { drain: false });
+    throw error;
+  }
   const declared = Number(header(opened.headers, 'content-length'));
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    discard(opened.body);
+  if (
+    Number.isFinite(declared) &&
+    (decoders.length === 0
+      ? declared > maxBytes
+      : declared > Math.max(maxBytes * 2, maxBytes + 1024))
+  ) {
+    discard(opened.body, { drain: false });
     throw seraError('TOO_LARGE', { detail: `content-length ${declared} > ${maxBytes}` });
+  }
+
+  let stream: Readable = opened.body;
+  const streamsToClean: Readable[] = [opened.body];
+  for (const decoder of decoders) {
+    stream.on('error', (error) => {
+      if (!decoder.destroyed) decoder.destroy(error);
+    });
+    stream = stream.pipe(decoder);
+    streamsToClean.push(decoder);
   }
 
   let body: Buffer;
   try {
-    body = await readCapped(opened.body, maxBytes);
+    body = await readCapped(stream, maxBytes);
   } catch (cause) {
-    discard(opened.body);
+    for (const s of streamsToClean) discard(s);
     if (cause instanceof Error && cause.name === 'SeraError') throw cause;
     if (options.signal?.aborted) throw seraError('CANCELLED', { cause });
     if (cause instanceof Error && (cause.name === 'TimeoutError' || cause.name === 'AbortError')) {
@@ -328,7 +427,7 @@ async function readCapped(stream: Readable, maxBytes: number): Promise<Buffer> {
     const buffer = chunk as Buffer;
     total += buffer.length;
     if (total > maxBytes) {
-      discard(stream);
+      discard(stream, { drain: false });
       throw seraError('TOO_LARGE', { detail: `body exceeded ${maxBytes} bytes` });
     }
     chunks.push(buffer);

@@ -2,8 +2,10 @@ package dev.sera.node.extractor
 
 import dev.sera.node.model.SeraJson
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
@@ -188,6 +190,43 @@ data class ParsedYtdlpOutput(
     val rawJson: String?,
 )
 
+internal const val RAW_INFO_JSON_COMPACT_THRESHOLD_CHARS = 1024 * 1024
+internal const val RAW_INFO_JSON_MAX_CHARS = 4 * 1024 * 1024
+private val BLOAT_INFO_KEYS = setOf("thumbnails", "heatmap", "chapters", "description", "comments")
+
+private fun stripBloatKeys(obj: JsonObject): JsonObject {
+    val filtered = LinkedHashMap<String, JsonElement>(obj.size)
+    for ((key, value) in obj) {
+        if (key in BLOAT_INFO_KEYS) continue
+        if (key == "entries" && value is JsonArray) {
+            filtered[key] = JsonArray(
+                value.map { entry ->
+                    if (entry is JsonObject) stripBloatKeys(entry) else entry
+                },
+            )
+        } else {
+            filtered[key] = value
+        }
+    }
+    return JsonObject(filtered)
+}
+
+internal fun compactRawInfoJson(stdout: String): String? {
+    if (stdout.length <= RAW_INFO_JSON_COMPACT_THRESHOLD_CHARS) return stdout
+    if (stdout.length > RAW_INFO_JSON_MAX_CHARS * 2) return null
+    val compacted = runCatching {
+        val element = SeraJson.parseToJsonElement(stdout)
+        val obj = element as? JsonObject ?: return@runCatching null
+        val stripped = stripBloatKeys(obj)
+        SeraJson.encodeToString(JsonObject.serializer(), stripped)
+    }.getOrNull()
+    val candidate = when {
+        compacted != null && compacted.length < stdout.length -> compacted
+        else -> stdout
+    }
+    return candidate.takeIf { it.length <= RAW_INFO_JSON_MAX_CHARS }
+}
+
 fun parseYtdlpInfo(stdout: String): ParsedYtdlpOutput {
     val parsed = try {
         SeraJson.decodeFromString(YtdlpInfo.serializer(), stdout)
@@ -199,6 +238,6 @@ fun parseYtdlpInfo(stdout: String): ParsedYtdlpOutput {
         )
     }
     assertNotDrmProtected(parsed)
-    val raw = if (stdout.length <= 1024 * 1024) stdout else null
+    val raw = compactRawInfoJson(stdout)
     return ParsedYtdlpOutput(info = parsed, rawJson = raw)
 }

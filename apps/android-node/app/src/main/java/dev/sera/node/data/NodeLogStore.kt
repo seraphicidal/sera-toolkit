@@ -1,11 +1,19 @@
 package dev.sera.node.data
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 enum class LogLevel(val label: String) {
@@ -32,9 +40,60 @@ class NodeLogStore(
     private val lock = Any()
     private val buffer = ArrayDeque<LogEntry>(maxEntries)
     private val _entries = MutableStateFlow<List<LogEntry>>(emptyList())
-    val entries: StateFlow<List<LogEntry>> = _entries.asStateFlow()
+    private val publishScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val publishSignal = Channel<Unit>(Channel.CONFLATED)
+    private val emitterStarted = AtomicBoolean(false)
+    private var dirty = false
+    internal val snapshotAllocations = AtomicLong(0L)
+
+    @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
+    val entries: StateFlow<List<LogEntry>> = object : StateFlow<List<LogEntry>> {
+        override val value: List<LogEntry>
+            get() = synchronized(lock) { publishLocked() }
+
+        override val replayCache: List<List<LogEntry>>
+            get() = listOf(value)
+
+        override suspend fun collect(collector: FlowCollector<List<LogEntry>>): Nothing {
+            synchronized(lock) { publishLocked() }
+            _entries.collect { current ->
+                val refreshed = synchronized(lock) {
+                    if (dirty) publishLocked() else null
+                }
+                if (refreshed != null && refreshed !== current) {
+                    return@collect
+                }
+                collector.emit(current)
+            }
+        }
+    }
 
     private val timeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
+
+    private fun publishLocked(): List<LogEntry> {
+        if (!dirty) return _entries.value
+        val snapshot = ArrayList(buffer)
+        snapshotAllocations.incrementAndGet()
+        _entries.value = snapshot
+        dirty = false
+        return snapshot
+    }
+
+    private fun scheduleCoalescedPublish() {
+        if (emitterStarted.compareAndSet(false, true)) {
+            publishScope.launch {
+                for (ignored in publishSignal) {
+                    delay(PUBLISH_COALESCE_MS)
+                    synchronized(lock) {
+                        if (_entries.subscriptionCount.value > 0) {
+                            publishLocked()
+                        }
+                    }
+                }
+            }
+        }
+        publishSignal.trySend(Unit)
+    }
 
     fun append(level: LogLevel, tag: String, message: String) {
         val now = System.currentTimeMillis()
@@ -54,14 +113,18 @@ class NodeLogStore(
             tag = tag.take(32),
             message = boundedMessage,
         )
-        val snapshot = synchronized(lock) {
+        val hasSubscribers: Boolean
+        synchronized(lock) {
             while (buffer.size >= maxEntries) {
                 buffer.removeFirst()
             }
             buffer.addLast(entry)
-            ArrayList(buffer)
+            dirty = true
+            hasSubscribers = _entries.subscriptionCount.value > 0
         }
-        _entries.value = snapshot
+        if (hasSubscribers) {
+            scheduleCoalescedPublish()
+        }
     }
 
     fun debug(tag: String, message: String) = append(LogLevel.DEBUG, tag, message)
@@ -75,23 +138,24 @@ class NodeLogStore(
     fun clear() {
         synchronized(lock) {
             buffer.clear()
+            dirty = false
+            _entries.value = emptyList()
         }
-        _entries.value = emptyList()
     }
 
     fun clearAndSnapshot(): List<LogEntry> {
-        val previous = synchronized(lock) {
+        return synchronized(lock) {
             val copy = ArrayList(buffer)
             buffer.clear()
+            dirty = false
+            _entries.value = emptyList()
             copy
         }
-        _entries.value = emptyList()
-        return previous
     }
 
     fun restore(entries: List<LogEntry>) {
         if (entries.isEmpty()) return
-        val snapshot = synchronized(lock) {
+        synchronized(lock) {
             val merged = LinkedHashMap<Long, LogEntry>(entries.size + buffer.size)
             for (item in entries) {
                 merged[item.id] = item
@@ -109,13 +173,15 @@ class NodeLogStore(
             buffer.addAll(trimmed)
             val maxId = trimmed.maxOfOrNull { it.id } ?: 0L
             nextId.updateAndGet { current -> maxOf(current, maxId + 1L) }
-            ArrayList(buffer)
+            dirty = true
+            if (_entries.subscriptionCount.value > 0) {
+                publishLocked()
+            }
         }
-        _entries.value = snapshot
     }
 
     fun exportText(): String {
-        val current = _entries.value
+        val current = entries.value
         val sb = StringBuilder(current.size * 80)
         for (index in current.indices) {
             val entry = current[index]
@@ -126,5 +192,9 @@ class NodeLogStore(
                 .append(entry.message)
         }
         return sb.toString()
+    }
+
+    companion object {
+        private const val PUBLISH_COALESCE_MS = 100L
     }
 }

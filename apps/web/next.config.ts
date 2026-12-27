@@ -7,6 +7,7 @@ const csp = buildCspHeader({ isDev: process.env.NODE_ENV === 'development' });
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
+  compress: process.env.SERA_WEB_COMPRESS !== 'false',
   output: 'standalone',
   experimental: {
     isrFlushToDisk: false,

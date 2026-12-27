@@ -33,7 +33,7 @@ const media: ResolvedMedia = {
 
 let app: FastifyInstance;
 let base: string;
-let behaviour: 'resolve' | 'job' | 'fail' | 'slow' = 'resolve';
+let behaviour: 'resolve' | 'job' | 'fail' | 'slow' | 'stalled' = 'resolve';
 let nodes: unknown[] = [];
 const seen: { method: string; path: string; body?: unknown }[] = [];
 
@@ -56,17 +56,30 @@ beforeAll(async () => {
   app.post('/internal/extraction/dispatch', (request) => {
     seen[seen.length - 1]!.body = request.body;
     polls = 0;
-    return { taskId: 'task-1' };
+    return { taskId: 'task-1', nodeTaskId: 'node-task-1' };
   });
 
   app.get('/internal/extraction/dispatch/:taskId', () => {
     polls += 1;
+    if (behaviour === 'stalled') {
+      return {
+        state: 'pending',
+        nodeTaskId: 'node-task-1',
+        claimedBy: 'node-a',
+        progress: { percent: 10, step: 'Working' },
+      };
+    }
     if (behaviour === 'slow' && polls < 3) {
-      return { state: 'pending', progress: { percent: polls * 25, step: 'Downloading' } };
+      return {
+        state: 'pending',
+        nodeTaskId: 'node-task-1',
+        progress: { percent: polls * 25, step: 'Downloading' },
+      };
     }
     if (behaviour === 'fail') {
       return {
         state: 'failed',
+        nodeTaskId: 'node-task-1',
         error: {
           code: 'PRIVATE_CONTENT',
           message: 'That post is private.',
@@ -77,11 +90,14 @@ beforeAll(async () => {
     if (behaviour === 'job') {
       return {
         state: 'done',
+        nodeTaskId: 'node-task-1',
         files: [{ name: 'clip.mp4', mimeType: 'video/mp4', path: '/data/remote-1/clip.mp4' }],
       };
     }
-    return { state: 'done', media };
+    return { state: 'done', nodeTaskId: 'node-task-1', media };
   });
+
+  app.post('/internal/extraction/dispatch/:taskId/ack', () => ({ acknowledged: true }));
 
   app.delete('/internal/extraction/dispatch/:taskId', () => ({ cancelled: true }));
 
@@ -280,6 +296,81 @@ describe('a worker reaching the node through the API', () => {
       expect(client.hasHealthyNode('residential')).toBe(true);
       expect(client.availableProviders('residential')).toEqual(['*']);
     } finally {
+      client.close();
+    }
+  });
+
+  it('reports nodeTaskId to onTaskId and acknowledges completed dispatches', async () => {
+    behaviour = 'job';
+    seen.length = 0;
+    const client = clientFor();
+    const taskIds: string[] = [];
+    const dispatchIds: string[] = [];
+    try {
+      const files = await client.dispatchJob(
+        {
+          kind: 'job',
+          url: 'https://www.youtube.com/watch?v=x',
+          providerId: 'youtube',
+          planKeys: ['video/mp4/1080p'],
+        },
+        {
+          onTaskId: (id) => taskIds.push(id),
+          onDispatchId: (id) => dispatchIds.push(id),
+        },
+      );
+      expect(files).toHaveLength(1);
+      expect(taskIds).toEqual(['node-task-1']);
+      expect(dispatchIds).toEqual(['task-1']);
+      expect(seen.some((entry) => entry.path === '/internal/extraction/dispatch/task-1/ack')).toBe(
+        false,
+      );
+
+      await client.acknowledgeDispatch(dispatchIds[0]!);
+      expect(
+        seen.some(
+          (entry) =>
+            entry.method === 'POST' && entry.path === '/internal/extraction/dispatch/task-1/ack',
+        ),
+      ).toBe(true);
+    } finally {
+      client.close();
+    }
+  });
+
+  it('continues immediately without sleeping when progress changes in under 200ms', async () => {
+    behaviour = 'slow';
+    const client = new RemoteOverHttp(base, TOKEN, silentLogger(), 0, 2_000);
+    const percents: number[] = [];
+    const startedAt = Date.now();
+    try {
+      await client.dispatch(
+        { kind: 'resolve', url: 'https://www.youtube.com/watch?v=x', providerId: 'youtube' },
+        { onProgress: (progress) => percents.push(progress.percent) },
+      );
+      expect(percents).toEqual([25, 50]);
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+    } finally {
+      client.close();
+    }
+  });
+
+  it('aborts immediately during fallback sleep when state is unchanged', async () => {
+    behaviour = 'stalled';
+    const client = new RemoteOverHttp(base, TOKEN, silentLogger(), 0, 5_000);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 80);
+    const startedAt = Date.now();
+    try {
+      await expect(
+        client.dispatch(
+          { kind: 'resolve', url: 'https://www.youtube.com/watch?v=x', providerId: 'youtube' },
+          { signal: controller.signal },
+        ),
+      ).rejects.toMatchObject({ code: 'CANCELLED' });
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+    } finally {
+      clearTimeout(timer);
       client.close();
     }
   });

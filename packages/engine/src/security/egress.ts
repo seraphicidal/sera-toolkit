@@ -24,6 +24,15 @@ export interface EgressGuardOptions {
   readonly allowNonStandardPorts?: boolean;
   readonly upstreamProxy?: string;
   readonly connectTimeoutMs?: number;
+  readonly dnsCacheTtlMs?: number;
+}
+
+const DNS_CACHE_TTL_MS = 30_000;
+const DNS_CACHE_MAX_ENTRIES = 512;
+
+interface DnsCacheEntry {
+  readonly addresses: readonly LookupAddress[];
+  readonly expiresAt: number;
 }
 
 const HOP_BY_HOP = new Set([
@@ -49,10 +58,12 @@ export class EgressGuard {
   private readonly allowNonStandardPorts: boolean;
   private readonly defaultUpstreamProxy: string | undefined;
   private readonly connectTimeoutMs: number;
+  private readonly dnsCacheTtlMs: number;
 
   private readonly servers = new Map<string, Server>();
   private readonly listening = new Map<string, Promise<string>>();
   private readonly sockets = new Set<Duplex>();
+  private readonly dnsCache = new Map<string, DnsCacheEntry>();
 
   constructor(options: EgressGuardOptions = {}) {
     this.resolveName = options.resolve ?? defaultResolve;
@@ -65,6 +76,7 @@ export class EgressGuard {
       (Boolean(options.allowPrivateAddresses) || options.isAllowedAddress !== undefined);
     this.defaultUpstreamProxy = options.upstreamProxy;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 10_000;
+    this.dnsCacheTtlMs = options.dnsCacheTtlMs ?? DNS_CACHE_TTL_MS;
   }
 
   private isAllowedPort(port: number): boolean {
@@ -79,33 +91,65 @@ export class EgressGuard {
   }
 
   async addressesFor(hostname: string): Promise<readonly LookupAddress[]> {
-    const bare =
-      hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+    const bare = unbracket(hostname);
+
+    if (isIpLiteral(bare)) {
+      const addresses: readonly LookupAddress[] = [{ address: bare, family: isIPv6(bare) ? 6 : 4 }];
+      if (!this.isAllowedAddress(bare)) {
+        throw seraError('BLOCKED_ADDRESS', { detail: `egress: ${bare} is not a public address` });
+      }
+      return addresses;
+    }
+
+    const cacheKey = bare.toLowerCase().replace(/\.+$/, '');
+    if (this.dnsCacheTtlMs > 0) {
+      const cached = this.dnsCache.get(cacheKey);
+      if (cached) {
+        if (
+          cached.expiresAt > Date.now() &&
+          cached.addresses.length > 0 &&
+          cached.addresses.every((a) => this.isAllowedAddress(a.address))
+        ) {
+          this.dnsCache.delete(cacheKey);
+          this.dnsCache.set(cacheKey, cached);
+          return cached.addresses;
+        }
+        this.dnsCache.delete(cacheKey);
+      }
+    }
 
     let addresses: readonly LookupAddress[];
-    if (isIpLiteral(bare)) {
-      addresses = [{ address: bare, family: isIPv6(bare) ? 6 : 4 }];
-    } else {
-      try {
-        addresses = await this.resolveName(bare);
-      } catch (cause) {
-        const code = (cause as NodeJS.ErrnoException).code;
-        if (code === 'ENOTFOUND' || code === 'ENODATA') {
-          throw seraError('INVALID_URL', {
-            message: "We couldn't find that site.",
-            hint: 'Check the address and try again.',
-            detail: `egress: ${code} for ${bare}`,
-            cause,
-          });
-        }
-        throw seraError('NETWORK_ERROR', { detail: `egress: lookup failed for ${bare}`, cause });
+    try {
+      addresses = await this.resolveName(bare);
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException).code;
+      if (code === 'ENOTFOUND' || code === 'ENODATA') {
+        throw seraError('INVALID_URL', {
+          message: "We couldn't find that site.",
+          hint: 'Check the address and try again.',
+          detail: `egress: ${code} for ${bare}`,
+          cause,
+        });
       }
+      throw seraError('NETWORK_ERROR', { detail: `egress: lookup failed for ${bare}`, cause });
     }
 
     if (!addresses.length || addresses.some((a) => !this.isAllowedAddress(a.address))) {
       throw seraError('BLOCKED_ADDRESS', { detail: `egress: ${bare} is not a public address` });
     }
-    return addresses;
+
+    const ordered = orderIpv4First(addresses);
+    if (this.dnsCacheTtlMs > 0) {
+      if (this.dnsCache.size >= DNS_CACHE_MAX_ENTRIES) {
+        const oldest = this.dnsCache.keys().next().value;
+        if (oldest !== undefined) this.dnsCache.delete(oldest);
+      }
+      this.dnsCache.set(cacheKey, {
+        addresses: ordered,
+        expiresAt: Date.now() + this.dnsCacheTtlMs,
+      });
+    }
+    return ordered;
   }
 
   async assertPublicDestination(url: string | URL): Promise<void> {
@@ -136,6 +180,7 @@ export class EgressGuard {
     const servers = [...this.servers.values()];
     this.servers.clear();
     this.listening.clear();
+    this.dnsCache.clear();
     for (const socket of this.sockets) socket.destroy();
     this.sockets.clear();
     await Promise.all(
@@ -247,6 +292,8 @@ export class EgressGuard {
           established = true;
           handedOff = true;
           upstream.setTimeout(0);
+          enableNoDelay(upstream);
+          enableNoDelay(client);
           client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
           if (head.length) upstream.write(head);
           upstream.pipe(client);
@@ -262,9 +309,16 @@ export class EgressGuard {
           else refuse(client, 502, 'Bad Gateway');
         });
         client.once('close', onClientClose);
-        upstream.once('close', () => {
+        upstream.once('close', (hadError: boolean) => {
           cleanupClientClose();
-          if (handedOff || index + 1 >= addresses.length) client.destroy();
+          if (established) {
+            if (hadError) client.destroy();
+            else if (!client.destroyed) client.end();
+          } else if (handedOff || index + 1 >= addresses.length) {
+            if (!client.writableEnded) {
+              refuse(client, 502, 'Bad Gateway');
+            }
+          }
         });
       };
       connectNext(0);
@@ -304,7 +358,14 @@ export class EgressGuard {
       established ? client.destroy() : refuse(client, 502, 'Bad Gateway'),
     );
     client.once('close', () => upstream.destroy());
-    upstream.once('close', () => client.destroy());
+    upstream.once('close', (hadError: boolean) => {
+      if (established) {
+        if (hadError) client.destroy();
+        else if (!client.destroyed) client.end();
+      } else {
+        refuse(client, 502, 'Bad Gateway');
+      }
+    });
 
     const pinnedAddress = addresses.find((a) => a.family === 4) ?? addresses[0]!;
     const connectEvent = proxyUrl.protocol === 'https:' ? 'secureConnect' : 'connect';
@@ -342,6 +403,8 @@ export class EgressGuard {
         if (statusCode >= 200 && statusCode < 300) {
           established = true;
           upstream.setTimeout(0);
+          enableNoDelay(upstream);
+          enableNoDelay(client);
           client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
           const remaining = buffer.subarray(headerEnd + 4);
           if (remaining.length) client.write(remaining);
@@ -365,6 +428,7 @@ export class EgressGuard {
     upstream.once('timeout', () => upstream.destroy(new Error('connect timeout')));
     upstream.once('socket', (socket: Socket) => {
       this.track(socket);
+      socket.setNoDelay(true);
       socket.once('connect', () => upstream.setTimeout(0));
     });
     upstream.once('response', (response: IncomingMessage) => {
@@ -516,7 +580,7 @@ function forwardable(headers: IncomingHttpHeaders): Record<string, string | stri
 }
 
 function refuse(client: Duplex, status: number, reason: string): void {
-  if (client.destroyed) return;
+  if (client.destroyed || client.writableEnded) return;
   client.end(
     `HTTP/1.1 ${String(status)} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
   );
@@ -524,6 +588,23 @@ function refuse(client: Duplex, status: number, reason: string): void {
 
 function unbracket(host: string): string {
   return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+}
+
+function orderIpv4First(addresses: readonly LookupAddress[]): LookupAddress[] {
+  const ipv4: LookupAddress[] = [];
+  const other: LookupAddress[] = [];
+  for (const entry of addresses) {
+    if (entry.family === 4) ipv4.push(entry);
+    else other.push(entry);
+  }
+  return [...ipv4, ...other];
+}
+
+function enableNoDelay(stream: Duplex): void {
+  const maybeSocket = stream as { setNoDelay?: (noDelay?: boolean) => unknown };
+  if (typeof maybeSocket.setNoDelay === 'function') {
+    maybeSocket.setNoDelay(true);
+  }
 }
 
 function formatAuthorityHost(host: string): string {

@@ -29,7 +29,10 @@ export class YouTubeProvider extends YtdlpProvider {
     }
 
     const segments = out.pathname.split('/').filter(Boolean);
-    if (segments.length >= 2 && ['shorts', 'live', 'embed', 'v'].includes(segments[0]!)) {
+    if (
+      segments.length >= 2 &&
+      ['shorts', 'live', 'embed', 'v'].includes(segments[0]!.toLowerCase())
+    ) {
       return this.watchUrl(segments[1]!, out);
     }
 
