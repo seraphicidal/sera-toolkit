@@ -51,6 +51,8 @@ export function ImportClient() {
     setSavedRequest(request);
     setError(undefined);
     setPhase('waiting');
+    void import('./downloader').catch(() => undefined);
+    void import('./item-picker').catch(() => undefined);
 
     importMedia(request, controller.signal)
       .then((resolved) => {

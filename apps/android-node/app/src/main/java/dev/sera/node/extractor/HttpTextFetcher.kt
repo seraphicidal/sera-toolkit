@@ -48,28 +48,43 @@ class OkHttpFetcher(
     private val dnsResolver: Dns = Dns.SYSTEM,
 ) : HttpFetcher {
 
-    private fun buildClient(allowPrivateAddresses: Boolean, timeoutMs: Long): OkHttpClient {
-        val guardedDns = object : Dns {
-            override fun lookup(hostname: String): List<InetAddress> {
-                val cleanHost = hostname.lowercase().trim().trimEnd('.')
-                if (!allowPrivateAddresses && isBlockedLocalHostname(cleanHost)) {
-                    throw BlockedAddressIoException("blocked local host $cleanHost")
-                }
-                val resolved = dnsResolver.lookup(hostname)
-                if (!allowPrivateAddresses) {
-                    if (resolved.isEmpty() || resolved.any { !isPublicInetAddress(it) }) {
-                        throw BlockedAddressIoException("non-public dns resolution for $cleanHost")
-                    }
-                }
-                return resolved
+    private val publicGuardedDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val cleanHost = hostname.lowercase().trim().trimEnd('.')
+            if (isBlockedLocalHostname(cleanHost)) {
+                throw BlockedAddressIoException("blocked local host $cleanHost")
             }
+            val resolved = dnsResolver.lookup(hostname)
+            if (resolved.isEmpty() || resolved.any { !isPublicInetAddress(it) }) {
+                throw BlockedAddressIoException("non-public dns resolution for $cleanHost")
+            }
+            return resolved
         }
-        return baseClient.newBuilder()
-            .dns(guardedDns)
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .callTimeout(timeoutMs.coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
-            .build()
+    }
+
+    private val publicClient: OkHttpClient = baseClient.newBuilder()
+        .dns(publicGuardedDns)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .callTimeout(0L, TimeUnit.MILLISECONDS)
+        .build()
+
+    private val privateAllowedClient: OkHttpClient = baseClient.newBuilder()
+        .dns(dnsResolver)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .callTimeout(0L, TimeUnit.MILLISECONDS)
+        .build()
+
+    private fun newTimedCall(
+        allowPrivateAddresses: Boolean,
+        request: Request,
+        timeoutMs: Long,
+    ): Call {
+        val client = if (allowPrivateAddresses) privateAllowedClient else publicClient
+        return client.newCall(request).apply {
+            timeout().timeout(timeoutMs.coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
+        }
     }
 
     override suspend fun fetchText(
@@ -202,11 +217,10 @@ class OkHttpFetcher(
         isCancelled: () -> Boolean,
     ): HttpTextResponse = withContext(Dispatchers.IO) {
         validateDestination(url, allowPrivateAddresses)
-        val client = buildClient(allowPrivateAddresses, timeoutMs)
         val reqBuilder = Request.Builder().url(url).get()
         reqBuilder.header("User-Agent", userAgent)
         for ((k, v) in headers) reqBuilder.header(k, v)
-        val call = client.newCall(reqBuilder.build())
+        val call = newTimedCall(allowPrivateAddresses, reqBuilder.build(), timeoutMs)
         val response = executeCall(call, isCancelled)
         try {
             withImmediateCancelHook(
@@ -239,12 +253,11 @@ class OkHttpFetcher(
         isCancelled: () -> Boolean,
     ): HttpTextResponse = withContext(Dispatchers.IO) {
         validateDestination(url, allowPrivateAddresses)
-        val client = buildClient(allowPrivateAddresses, timeoutMs)
         val body = formBody.toRequestBody("application/x-www-form-urlencoded".toMediaType())
         val reqBuilder = Request.Builder().url(url).post(body)
         reqBuilder.header("User-Agent", userAgent)
         for ((k, v) in headers) reqBuilder.header(k, v)
-        val call = client.newCall(reqBuilder.build())
+        val call = newTimedCall(allowPrivateAddresses, reqBuilder.build(), timeoutMs)
         val response = executeCall(call, isCancelled)
         try {
             withImmediateCancelHook(
@@ -348,7 +361,7 @@ class OkHttpFetcher(
                     val startedAtNs = System.nanoTime()
                     var lastReportNs = startedAtNs
                     var hasReported = false
-                    val buffer = ByteArray(64 * 1024)
+                    val buffer = ByteArray(256 * 1024)
 
                     body.byteStream().use { input ->
                         FileOutputStream(destination).use { output ->
@@ -452,8 +465,6 @@ class OkHttpFetcher(
         isCancelled: () -> Boolean,
         method: String = "GET",
     ): OpenedHttp {
-        val client = buildClient(allowPrivateAddresses, timeoutMs)
-
         val initialOrigin = originOf(initialUrl)
         val jar = parseCookieJar(headers.entries.firstOrNull { it.key.equals("cookie", ignoreCase = true) }?.value)
         var current = initialUrl
@@ -500,7 +511,7 @@ class OkHttpFetcher(
                 reqBuilder.header("cookie", jar.entries.joinToString("; ") { "${it.key}=${it.value}" })
             }
 
-            val call = client.newCall(reqBuilder.build())
+            val call = newTimedCall(allowPrivateAddresses, reqBuilder.build(), timeoutMs)
             val response = executeCall(call, isCancelled)
 
             if (response.code in REDIRECT_STATUS_CODES) {

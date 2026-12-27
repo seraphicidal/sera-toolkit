@@ -170,7 +170,7 @@ export class JobRunner {
 
     const workspace = await workspaces.create(spec.jobId);
     const totalFiles = matched.length;
-    const produced: { path: string; name: string }[] = [];
+    const produced: { path: string; name: string; probedValid?: boolean }[] = [];
     const taken = new Set<string>();
     const delivered: { requested: string; actual: string }[] = [];
 
@@ -343,6 +343,7 @@ export class JobRunner {
             readonly item: ResolvedItem;
             readonly plan: DownloadPlan;
             readonly subtitlePath?: string;
+            readonly probedValid?: boolean;
           };
 
       const results = new Array<ItemResult>(totalFiles);
@@ -355,21 +356,42 @@ export class JobRunner {
             Boolean(spec.subtitles && !spec.subtitles.only && spec.subtitles.format !== 'embed')));
       const itemProgressCap = willPackageZip ? 90 : 99;
 
+      let rawInfoJson = isResolvedFresh ? spec.rawInfoJson : undefined;
+      let rawInfoUrl = isResolvedFresh ? spec.rawInfoUrl : undefined;
+      if (!rawInfoJson && !spec.imported) {
+        const cacheLookup = resolver as Partial<{
+          getCached: (
+            providerId: string,
+            url: string,
+          ) => { readonly rawInfoJson?: string; readonly rawInfoUrl?: string } | undefined;
+        }>;
+        const cached =
+          cacheLookup.getCached?.(spec.provider, resolved.url) ??
+          (resolved.url !== spec.url
+            ? cacheLookup.getCached?.(spec.provider, spec.url)
+            : undefined);
+        if (cached?.rawInfoJson) {
+          rawInfoJson = cached.rawInfoJson;
+          rawInfoUrl = cached.rawInfoUrl;
+        }
+      }
+
       let sharedInfoJsonPath: string | undefined;
-      let sharedInfoJsonUrl: string | undefined = spec.rawInfoUrl;
-      if (isResolvedFresh && spec.rawInfoJson) {
+      let sharedInfoJsonUrl: string | undefined = rawInfoUrl;
+      if (rawInfoJson) {
         if (sharedInfoJsonUrl === undefined) {
           try {
-            const parsed = JSON.parse(spec.rawInfoJson) as { webpage_url?: unknown };
+            const parsed = JSON.parse(rawInfoJson) as { webpage_url?: unknown };
             if (typeof parsed.webpage_url === 'string' && parsed.webpage_url.trim()) {
               sharedInfoJsonUrl = parsed.webpage_url.trim();
             }
           } catch {}
         }
         sharedInfoJsonPath = join(workspace.scratchDir, 'info.json');
-        await writeFile(sharedInfoJsonPath, spec.rawInfoJson, 'utf8');
+        await writeFile(sharedInfoJsonPath, rawInfoJson, 'utf8');
       }
 
+      const verifiedPaths = new Set<string>();
       const concurrency = Math.max(1, Math.min(config.itemConcurrency, totalFiles));
       const itemAbort = new AbortController();
       const onAbort = () => itemAbort.abort();
@@ -426,6 +448,8 @@ export class JobRunner {
             workspace,
             index,
             subtitles: spec.subtitles,
+            ...(sharedInfoJsonPath ? { loadInfoJsonPath: sharedInfoJsonPath } : {}),
+            ...(sharedInfoJsonUrl !== undefined ? { rawInfoUrl: sharedInfoJsonUrl } : {}),
             signal: itemSignal,
           });
           await budget.recordFile(index, path);
@@ -434,79 +458,119 @@ export class JobRunner {
           return { kind: 'subtitles', index, path, item, plan };
         }
 
-        const { path: downloaded, plan: used } = await this.fetchWithFallback({
-          workspace,
-          resolved,
-          item,
-          plan,
-          index,
-          report: itemReport,
-          fileProgress,
-          budget,
-          ...(sharedInfoJsonPath ? { loadInfoJsonPath: sharedInfoJsonPath } : {}),
-          ...(sharedInfoJsonUrl !== undefined ? { rawInfoUrl: sharedInfoJsonUrl } : {}),
-          ...(spec.imported ? { imported: true } : {}),
-          ...(spec.trim ? { trim: spec.trim } : {}),
-          ...(spec.subtitles?.format === 'embed' ? { embedSubtitles: spec.subtitles } : {}),
-          signal: itemSignal,
-        });
-        let itemBytes = await budget.recordFile(index, downloaded);
-
-        const converted = used.convert
-          ? await this.convertOne({
-              input: downloaded,
-              spec: used.convert,
+        const coverDir = join(workspace.scratchDir, `cover-${index}`);
+        const shouldPrefetchCover =
+          plan.kind === 'audio' && !spec.imported && TAGGABLE_AUDIO.has(plan.container);
+        const coverPromise = shouldPrefetchCover
+          ? this.prepareCover({
+              resolved,
+              item,
               workspace,
               index,
-              report: itemReport,
-              fileProgress,
-              budget,
-              ...(item.duration !== undefined ? { durationSeconds: item.duration } : {}),
               signal: itemSignal,
-            })
-          : downloaded;
-        if (used.convert) {
-          itemBytes = await budget.recordFile(index, converted);
-        }
+            }).catch(() => undefined)
+          : undefined;
 
-        const finished =
-          used.kind === 'audio'
-            ? await this.tagOne({
-                input: converted,
-                resolved,
-                item,
-                workspace,
-                index,
-                ...(spec.imported ? { imported: true } : {}),
-                signal: itemSignal,
-              })
-            : converted;
-        if (used.kind === 'audio') {
-          itemBytes = await budget.recordFile(index, finished);
-        }
-
-        let subtitlePath: string | undefined;
-        if (spec.subtitles && spec.subtitles.format !== 'embed') {
-          itemReport({
-            state: 'downloading',
-            step: 'Downloading subtitles',
-            progress: fileProgress(0.99),
-          });
-          subtitlePath = await this.fetchSubtitles({
+        try {
+          const { path: downloaded, plan: used } = await this.fetchWithFallback({
+            workspace,
             resolved,
             item,
-            plan: used,
-            workspace,
+            plan,
             index,
-            subtitles: spec.subtitles,
+            report: itemReport,
+            fileProgress,
+            budget,
+            verifiedPaths,
+            ...(sharedInfoJsonPath ? { loadInfoJsonPath: sharedInfoJsonPath } : {}),
+            ...(sharedInfoJsonUrl !== undefined ? { rawInfoUrl: sharedInfoJsonUrl } : {}),
+            ...(spec.imported ? { imported: true } : {}),
+            ...(spec.trim ? { trim: spec.trim } : {}),
+            ...(spec.subtitles?.format === 'embed' ? { embedSubtitles: spec.subtitles } : {}),
             signal: itemSignal,
           });
-          await budget.recordFile(index, subtitlePath, itemBytes);
-        }
+          let itemBytes = await budget.recordFile(index, downloaded);
 
-        itemFractions[index] = 1;
-        fileProgress(1);
-        return { kind: 'media', index, finished, used, item, plan, subtitlePath };
+          const converted = used.convert
+            ? await this.convertOne({
+                input: downloaded,
+                spec: used.convert,
+                workspace,
+                index,
+                report: itemReport,
+                fileProgress,
+                budget,
+                ...(item.duration !== undefined ? { durationSeconds: item.duration } : {}),
+                signal: itemSignal,
+              })
+            : downloaded;
+          if (used.convert) {
+            if (converted !== downloaded) {
+              await rm(downloaded, { force: true }).catch(() => undefined);
+            }
+            itemBytes = await budget.recordFile(index, converted);
+          }
+
+          const finished =
+            used.kind === 'audio'
+              ? await this.tagOne({
+                  input: converted,
+                  resolved,
+                  item,
+                  workspace,
+                  index,
+                  ...(coverPromise ? { prefetchedCover: coverPromise } : {}),
+                  ...(spec.imported ? { imported: true } : {}),
+                  signal: itemSignal,
+                })
+              : converted;
+          if (used.kind === 'audio') {
+            if (finished !== converted) {
+              await rm(converted, { force: true }).catch(() => undefined);
+            }
+            itemBytes = await budget.recordFile(index, finished);
+          }
+
+          let subtitlePath: string | undefined;
+          if (spec.subtitles && spec.subtitles.format !== 'embed') {
+            itemReport({
+              state: 'downloading',
+              step: 'Downloading subtitles',
+              progress: fileProgress(0.99),
+            });
+            subtitlePath = await this.fetchSubtitles({
+              resolved,
+              item,
+              plan: used,
+              workspace,
+              index,
+              subtitles: spec.subtitles,
+              ...(sharedInfoJsonPath ? { loadInfoJsonPath: sharedInfoJsonPath } : {}),
+              ...(sharedInfoJsonUrl !== undefined ? { rawInfoUrl: sharedInfoJsonUrl } : {}),
+              signal: itemSignal,
+            });
+            await budget.recordFile(index, subtitlePath, itemBytes);
+          }
+
+          const probedValid = verifiedPaths.has(finished);
+          itemFractions[index] = 1;
+          fileProgress(1);
+          return {
+            kind: 'media',
+            index,
+            finished,
+            used,
+            item,
+            plan,
+            subtitlePath,
+            ...(probedValid ? { probedValid: true } : {}),
+          };
+        } finally {
+          if (coverPromise) {
+            await coverPromise.catch(() => undefined);
+            await rm(coverDir, { recursive: true, force: true }).catch(() => undefined);
+          }
+        }
       };
 
       try {
@@ -562,7 +626,11 @@ export class JobRunner {
           );
           const destination = workspace.outputPath(name);
           await moveFile(res.finished, destination);
-          produced.push({ path: destination, name });
+          produced.push({
+            path: destination,
+            name,
+            ...(res.probedValid ? { probedValid: true } : {}),
+          });
 
           if (res.subtitlePath) {
             const subExt = `.${spec.subtitles!.format}`;
@@ -625,6 +693,7 @@ export class JobRunner {
     report: ReportFn;
     fileProgress: (fraction: number, extra?: Partial<JobProgress>) => JobProgress;
     budget?: SharedByteBudget;
+    verifiedPaths?: Set<string>;
     loadInfoJsonPath?: string;
     rawInfoUrl?: string;
     imported?: boolean;
@@ -667,6 +736,7 @@ export class JobRunner {
     report: ReportFn;
     fileProgress: (fraction: number, extra?: Partial<JobProgress>) => JobProgress;
     budget?: SharedByteBudget;
+    verifiedPaths?: Set<string>;
     loadInfoJsonPath?: string;
     rawInfoUrl?: string;
     imported?: boolean;
@@ -802,9 +872,12 @@ export class JobRunner {
         : config.maxFilesizeBytes;
       await rm(scratch, { recursive: true, force: true });
       await mkdir(scratch, { recursive: true });
+      const cacheDir = config.dataDir ? join(config.dataDir, '.ytdlp-cache') : undefined;
       return ytdlpDownload({
         binary: config.ytdlpPath,
         ffmpegPath: config.ffmpegPath,
+        ...(cacheDir ? { cacheDir } : {}),
+        concurrentFragments: config.ytdlpConcurrentFragments,
         timeoutMs: config.jobTimeoutSeconds * 1000,
         url: target,
         format: formatSelector,
@@ -939,7 +1012,16 @@ export class JobRunner {
         timeoutMs: 30_000,
         ...(signal ? { signal } : {}),
       }).catch(() => undefined);
-      if (sectionIsUsable(probed, range, item.duration)) return cut;
+      if (sectionIsUsable(probed, range, item.duration)) {
+        if (
+          probed &&
+          (probed.video || probed.audio) &&
+          (probed.durationSeconds === undefined || probed.durationSeconds > 0)
+        ) {
+          args.verifiedPaths?.add(cut);
+        }
+        return cut;
+      }
       this.deps.logger.warn(
         { jobId: workspace.jobId, provider: args.resolved.provider, got: probed?.durationSeconds },
         'section download came back wrong; cutting the full file instead',
@@ -986,12 +1068,67 @@ export class JobRunner {
     return trimmed;
   }
 
+  private async prepareCover(args: {
+    resolved: ResolvedMedia;
+    item: ResolvedItem;
+    workspace: Workspace;
+    index: number;
+    signal?: AbortSignal;
+  }): Promise<string | undefined> {
+    const { config, logger } = this.deps;
+    const { item, resolved } = args;
+    const candidates = [
+      ...new Set([item.thumbnailUrl, item.thumbnailFallbackUrl, resolved.thumbnailUrl]),
+    ].filter((url): url is string => Boolean(url));
+    if (!candidates.length) return undefined;
+
+    const dir = join(args.workspace.scratchDir, `cover-${args.index}`);
+    await mkdir(dir, { recursive: true });
+    const tools = {
+      ffmpegPath: config.ffmpegPath,
+      ffprobePath: config.ffprobePath,
+      timeoutMs: config.jobTimeoutSeconds * 1000,
+      ...(args.signal ? { signal: args.signal } : {}),
+    };
+
+    for (const [attempt, thumbnail] of candidates.entries()) {
+      const source = join(dir, `thumbnail-${attempt}.img`);
+      try {
+        await downloadDirect({
+          url: thumbnail,
+          destination: source,
+          dispatcher: this.deps.resolver.dispatcher,
+          maxBytes: 10 * 1024 * 1024,
+          timeoutMs: 30_000,
+          allowPrivateAddresses: config.allowPrivateAddresses,
+          allowUrl: (url: URL) =>
+            !this.deps.resolver.isBlocked(url) &&
+            !hostMatchesAny(url.hostname, config.blockedHosts),
+          ...(args.signal ? { signal: args.signal } : {}),
+        });
+        const coverPath = join(dir, 'cover.jpg');
+        await squareCover(source, coverPath, tools);
+        await rm(source, { force: true }).catch(() => undefined);
+        return coverPath;
+      } catch (error) {
+        await rm(source, { force: true }).catch(() => undefined);
+        if (args.signal?.aborted) return undefined;
+        logger.info(
+          { jobId: args.workspace.jobId, attempt, err: SeraError.from(error).detail },
+          'a thumbnail could not be used as cover art',
+        );
+      }
+    }
+    return undefined;
+  }
+
   private async tagOne(args: {
     input: string;
     resolved: ResolvedMedia;
     item: ResolvedItem;
     workspace: Workspace;
     index: number;
+    prefetchedCover?: Promise<string | undefined>;
     imported?: boolean;
     signal?: AbortSignal;
   }): Promise<string> {
@@ -1010,38 +1147,17 @@ export class JobRunner {
     const artist = item.tags?.artist ?? resolved.author;
     const title = item.tags?.track ?? item.title ?? resolved.title;
 
-    const candidates = args.imported
-      ? []
-      : [...new Set([item.thumbnailUrl, item.thumbnailFallbackUrl, resolved.thumbnailUrl])].filter(
-          (url): url is string => Boolean(url),
-        );
-    let coverPath: string | undefined;
-    for (const [attempt, thumbnail] of candidates.entries()) {
-      try {
-        const source = join(dir, `thumbnail-${attempt}.img`);
-        await downloadDirect({
-          url: thumbnail,
-          destination: source,
-          dispatcher: this.deps.resolver.dispatcher,
-          maxBytes: 10 * 1024 * 1024,
-          timeoutMs: 30_000,
-          allowPrivateAddresses: config.allowPrivateAddresses,
-          allowUrl: (url: URL) =>
-            !this.deps.resolver.isBlocked(url) &&
-            !hostMatchesAny(url.hostname, config.blockedHosts),
-          ...(args.signal ? { signal: args.signal } : {}),
-        });
-        coverPath = join(dir, 'cover.jpg');
-        await squareCover(source, coverPath, tools);
-        break;
-      } catch (error) {
-        coverPath = undefined;
-        logger.info(
-          { jobId: args.workspace.jobId, attempt, err: SeraError.from(error).detail },
-          'a thumbnail could not be used as cover art',
-        );
-      }
-    }
+    const coverPath = args.imported
+      ? undefined
+      : args.prefetchedCover !== undefined
+        ? await args.prefetchedCover
+        : await this.prepareCover({
+            resolved,
+            item,
+            workspace: args.workspace,
+            index: args.index,
+            ...(args.signal ? { signal: args.signal } : {}),
+          });
 
     const output = join(dir, `tagged.${extension}`);
     try {
@@ -1074,6 +1190,8 @@ export class JobRunner {
     workspace: Workspace;
     index: number;
     subtitles: JobSubtitles;
+    loadInfoJsonPath?: string;
+    rawInfoUrl?: string;
     signal?: AbortSignal;
   }): Promise<string> {
     const { config } = this.deps;
@@ -1094,6 +1212,11 @@ export class JobRunner {
       throw seraError('UNSUPPORTED_SOURCE', { detail: 'This URL has been blocked' });
     }
     const usePlaylistItem = shouldUsePlaylistItem(args.resolved, args.item, fetchTarget);
+    const effectiveLoadInfoJsonPath =
+      args.loadInfoJsonPath &&
+      canUseRawInfoJson(args.rawInfoUrl, target, args.resolved.url, fetchTarget, usePlaylistItem)
+        ? args.loadInfoJsonPath
+        : undefined;
     const effectiveExtractorArgs = localExtractorArgs(
       args.resolved.provider,
       ytdlpFetch?.via === 'ytdlp' ? ytdlpFetch.extractorArgs : undefined,
@@ -1105,22 +1228,42 @@ export class JobRunner {
     const proxy = this.deps.resolver.egressProxy
       ? await this.deps.resolver.egressProxy(target, upstreamProxy)
       : upstreamProxy;
-    return downloadSubtitles({
-      binary: config.ytdlpPath,
-      ffmpegPath: config.ffmpegPath,
-      timeoutMs: Math.min(config.jobTimeoutSeconds * 1000, 120_000),
-      url: target,
-      workdir,
-      lang: args.subtitles.lang,
-      auto: args.subtitles.auto,
-      format: args.subtitles.format === 'vtt' ? 'vtt' : 'srt',
-      ...(usePlaylistItem ? { playlistItem: args.item.index + 1 } : {}),
-      ...(effectiveExtractorArgs.length ? { extractorArgs: effectiveExtractorArgs } : {}),
-      ...(useExtractors ? { useExtractors } : {}),
-      ...(headers ? { headers } : {}),
-      ...(proxy ? { proxy } : {}),
-      ...(args.signal ? { signal: args.signal } : {}),
-    });
+    const cacheDir = config.dataDir ? join(config.dataDir, '.ytdlp-cache') : undefined;
+    const runSubtitles = (infoPath?: string) =>
+      downloadSubtitles({
+        binary: config.ytdlpPath,
+        ffmpegPath: config.ffmpegPath,
+        ...(cacheDir ? { cacheDir } : {}),
+        timeoutMs: Math.min(config.jobTimeoutSeconds * 1000, 120_000),
+        url: target,
+        workdir,
+        lang: args.subtitles.lang,
+        auto: args.subtitles.auto,
+        format: args.subtitles.format === 'vtt' ? 'vtt' : 'srt',
+        ...(usePlaylistItem ? { playlistItem: args.item.index + 1 } : {}),
+        ...(effectiveExtractorArgs.length ? { extractorArgs: effectiveExtractorArgs } : {}),
+        ...(useExtractors ? { useExtractors } : {}),
+        ...(headers ? { headers } : {}),
+        ...(proxy ? { proxy } : {}),
+        ...(infoPath ? { loadInfoJsonPath: infoPath } : {}),
+        ...(args.signal ? { signal: args.signal } : {}),
+      });
+    if (effectiveLoadInfoJsonPath) {
+      try {
+        return await runSubtitles(effectiveLoadInfoJsonPath);
+      } catch (error) {
+        if (args.signal?.aborted) throw error;
+        if (error instanceof SeraError && NON_FALLBACK_TRIM_CODES.has(error.code)) throw error;
+        this.deps.logger.warn(
+          { error },
+          'cached info.json subtitle download failed; retrying with direct url',
+        );
+        await rm(workdir, { recursive: true, force: true });
+        await mkdir(workdir, { recursive: true });
+        return runSubtitles(undefined);
+      }
+    }
+    return runSubtitles(undefined);
   }
 
   private async convertOne(args: {
@@ -1314,7 +1457,7 @@ export class JobRunner {
   }
 
   private async validateProduced(
-    produced: readonly { path: string; name: string }[],
+    produced: readonly { path: string; name: string; probedValid?: boolean }[],
     signal?: AbortSignal,
   ): Promise<void> {
     const { config } = this.deps;
@@ -1364,6 +1507,7 @@ export class JobRunner {
         }
       }
       if (
+        !file.probedValid &&
         ['mp4', 'webm', 'mov', 'mkv', 'mp3', 'm4a', 'opus', 'wav', 'flac', 'ogg'].includes(
           extension,
         )

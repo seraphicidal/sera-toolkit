@@ -219,9 +219,13 @@ export class MediaResolver {
       (async (url, options = {}) => {
         const upstream = options.proxy ?? this.config.proxyFor(options.providerId ?? '');
         const proxy = await this.egressProxy(url, upstream);
+        const cacheDir = this.config.dataDir
+          ? join(this.config.dataDir, '.ytdlp-cache')
+          : undefined;
         return dumpInfo(url, {
           binary: this.config.ytdlpPath,
           ffmpegPath: this.config.ffmpegPath,
+          ...(cacheDir ? { cacheDir } : {}),
           timeoutMs: options.timeoutMs ?? this.config.resolveTimeoutSeconds * 1000,
           ...(options.playlist !== undefined ? { playlist: options.playlist } : {}),
           ...(options.flatPlaylist !== undefined ? { flatPlaylist: options.flatPlaylist } : {}),

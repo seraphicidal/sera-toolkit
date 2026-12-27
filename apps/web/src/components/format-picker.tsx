@@ -1,16 +1,14 @@
 'use client';
 
 import { memo, useMemo } from 'react';
-import type { DownloadOption, MediaInfo } from '@sera/contracts/types';
+import type { MediaInfo } from '@sera/contracts/types';
 import { AudioIcon, ChevronIcon, FileIcon, GifIcon, ImageIcon, VideoIcon } from './icons';
 import { cx, formatBytes, optionBadges, stepRadio } from '@/lib/format';
 import {
   availableKinds,
   kindLabel,
-  optionsOfKind,
-  qualityLabels,
   recommendedLabel,
-  resolveSelection,
+  summarizeQualityLabels,
   type SelectableKind,
 } from '@/lib/selection';
 
@@ -38,47 +36,30 @@ export const FormatPicker = memo(function FormatPicker({
   readonly onLabelChange: (label: string) => void;
 }) {
   const emptySelection = selectedIds.size === 0;
-  const effectiveIds = useMemo(
-    () => (emptySelection ? new Set(info.items.map((item) => item.id)) : selectedIds),
-    [emptySelection, info.items, selectedIds],
-  );
+  const effectiveIds = emptySelection ? undefined : selectedIds;
   const kinds = useMemo(() => availableKinds(info, effectiveIds), [info, effectiveIds]);
-  const labels = useMemo(() => qualityLabels(info, kind, effectiveIds), [info, kind, effectiveIds]);
-  const activeLabel = label ?? recommendedLabel(info, kind, effectiveIds) ?? labels[0];
-
-  const matchingOptions: DownloadOption[] = useMemo(
-    () =>
-      info.items
-        .filter((item) => effectiveIds.has(item.id))
-        .flatMap((item) => optionsOfKind(item, kind)),
-    [info.items, effectiveIds, kind],
+  const labelSummaries = useMemo(
+    () => summarizeQualityLabels(info, kind, effectiveIds),
+    [info, kind, effectiveIds],
   );
+  const labels = useMemo(() => labelSummaries.map((entry) => entry.label), [labelSummaries]);
+  const activeLabel = label ?? recommendedLabel(info, kind, effectiveIds) ?? labels[0];
 
   const labelCards = useMemo(
     () =>
-      labels.map((candidate) => {
-        const option = matchingOptions.find((item) => item.label === candidate);
-        const aggregated =
-          effectiveIds.size > 1 ? resolveSelection(info, effectiveIds, kind, candidate) : undefined;
-        const sizeBytes = aggregated ? aggregated.totalBytes : option?.filesizeBytes;
-        const approximate = aggregated
-          ? aggregated.anyApproximate
-          : Boolean(option?.filesizeIsApproximate);
-        const badges = option ? optionBadges(option) : [];
-        return {
-          candidate,
-          option,
-          sizeBytes,
-          approximate,
-          badges,
-        };
-      }),
-    [labels, matchingOptions, effectiveIds, info, kind],
+      labelSummaries.map(({ label: candidate, option, sizeBytes, approximate }) => ({
+        candidate,
+        option,
+        sizeBytes,
+        approximate,
+        badges: optionBadges(option),
+      })),
+    [labelSummaries],
   );
 
   const describing = useMemo(
-    () => matchingOptions.find((option) => option.label === activeLabel),
-    [matchingOptions, activeLabel],
+    () => labelSummaries.find((entry) => entry.label === activeLabel)?.option,
+    [labelSummaries, activeLabel],
   );
   const describingBadges = useMemo(
     () => (describing ? optionBadges(describing) : []),

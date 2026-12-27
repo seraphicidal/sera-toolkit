@@ -331,14 +331,18 @@ private fun MainAppShell(
         }
     }
 
+    val onOpenHealthDialog = remember { { showHealthDialog = true } }
+    val onDismissHealthDialog = remember { { showHealthDialog = false } }
+    val onRefreshHealth = remember(viewModel) { { viewModel.refreshServerStatus(manual = true) } }
+
     if (showHealthDialog) {
         val dialogHealthState by viewModel.healthState.collectAsStateWithLifecycle()
         val dialogServiceInfo by viewModel.serviceInfo.collectAsStateWithLifecycle()
         ServerStatusDialog(
             healthState = dialogHealthState,
             serviceInfo = dialogServiceInfo,
-            onRefresh = { viewModel.refreshServerStatus(manual = true) },
-            onDismiss = { showHealthDialog = false },
+            onRefresh = onRefreshHealth,
+            onDismiss = onDismissHealthDialog,
         )
     }
 
@@ -361,7 +365,7 @@ private fun MainAppShell(
                     val topBarHealthState by viewModel.healthState.collectAsStateWithLifecycle()
                     ServerStatusPill(
                         healthState = topBarHealthState,
-                        onClick = { showHealthDialog = true },
+                        onClick = onOpenHealthDialog,
                     )
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -373,11 +377,35 @@ private fun MainAppShell(
         }
     }
 
-    val currentOnReadClipboard by rememberUpdatedState(onReadClipboard)
-    val currentOnOpenExternalUrl by rememberUpdatedState(onOpenExternalUrl)
-    val currentOnOpenLocalFile by rememberUpdatedState(onOpenLocalFile)
-    val currentOnShareLocalFile by rememberUpdatedState(onShareLocalFile)
-    val currentRunWithDownloadPermissions by rememberUpdatedState(::runWithDownloadPermissions)
+    val currentOnReadClipboardState = rememberUpdatedState(onReadClipboard)
+    val currentOnOpenExternalUrlState = rememberUpdatedState(onOpenExternalUrl)
+    val currentOnOpenLocalFileState = rememberUpdatedState(onOpenLocalFile)
+    val currentOnShareLocalFileState = rememberUpdatedState(onShareLocalFile)
+    val currentRunWithDownloadPermissionsState = rememberUpdatedState(::runWithDownloadPermissions)
+
+    val onPasteClick = remember(viewModel) {
+        { viewModel.pasteUrl(currentOnReadClipboardState.value()) }
+    }
+    val onDownloadClick = remember {
+        { currentRunWithDownloadPermissionsState.value(PendingMainDownloadAction.CurrentSelection) }
+    }
+    val onQueueBatchClick = remember {
+        { currentRunWithDownloadPermissionsState.value(PendingMainDownloadAction.Batch) }
+    }
+    val onRetryTask = remember {
+        { taskId: String ->
+            currentRunWithDownloadPermissionsState.value(PendingMainDownloadAction.Retry(taskId))
+        }
+    }
+    val onOpenFile = remember {
+        { uri: Uri, mime: String? -> currentOnOpenLocalFileState.value(uri, mime) }
+    }
+    val onShareFile = remember {
+        { uri: Uri, mime: String? -> currentOnShareLocalFileState.value(uri, mime) }
+    }
+    val onOpenExternal = remember {
+        { url: String -> currentOnOpenExternalUrlState.value(url) }
+    }
 
     val navContent = remember(navController, viewModel) {
         movableContentOf<Modifier> { contentModifier ->
@@ -396,7 +424,7 @@ private fun MainAppShell(
                         serviceInfo = serviceInfo,
                         maxItemsPerJob = viewModel.maxItemsPerJob,
                         onUrlChange = viewModel::updateUrlInput,
-                        onPasteClick = { viewModel.pasteUrl(currentOnReadClipboard()) },
+                        onPasteClick = onPasteClick,
                         onAnalyzeClick = viewModel::analyzeCurrentUrl,
                         onClearClick = viewModel::clearHome,
                         onDismissError = viewModel::dismissError,
@@ -412,12 +440,8 @@ private fun MainAppShell(
                         onSubtitleTrackChange = viewModel::updateSubtitleTrack,
                         onSubtitleFormatChange = viewModel::updateSubtitleFormat,
                         onSubtitlesOnlyChange = viewModel::updateSubtitlesOnly,
-                        onDownloadClick = {
-                            currentRunWithDownloadPermissions(PendingMainDownloadAction.CurrentSelection)
-                        },
-                        onQueueBatchClick = {
-                            currentRunWithDownloadPermissions(PendingMainDownloadAction.Batch)
-                        },
+                        onDownloadClick = onDownloadClick,
+                        onQueueBatchClick = onQueueBatchClick,
                     )
                 }
                 composable(AppDestination.DOWNLOADS.route) {
@@ -427,12 +451,10 @@ private fun MainAppShell(
                         tasks = tasks,
                         history = history,
                         onCancelTask = viewModel::cancelDownload,
-                        onRetryTask = { taskId ->
-                            currentRunWithDownloadPermissions(PendingMainDownloadAction.Retry(taskId))
-                        },
+                        onRetryTask = onRetryTask,
                         onRemoveFailedTask = viewModel::removeFailedTask,
-                        onOpenFile = { uri, mime -> currentOnOpenLocalFile(uri, mime) },
-                        onShareFile = { uri, mime -> currentOnShareLocalFile(uri, mime) },
+                        onOpenFile = onOpenFile,
+                        onShareFile = onShareFile,
                         onRemoveHistoryEntry = viewModel::removeHistoryEntry,
                         onClearHistory = viewModel::clearHistory,
                     )
@@ -459,7 +481,7 @@ private fun MainAppShell(
                         serverUrl = settings.serverUrl,
                         updateCheckState = updateCheckState,
                         onCheckForUpdates = viewModel::checkForUpdates,
-                        onOpenExternalUrl = { url -> currentOnOpenExternalUrl(url) },
+                        onOpenExternalUrl = onOpenExternal,
                     )
                 }
             }

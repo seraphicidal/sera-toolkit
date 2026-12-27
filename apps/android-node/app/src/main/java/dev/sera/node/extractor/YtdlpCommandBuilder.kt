@@ -192,10 +192,11 @@ object YtdlpCommandBuilder {
             ),
         )
         if (!hasConcurrentFragmentsOverride) {
-            args.addAll(listOf("--concurrent-fragments", "4"))
+            val defaultFragments = if (options.isMeteredNetwork) "4" else "8"
+            args.addAll(listOf("--concurrent-fragments", defaultFragments))
         }
         if (!hasBufferSizeOverride) {
-            args.addAll(listOf("--buffer-size", "64K"))
+            args.addAll(listOf("--buffer-size", "256K"))
         }
         args.addAll(
             listOf(

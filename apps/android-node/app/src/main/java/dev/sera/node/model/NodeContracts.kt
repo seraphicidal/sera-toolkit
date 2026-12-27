@@ -86,6 +86,7 @@ data class NodeRuntimeConfig(
     val maxFilesizeBytes: Long = 4L * 1024L * 1024L * 1024L,
     val jobTimeoutSeconds: Int = 1800,
     val allowPrivateAddresses: Boolean = false,
+    val isMeteredNetwork: Boolean = false,
 )
 
 @Serializable

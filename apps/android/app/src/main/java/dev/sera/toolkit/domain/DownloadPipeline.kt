@@ -16,11 +16,20 @@ import dev.sera.toolkit.model.MAX_SELECTED_ITEMS
 import dev.sera.toolkit.model.MediaInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 data class SavedMediaFile(
@@ -74,6 +83,7 @@ sealed interface PipelineResult {
 class DownloadPipeline(
     private val apiClient: SeraApiClient,
     private val fileSaver: DeviceFileSaver,
+    private val maxConcurrentFiles: Int = DEFAULT_MAX_CONCURRENT_FILES,
 ) {
     suspend fun execute(
         task: DownloadTaskRecord,
@@ -86,7 +96,7 @@ class DownloadPipeline(
         var activeOptionIds = task.optionIds
         var activeRemoteJobId: String? = null
         var recoveredOnce = false
-        val savedIndividualByIndex = LinkedHashMap<Int, SavedMediaFile>()
+        val savedIndividualByIndex = ConcurrentHashMap<Int, SavedMediaFile>()
 
         try {
             while (true) {
@@ -316,72 +326,107 @@ class DownloadPipeline(
             val totalCount = individualFiles.size
             val allSized = individualFiles.all { it.sizeBytes > 0L }
             val totalKnownBytes = if (allSized) individualFiles.sumOf { it.sizeBytes } else 0L
-            var completedBytesBeforeCurrent = 0L
-
+            val fileBytesRead = LongArray(totalCount)
+            val fileFractions = DoubleArray(totalCount)
+            val fileSpeeds = DoubleArray(totalCount)
+            var initialDone = 0
             for ((index, file) in individualFiles.withIndex()) {
-                if (index in savedIndividualByIndex) {
-                    if (allSized) {
-                        completedBytesBeforeCurrent += file.sizeBytes
-                    }
-                    continue
-                }
-                val fileNumber = index + 1
-                val savedFile = fileSaver.saveFile(
-                    baseUrl = baseUrl,
-                    downloadPath = file.downloadPath,
-                    filename = file.name,
-                    mimeType = file.mimeType,
-                    expectedSizeBytes = file.sizeBytes.takeIf { it > 0L },
-                ) { transfer ->
-                    val overallPct: Int
-                    val overallEta: Double?
-                    val indeterminate: Boolean
-                    if (allSized && totalKnownBytes > 0L) {
-                        val currentFileBytes = transfer.bytesRead.coerceIn(0L, file.sizeBytes)
-                        val overallBytes = (completedBytesBeforeCurrent + currentFileBytes).coerceAtMost(totalKnownBytes)
-                        overallPct = ((overallBytes.toDouble() / totalKnownBytes.toDouble()) * 100.0)
-                            .roundToInt()
-                            .coerceIn(0, 100)
-                        val speed = transfer.speedBytesPerSecond
-                        overallEta = if (speed != null && speed > 0.0) {
-                            (totalKnownBytes - overallBytes).coerceAtLeast(0L).toDouble() / speed
-                        } else {
-                            transfer.etaSeconds
-                        }
-                        indeterminate = false
-                    } else {
-                        val fileFraction = if (transfer.totalBytes > 0L) {
-                            (transfer.bytesRead.toDouble() / transfer.totalBytes.toDouble()).coerceIn(0.0, 1.0)
-                        } else {
-                            (transfer.percent.coerceIn(0, 100) / 100.0)
-                        }
-                        overallPct = (((index.toDouble() + fileFraction) / totalCount.toDouble()) * 100.0)
-                            .roundToInt()
-                            .coerceIn(0, 100)
-                        overallEta = transfer.etaSeconds
-                        indeterminate = transfer.totalBytes <= 0L && index == 0
-                    }
-                    onProgress(
-                        PipelineProgress(
-                            remoteJobId = job.id,
-                            title = title,
-                            providerLabel = providerLabel,
-                            step = "Saving file $fileNumber of $totalCount…",
-                            percent = overallPct,
-                            indeterminate = indeterminate,
-                            speedBytesPerSecond = transfer.speedBytesPerSecond,
-                            etaSeconds = overallEta,
-                            currentFile = fileNumber,
-                            totalFiles = totalCount,
-                        ),
-                    )
-                }
-                savedIndividualByIndex[index] = savedFile
-                if (allSized) {
-                    completedBytesBeforeCurrent += file.sizeBytes
+                val alreadySaved = savedIndividualByIndex[index]
+                if (alreadySaved != null) {
+                    initialDone += 1
+                    fileBytesRead[index] = if (allSized) file.sizeBytes else alreadySaved.sizeBytes
+                    fileFractions[index] = 1.0
                 }
             }
-            return individualFiles.indices.mapNotNull { savedIndividualByIndex[it] }
+            val completedCount = AtomicInteger(initialDone)
+            val progressLock = Any()
+            val emitMutex = Mutex()
+            val concurrency = maxConcurrentFiles.coerceAtLeast(1)
+            val semaphore = Semaphore(concurrency)
+
+            coroutineScope {
+                val jobs = individualFiles.mapIndexedNotNull { index, file ->
+                    if (index in savedIndividualByIndex) {
+                        null
+                    } else {
+                        async {
+                            semaphore.withPermit {
+                                val savedFile = fileSaver.saveFile(
+                                    baseUrl = baseUrl,
+                                    downloadPath = file.downloadPath,
+                                    filename = file.name,
+                                    mimeType = file.mimeType,
+                                    expectedSizeBytes = file.sizeBytes.takeIf { it > 0L },
+                                ) { transfer ->
+                                    val snapshot = synchronized(progressLock) {
+                                        fileBytesRead[index] = if (allSized) {
+                                            transfer.bytesRead.coerceIn(0L, file.sizeBytes)
+                                        } else {
+                                            transfer.bytesRead.coerceAtLeast(0L)
+                                        }
+                                        fileFractions[index] = when {
+                                            file.sizeBytes > 0L -> (transfer.bytesRead.toDouble() / file.sizeBytes.toDouble())
+                                                .coerceIn(0.0, 1.0)
+                                            transfer.totalBytes > 0L -> (transfer.bytesRead.toDouble() / transfer.totalBytes.toDouble())
+                                                .coerceIn(0.0, 1.0)
+                                            else -> (transfer.percent.coerceIn(0, 100) / 100.0)
+                                        }
+                                        fileSpeeds[index] = transfer.speedBytesPerSecond?.takeIf { it > 0.0 } ?: 0.0
+                                        buildAggregateProgress(
+                                            jobId = job.id,
+                                            title = title,
+                                            providerLabel = providerLabel,
+                                            totalCount = totalCount,
+                                            allSized = allSized,
+                                            totalKnownBytes = totalKnownBytes,
+                                            fileBytesRead = fileBytesRead,
+                                            fileFractions = fileFractions,
+                                            fileSpeeds = fileSpeeds,
+                                            completedFiles = completedCount.get(),
+                                            fallbackEta = transfer.etaSeconds,
+                                            transferTotalBytes = transfer.totalBytes,
+                                        )
+                                    }
+                                    emitMutex.withLock {
+                                        onProgress(snapshot)
+                                    }
+                                }
+                                savedIndividualByIndex[index] = savedFile
+                                val doneNow = completedCount.incrementAndGet()
+                                val completionSnapshot = synchronized(progressLock) {
+                                    if (allSized) {
+                                        fileBytesRead[index] = file.sizeBytes
+                                    }
+                                    fileFractions[index] = 1.0
+                                    fileSpeeds[index] = 0.0
+                                    buildAggregateProgress(
+                                        jobId = job.id,
+                                        title = title,
+                                        providerLabel = providerLabel,
+                                        totalCount = totalCount,
+                                        allSized = allSized,
+                                        totalKnownBytes = totalKnownBytes,
+                                        fileBytesRead = fileBytesRead,
+                                        fileFractions = fileFractions,
+                                        fileSpeeds = fileSpeeds,
+                                        completedFiles = doneNow,
+                                        fallbackEta = null,
+                                        transferTotalBytes = file.sizeBytes,
+                                    )
+                                }
+                                emitMutex.withLock {
+                                    onProgress(completionSnapshot)
+                                }
+                            }
+                        }
+                    }
+                }
+                jobs.awaitAll()
+            }
+            return individualFiles.indices.map { index ->
+                savedIndividualByIndex[index]
+                    ?: throw IOException("Missing downloaded file at index $index.")
+            }
         }
 
         val savedFile = fileSaver.saveFile(
@@ -454,7 +499,71 @@ class DownloadPipeline(
         JobState.UNKNOWN -> "Working…"
     }
 
+    private fun buildAggregateProgress(
+        jobId: String,
+        title: String,
+        providerLabel: String,
+        totalCount: Int,
+        allSized: Boolean,
+        totalKnownBytes: Long,
+        fileBytesRead: LongArray,
+        fileFractions: DoubleArray,
+        fileSpeeds: DoubleArray,
+        completedFiles: Int,
+        fallbackEta: Double?,
+        transferTotalBytes: Long,
+    ): PipelineProgress {
+        var speedSum = 0.0
+        for (speed in fileSpeeds) {
+            if (speed > 0.0) speedSum += speed
+        }
+        val aggregateSpeed = speedSum.takeIf { it > 0.0 }
+        val displayFile = (completedFiles + 1).coerceAtMost(totalCount)
+        val overallPct: Int
+        val overallEta: Double?
+        val indeterminate: Boolean
+        if (allSized && totalKnownBytes > 0L) {
+            var overallBytes = 0L
+            for (bytes in fileBytesRead) {
+                overallBytes += bytes
+            }
+            val clampedBytes = overallBytes.coerceIn(0L, totalKnownBytes)
+            overallPct = ((clampedBytes.toDouble() / totalKnownBytes.toDouble()) * 100.0)
+                .roundToInt()
+                .coerceIn(0, 100)
+            overallEta = if (aggregateSpeed != null && aggregateSpeed > 0.0) {
+                (totalKnownBytes - clampedBytes).coerceAtLeast(0L).toDouble() / aggregateSpeed
+            } else {
+                fallbackEta
+            }
+            indeterminate = false
+        } else {
+            var fractionSum = 0.0
+            for (fraction in fileFractions) {
+                fractionSum += fraction
+            }
+            overallPct = ((fractionSum / totalCount.toDouble()) * 100.0)
+                .roundToInt()
+                .coerceIn(0, 100)
+            overallEta = fallbackEta
+            indeterminate = transferTotalBytes <= 0L && completedFiles == 0 && overallPct == 0
+        }
+        return PipelineProgress(
+            remoteJobId = jobId,
+            title = title,
+            providerLabel = providerLabel,
+            step = "Saving file $displayFile of $totalCount…",
+            percent = overallPct,
+            indeterminate = indeterminate,
+            speedBytesPerSecond = aggregateSpeed,
+            etaSeconds = overallEta,
+            currentFile = displayFile,
+            totalFiles = totalCount,
+        )
+    }
+
     companion object {
+        internal const val DEFAULT_MAX_CONCURRENT_FILES = 3
         private const val REMOTE_CANCEL_TIMEOUT_MS = 4_000L
     }
 }

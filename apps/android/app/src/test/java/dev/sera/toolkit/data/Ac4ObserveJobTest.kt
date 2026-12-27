@@ -288,4 +288,39 @@ class Ac4ObserveJobTest {
         assertEquals(JobState.READY, emitted[4].state)
         assertEquals(100.0, emitted[4].progress.percent, 0.001)
     }
+
+    @Test(timeout = 10_000)
+    fun observeJobEmitsExpiredImmediatelyOnSse404And410WithoutPolling() = runBlocking {
+        for (statusCode in listOf(404, 410)) {
+            val pollRequests = AtomicInteger(0)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    return if (request.path == "/api/jobs/0123456789abcdef/events") {
+                        MockResponse().setResponseCode(statusCode)
+                    } else {
+                        pollRequests.incrementAndGet()
+                        MockResponse().setResponseCode(200)
+                    }
+                }
+            }
+
+            val client = SeraApiClient(
+                sleeper = {},
+                streamGraceMs = 500L,
+                pollIntervalMs = 10L,
+            )
+
+            val emitted = withTimeout(2_000L) {
+                client.observeJob(baseUrl, "0123456789abcdef").toList()
+            }
+
+            assertEquals(1, emitted.size)
+            assertEquals(JobState.EXPIRED, emitted.single().state)
+            assertEquals(
+                if (statusCode == 410) ErrorCodes.EXPIRED else ErrorCodes.NOT_FOUND,
+                emitted.single().error?.code,
+            )
+            assertEquals(0, pollRequests.get())
+        }
+    }
 }

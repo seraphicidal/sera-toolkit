@@ -4,6 +4,7 @@ import { silentLogger } from '../logging.js';
 
 interface MockWorkerRecord {
   readonly queueName: string;
+  readonly processor: (job: { data: { jobId: string } }) => Promise<void>;
   readonly opts: Record<string, unknown>;
   readonly closeCalls: (boolean | undefined)[];
   readonly cancelAllCalls: (string | undefined)[];
@@ -14,6 +15,7 @@ class MockRedisClient extends EventEmitter {
   static instances: MockRedisClient[] = [];
   static nextSubscribeImpl: ((channel: string) => Promise<number>) | undefined;
   readonly options: Record<string, unknown> = {};
+  readonly kv = new Map<string, { value: string; exSeconds?: number }>();
   subscribeImpl: (channel: string) => Promise<number>;
   readonly subscribeCalls: string[] = [];
   disconnected = false;
@@ -27,6 +29,59 @@ class MockRedisClient extends EventEmitter {
   subscribe(channel: string): Promise<number> {
     this.subscribeCalls.push(channel);
     return this.subscribeImpl(channel);
+  }
+
+  async get(key: string): Promise<string | null> {
+    return this.kv.get(key)?.value ?? null;
+  }
+
+  async del(...keys: string[]): Promise<number> {
+    let removed = 0;
+    for (const key of keys) {
+      if (this.kv.delete(key)) removed += 1;
+    }
+    return removed;
+  }
+
+  multi(): {
+    set(key: string, value: string, exFlag?: string, ttl?: number): unknown;
+    sadd(key: string, member: string): unknown;
+    expire(key: string, ttl: number): unknown;
+    get(key: string): unknown;
+    del(key: string): unknown;
+    exec(): Promise<[null, unknown][]>;
+  } {
+    const ops: (() => unknown)[] = [];
+    const chain = {
+      set: (key: string, value: string, exFlag?: string, ttl?: number) => {
+        ops.push(() => {
+          this.kv.set(key, {
+            value,
+            ...(exFlag === 'EX' && ttl !== undefined ? { exSeconds: ttl } : {}),
+          });
+          return 'OK';
+        });
+        return chain;
+      },
+      sadd: (_key: string, _member: string) => {
+        ops.push(() => 1);
+        return chain;
+      },
+      expire: (_key: string, _ttl: number) => {
+        ops.push(() => 1);
+        return chain;
+      },
+      get: (key: string) => {
+        ops.push(() => this.kv.get(key)?.value ?? null);
+        return chain;
+      },
+      del: (key: string) => {
+        ops.push(() => (this.kv.delete(key) ? 1 : 0));
+        return chain;
+      },
+      exec: async (): Promise<[null, unknown][]> => ops.map((fn) => [null, fn()]),
+    };
+    return chain;
   }
 
   disconnect(): void {
@@ -45,10 +100,15 @@ class MockQueue {
 class MockWorker extends EventEmitter {
   readonly record: MockWorkerRecord;
 
-  constructor(queueName: string, _processor: unknown, opts: Record<string, unknown>) {
+  constructor(
+    queueName: string,
+    processor: (job: { data: { jobId: string } }) => Promise<void>,
+    opts: Record<string, unknown>,
+  ) {
     super();
     this.record = {
       queueName,
+      processor,
       opts,
       closeCalls: [],
       cancelAllCalls: [],
@@ -195,6 +255,67 @@ describe('RedisJobBackend worker options and shutdown resilience', () => {
     await expect(backend.ready()).resolves.toBeUndefined();
     expect(subscriber.subscribeCalls.length).toBeGreaterThanOrEqual(3);
 
+    await backend.close();
+  });
+
+  it('stores resolution snapshots out-of-band with EX 1800 and hydrates once in worker', async () => {
+    const backend = new RedisJobBackend('redis://127.0.0.1:6379', silentLogger());
+    const mainRedis = MockRedisClient.instances[0]!;
+    const resolvedMedia = {
+      provider: 'youtube',
+      providerLabel: 'YouTube',
+      url: 'https://www.youtube.com/watch?v=snap',
+      type: 'single' as const,
+      title: 'Snap',
+      items: [],
+    };
+
+    await backend.submit({
+      id: 'snapjob01',
+      state: 'queued',
+      step: 'Queued',
+      progress: { percent: 0 },
+      provider: 'youtube',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      clientKey: 'client-1',
+      spec: {
+        jobId: 'snapjob01',
+        provider: 'youtube',
+        url: 'https://www.youtube.com/watch?v=snap',
+        selections: [{ itemIndex: 0, planKey: 'video/mp4/1080p' }],
+        packaging: 'auto',
+        resolvedMedia,
+        rawInfoJson: '{"id":"snap"}',
+        rawInfoUrl: 'https://www.youtube.com/watch?v=snap',
+        resolvedAt: 1700000000000,
+      },
+    });
+
+    const jobEntry = mainRedis.kv.get('sera:job:snapjob01');
+    const snapEntry = mainRedis.kv.get('sera:job:snapshot:snapjob01');
+    expect(jobEntry).toBeDefined();
+    expect(snapEntry?.exSeconds).toBe(1800);
+    const parsedJob = JSON.parse(jobEntry!.value) as { spec: Record<string, unknown> };
+    expect(parsedJob.spec.resolvedMedia).toBeUndefined();
+    expect(parsedJob.spec.rawInfoJson).toBeUndefined();
+    expect(parsedJob.spec.rawInfoUrl).toBeUndefined();
+
+    const receivedSpecs: Record<string, unknown>[] = [];
+    const workerHandle = backend.startWorker(async (record) => {
+      receivedSpecs.push(record.spec as unknown as Record<string, unknown>);
+    }, 1);
+
+    await workerRecords[0]!.processor({ data: { jobId: 'snapjob01' } });
+    expect(receivedSpecs).toHaveLength(1);
+    expect(receivedSpecs[0]?.resolvedMedia).toEqual(resolvedMedia);
+    expect(receivedSpecs[0]?.rawInfoJson).toBe('{"id":"snap"}');
+    expect(receivedSpecs[0]?.rawInfoUrl).toBe('https://www.youtube.com/watch?v=snap');
+    expect(receivedSpecs[0]?.resolvedAt).toBe(1700000000000);
+    expect(mainRedis.kv.has('sera:job:snapshot:snapjob01')).toBe(false);
+    expect(await backend.consumeSnapshot('snapjob01')).toBeUndefined();
+
+    await workerHandle.close();
     await backend.close();
   });
 });

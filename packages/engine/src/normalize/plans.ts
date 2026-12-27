@@ -197,6 +197,10 @@ export function buildAlternateContainerPlans(best: DownloadPlan | undefined): Do
   const plans: DownloadPlan[] = [];
 
   if (best.container === 'mp4' && fitsInMov(best.videoCodec, best.audioCodec)) {
+    const { remux: _droppedRemux, ...restFetch } = best.fetch;
+    const fetch = best.fetch.merge
+      ? { ...restFetch, merge: 'mov' as const }
+      : { ...best.fetch, remux: 'mov' as const };
     plans.push({
       ...best,
       container: 'mov',
@@ -204,7 +208,7 @@ export function buildAlternateContainerPlans(best: DownloadPlan | undefined): Do
       detail: joinDetail('MOV', codecLabel(best.videoCodec), 'remux')!,
       recommended: false,
       requiresConversion: false,
-      fetch: { ...best.fetch, remux: 'mov' },
+      fetch,
     });
   }
   return plans;
@@ -267,7 +271,8 @@ export function buildAudioPlans(
       ? 'bestaudio[acodec^=aac]'
       : target.selectorPrefix;
     const prefix = target.container === 'm4a' ? m4aPrefix : target.selectorPrefix;
-    const selector = canCopy && prefix ? `${prefix}/${base}` : base;
+    const fallback = canCopy && prefix ? `${prefix}/${base}` : base;
+    const selector = source.id ? `${source.id}/${fallback}` : fallback;
 
     const bitrate = isLossless || canCopy ? undefined : audioBitrateChoices(sourceAbr)[0];
 

@@ -114,9 +114,25 @@ export interface OpenResponse {
   readonly body: Readable;
 }
 
-export function discard(body: Readable): void {
-  body?.on?.('error', () => undefined);
-  body?.destroy?.();
+const DISCARD_DRAIN_LIMIT_BYTES = 8192;
+
+interface DumpableBody {
+  dump?: (options?: { limit?: number; signal?: AbortSignal }) => Promise<void>;
+}
+
+export function discard(body: Readable, options?: { readonly drain?: boolean }): void {
+  if (!body) return;
+  body.on?.('error', () => undefined);
+  if (options?.drain !== false) {
+    const dumpable = body as unknown as DumpableBody;
+    if (typeof dumpable.dump === 'function') {
+      void dumpable.dump({ limit: DISCARD_DRAIN_LIMIT_BYTES }).catch(() => {
+        if (!body.destroyed) body.destroy?.();
+      });
+      return;
+    }
+  }
+  body.destroy?.();
 }
 
 const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
@@ -341,7 +357,7 @@ export async function safeFetch(url: URL, options: SafeFetchOptions): Promise<Sa
       ? declared > maxBytes
       : declared > Math.max(maxBytes * 2, maxBytes + 1024))
   ) {
-    discard(opened.body);
+    discard(opened.body, { drain: false });
     throw seraError('TOO_LARGE', { detail: `content-length ${declared} > ${maxBytes}` });
   }
 
@@ -377,7 +393,7 @@ async function readCapped(stream: Readable, maxBytes: number): Promise<Buffer> {
     const buffer = chunk as Buffer;
     total += buffer.length;
     if (total > maxBytes) {
-      discard(stream);
+      discard(stream, { drain: false });
       throw seraError('TOO_LARGE', { detail: `body exceeded ${maxBytes} bytes` });
     }
     chunks.push(buffer);

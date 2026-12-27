@@ -31,6 +31,7 @@ import {
   type SubtitleChoices,
 } from '@/lib/subtitles';
 import { endPlaceholder, summarizeTrim, type TrimSummary } from '@/lib/trim';
+import { ActiveJobPanel } from './active-job-panel';
 import { ErrorPanel, type ErrorAction } from './error-panel';
 import { FormatPicker } from './format-picker';
 import { DownloadIcon } from './icons';
@@ -38,10 +39,6 @@ import { MediaPreview } from './media-preview';
 import { RecentDownloads } from './recent-downloads';
 import { MAX_BATCH_URLS, UrlForm } from './url-form';
 
-const ActiveJobPanel = dynamic(
-  () => import('./active-job-panel').then((mod) => mod.ActiveJobPanel),
-  { ssr: false },
-);
 const ItemPicker = dynamic(() => import('./item-picker').then((mod) => mod.ItemPicker), {
   ssr: false,
 });
@@ -255,6 +252,7 @@ export function Downloader({
       submitAbort.current?.abort();
       const controller = new AbortController();
       analyzeAbort.current = controller;
+      void import('./item-picker').catch(() => undefined);
 
       setPhase('analyzing');
       setError(undefined);

@@ -513,4 +513,37 @@ describe('backend-proxy runtime routing', () => {
       await new Promise<void>((done) => srv.close(() => done()));
     }
   });
+
+  it('streams large binary downloads intact across the 256 KB stream high-water mark', async () => {
+    const chunk = Buffer.alloc(64 * 1024, 0x5a);
+    const totalChunks = 12;
+    const srv = createServer((_req, res) => {
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-disposition': 'attachment; filename="large.bin"',
+        'content-length': String(chunk.byteLength * totalChunks),
+      });
+      for (let i = 0; i < totalChunks; i += 1) {
+        res.write(chunk);
+      }
+      res.end();
+    });
+    await new Promise<void>((done) => srv.listen(0, '127.0.0.1', () => done()));
+    const port = (srv.address() as { port: number }).port;
+
+    try {
+      process.env.SERA_API_URL = 'http://127.0.0.1:' + String(port);
+      const res = await proxyToBackend(
+        new NextRequest('http://localhost:3000/api/jobs/j1/download'),
+        '/api/jobs/j1/download',
+      );
+      expect(res.status).toBe(200);
+      const received = new Uint8Array(await res.arrayBuffer());
+      expect(received.byteLength).toBe(chunk.byteLength * totalChunks);
+      expect(received[0]).toBe(0x5a);
+      expect(received[received.byteLength - 1]).toBe(0x5a);
+    } finally {
+      await new Promise<void>((done) => srv.close(() => done()));
+    }
+  });
 });

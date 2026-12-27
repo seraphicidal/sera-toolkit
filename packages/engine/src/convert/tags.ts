@@ -24,6 +24,39 @@ export function escapeMetadata(value: string): string {
   return value.replace(/\r\n?/g, '\n').replace(/[=;#\\\n]/g, (character) => `\\${character}`);
 }
 
+export function jpegDimensions(
+  jpeg: Buffer,
+): { readonly width: number; readonly height: number } | undefined {
+  if (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) return undefined;
+  let offset = 2;
+  while (offset + 1 < jpeg.length) {
+    if (jpeg[offset] !== 0xff) {
+      offset += 1;
+      continue;
+    }
+    while (offset < jpeg.length && jpeg[offset] === 0xff) offset += 1;
+    if (offset >= jpeg.length) break;
+    const marker = jpeg[offset]!;
+    offset += 1;
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      continue;
+    }
+    if (marker === 0xd9 || marker === 0xda) break;
+    if (offset + 2 > jpeg.length) break;
+    const length = jpeg.readUInt16BE(offset);
+    if (length < 2 || offset + length > jpeg.length) break;
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (offset + 7 > jpeg.length) break;
+      const height = jpeg.readUInt16BE(offset + 3);
+      const width = jpeg.readUInt16BE(offset + 5);
+      if (width > 0 && height > 0) return { width, height };
+      return undefined;
+    }
+    offset += length;
+  }
+  return undefined;
+}
+
 export function pictureBlock(jpeg: Buffer, width: number, height: number): string {
   const mime = Buffer.from('image/jpeg', 'ascii');
   const parts: Buffer[] = [];
@@ -92,9 +125,14 @@ export async function tagAudio(request: TagAudioRequest): Promise<void> {
   const oggCover = extension === 'opus' && request.coverPath;
   if (oggCover) {
     const jpeg = await readFile(request.coverPath);
-    const cover = await probe(request.coverPath, request);
-    const width = cover.video?.width ?? 0;
-    const height = cover.video?.height ?? 0;
+    const dims = jpegDimensions(jpeg);
+    let width = dims?.width;
+    let height = dims?.height;
+    if (width === undefined || height === undefined) {
+      const cover = await probe(request.coverPath, request);
+      width = cover.video?.width ?? 0;
+      height = cover.video?.height ?? 0;
+    }
     lines.push(`METADATA_BLOCK_PICTURE=${escapeMetadata(pictureBlock(jpeg, width, height))}`);
   }
 

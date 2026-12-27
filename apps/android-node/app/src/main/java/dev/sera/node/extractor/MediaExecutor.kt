@@ -61,6 +61,7 @@ data class YtdlpDownloadOptions(
     val sections: YtdlpSectionSpec? = null,
     val loadInfoJsonPath: File? = null,
     val allowPrivateAddresses: Boolean = false,
+    val isMeteredNetwork: Boolean = false,
     val isCancelled: () -> Boolean = { false },
     val onProgress: (YtdlpProgress) -> Unit = {},
 )

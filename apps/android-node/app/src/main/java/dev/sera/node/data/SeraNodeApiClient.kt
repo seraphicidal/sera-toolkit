@@ -166,9 +166,9 @@ class SeraNodeApiClient(
     private val uploadClient: OkHttpClient = baseHttpClient.newBuilder()
         .addInterceptor(enforceHttpsForRemoteInterceptor)
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.MINUTES)
-        .writeTimeout(10, TimeUnit.MINUTES)
-        .callTimeout(15, TimeUnit.MINUTES)
+        .readTimeout(2, TimeUnit.MINUTES)
+        .writeTimeout(2, TimeUnit.MINUTES)
+        .callTimeout(0, TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(false)
         .build()
 
@@ -445,17 +445,10 @@ class SeraNodeApiClient(
 
             override fun writeTo(sink: BufferedSink) {
                 FileInputStream(file).use { input ->
-                    var toSkip = safeOffset
-                    while (toSkip > 0L) {
-                        val skipped = input.skip(toSkip)
-                        if (skipped > 0L) {
-                            toSkip -= skipped
-                        } else {
-                            if (input.read() == -1) break
-                            toSkip -= 1L
-                        }
+                    if (safeOffset > 0L) {
+                        input.channel.position(safeOffset)
                     }
-                    val buffer = ByteArray(65_536)
+                    val buffer = ByteArray(256 * 1024)
                     while (true) {
                         val read = input.read(buffer)
                         if (read <= 0) break

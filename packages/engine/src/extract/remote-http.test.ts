@@ -33,7 +33,7 @@ const media: ResolvedMedia = {
 
 let app: FastifyInstance;
 let base: string;
-let behaviour: 'resolve' | 'job' | 'fail' | 'slow' = 'resolve';
+let behaviour: 'resolve' | 'job' | 'fail' | 'slow' | 'stalled' = 'resolve';
 let nodes: unknown[] = [];
 const seen: { method: string; path: string; body?: unknown }[] = [];
 
@@ -61,6 +61,14 @@ beforeAll(async () => {
 
   app.get('/internal/extraction/dispatch/:taskId', () => {
     polls += 1;
+    if (behaviour === 'stalled') {
+      return {
+        state: 'pending',
+        nodeTaskId: 'node-task-1',
+        claimedBy: 'node-a',
+        progress: { percent: 10, step: 'Working' },
+      };
+    }
     if (behaviour === 'slow' && polls < 3) {
       return {
         state: 'pending',
@@ -326,6 +334,43 @@ describe('a worker reaching the node through the API', () => {
         ),
       ).toBe(true);
     } finally {
+      client.close();
+    }
+  });
+
+  it('continues immediately without sleeping when progress changes in under 200ms', async () => {
+    behaviour = 'slow';
+    const client = new RemoteOverHttp(base, TOKEN, silentLogger(), 0, 2_000);
+    const percents: number[] = [];
+    const startedAt = Date.now();
+    try {
+      await client.dispatch(
+        { kind: 'resolve', url: 'https://www.youtube.com/watch?v=x', providerId: 'youtube' },
+        { onProgress: (progress) => percents.push(progress.percent) },
+      );
+      expect(percents).toEqual([25, 50]);
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+    } finally {
+      client.close();
+    }
+  });
+
+  it('aborts immediately during fallback sleep when state is unchanged', async () => {
+    behaviour = 'stalled';
+    const client = new RemoteOverHttp(base, TOKEN, silentLogger(), 0, 5_000);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 80);
+    const startedAt = Date.now();
+    try {
+      await expect(
+        client.dispatch(
+          { kind: 'resolve', url: 'https://www.youtube.com/watch?v=x', providerId: 'youtube' },
+          { signal: controller.signal },
+        ),
+      ).rejects.toMatchObject({ code: 'CANCELLED' });
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+    } finally {
+      clearTimeout(timer);
       client.close();
     }
   });

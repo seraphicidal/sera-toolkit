@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -574,5 +574,129 @@ describe('download acceleration and efficiency', () => {
       await resolver.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('reuses resolver.getCached rawInfoJson after resolveCanonical and caches subtitles with retry fallback', async () => {
+    const mediaWithSubtitles: ResolvedMedia = {
+      ...multiMedia,
+      items: [
+        {
+          ...item0,
+          subtitles: [{ lang: 'en', label: 'English', auto: false }],
+        },
+      ],
+    };
+    const rawInfo = JSON.stringify({
+      id: 'sub1',
+      title: 'Item 1',
+      webpage_url: mediaWithSubtitles.url,
+    });
+    const downloadPaths: (string | undefined)[] = [];
+    const subtitlePaths: (string | undefined)[] = [];
+
+    vi.spyOn(ytdlpModule, 'download').mockImplementation(async (req) => {
+      downloadPaths.push(req.loadInfoJsonPath);
+      await realVideo(req.workdir, 'media.mp4');
+    });
+    vi.spyOn(ytdlpModule, 'downloadSubtitles').mockImplementation(async (req) => {
+      subtitlePaths.push(req.loadInfoJsonPath);
+      if (subtitlePaths.length === 1) {
+        throw Object.assign(new Error('expired cached subtitle URL'), { code: 'NETWORK_ERROR' });
+      }
+      const subPath = join(req.workdir, 'sub.en.vtt');
+      await writeFile(subPath, 'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello\n', 'utf8');
+      return subPath;
+    });
+
+    const getCached = vi.fn().mockReturnValue({
+      media: mediaWithSubtitles,
+      rawInfoJson: rawInfo,
+      rawInfoUrl: mediaWithSubtitles.url,
+      resolvedAt: Date.now(),
+    });
+    const runner = new JobRunner({
+      config: { ...config, dataDir },
+      logger: silentLogger(),
+      resolver: {
+        resolveCanonical: vi.fn().mockResolvedValue(mediaWithSubtitles),
+        getCached,
+        dispatcher: undefined,
+      } as never,
+      workspaces,
+    });
+
+    const result = await runner.run(
+      {
+        jobId: '77777777777777777777777777777777',
+        provider: 'youtube',
+        url: mediaWithSubtitles.url,
+        selections: [{ itemIndex: 0, planKey: 'video/mp4/1080p' }],
+        packaging: 'individual',
+        subtitles: { lang: 'en', auto: false, format: 'vtt', only: false },
+      },
+      () => undefined,
+    );
+
+    expect(result.sizeBytes).toBeGreaterThan(0);
+    expect(getCached).toHaveBeenCalledWith('youtube', mediaWithSubtitles.url);
+    expect(downloadPaths).toEqual([expect.stringContaining('info.json')]);
+    expect(subtitlePaths).toEqual([expect.stringContaining('info.json'), undefined]);
+  });
+
+  it('attaches cached resolution snapshot for redis backends and hydrates in execute when needed', async () => {
+    const resolver = new MediaResolver({ config, logger: silentLogger() });
+    const info = resolver.toMediaInfo(multiMedia);
+    resolver.setCached('youtube', multiMedia.url, {
+      media: multiMedia,
+      backend: 'local',
+      networkClass: 'datacenter',
+      remote: false,
+      fallbackUsed: false,
+      attempts: 1,
+      rawInfoJson: '{"id":"redis-snap"}',
+      rawInfoUrl: multiMedia.url,
+      resolvedAt: 987654321,
+    });
+
+    let submittedSpec: JobSpec | undefined;
+    const consumeSnapshot = vi.fn(async () => ({
+      resolvedMedia: multiMedia,
+      rawInfoJson: '{"id":"redis-snap"}',
+      rawInfoUrl: multiMedia.url,
+      resolvedAt: 987654321,
+    }));
+    const memoryBackend = new MemoryJobBackend(silentLogger());
+    const redisLikeBackend = {
+      driver: 'redis' as const,
+      submit: vi.fn(async (record: { spec: JobSpec }) => {
+        submittedSpec = record.spec;
+        await memoryBackend.submit(record as never);
+      }),
+      get: memoryBackend.get.bind(memoryBackend),
+      patch: memoryBackend.patch.bind(memoryBackend),
+      subscribe: memoryBackend.subscribe.bind(memoryBackend),
+      startWorker: memoryBackend.startWorker.bind(memoryBackend),
+      waitingCount: memoryBackend.waitingCount.bind(memoryBackend),
+      activeCountFor: memoryBackend.activeCountFor.bind(memoryBackend),
+      consumeSnapshot,
+      close: memoryBackend.close.bind(memoryBackend),
+    };
+
+    const service = new JobService({
+      config,
+      logger: silentLogger(),
+      resolver,
+      workspaces,
+      backend: redisLikeBackend,
+    });
+
+    await service.create(
+      { infoId: info.id, optionIds: [info.items[0]!.options[0]!.id] },
+      'redis-client',
+    );
+    expect(submittedSpec?.resolvedMedia).toEqual(multiMedia);
+    expect(submittedSpec?.rawInfoJson).toBe('{"id":"redis-snap"}');
+    expect(submittedSpec?.rawInfoUrl).toBe(multiMedia.url);
+    expect(submittedSpec?.resolvedAt).toBe(987654321);
   });
 });

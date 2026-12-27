@@ -7,11 +7,35 @@ import { ApiError, getJob } from './api';
 import { isRunning } from './format';
 
 const STREAM_GRACE_MS = 6_000;
-const POLL_INTERVAL_MS = 1_500;
-const MAX_POLL_INTERVAL_MS = 8_000;
+export const POLL_INTERVAL_MS = 1_000;
+export const MAX_POLL_INTERVAL_MS = 3_000;
+const MAX_ERROR_POLL_INTERVAL_MS = 8_000;
 const POLL_TIMEOUT_MS = 10_000;
 const MAX_CONSECUTIVE_POLL_ERRORS = 12;
 const MAX_STREAM_RECONNECTS = 2;
+
+export function hasJobPollChanged(previous: Job | undefined, next: Job): boolean {
+  if (!previous) return true;
+  return (
+    previous.state !== next.state ||
+    previous.step !== next.step ||
+    previous.progress.percent !== next.progress.percent
+  );
+}
+
+export function nextPollDelayMs(
+  previous: Job | undefined,
+  next: Job,
+  currentDelayMs: number,
+): number {
+  if (hasJobPollChanged(previous, next)) {
+    return POLL_INTERVAL_MS;
+  }
+  return Math.min(
+    Math.round(Math.max(currentDelayMs, POLL_INTERVAL_MS) * 1.5),
+    MAX_POLL_INTERVAL_MS,
+  );
+}
 
 export interface UseJobResult {
   readonly job: Job | undefined;
@@ -102,6 +126,7 @@ export function useJob(jobId: string | undefined, initial?: Job): UseJobResult {
     let consecutiveErrors = 0;
     const controller = new AbortController();
 
+    let lastPolledJob: Job | undefined;
     let pollDelayMs = POLL_INTERVAL_MS;
     let waitingVisibility = false;
 
@@ -183,7 +208,8 @@ export function useJob(jobId: string | undefined, initial?: Job): UseJobResult {
             finish();
             return;
           }
-          pollDelayMs = Math.min(Math.round(pollDelayMs * 1.25), MAX_POLL_INTERVAL_MS);
+          pollDelayMs = nextPollDelayMs(lastPolledJob, next, pollDelayMs);
+          lastPolledJob = next;
           schedulePoll(pollDelayMs);
         })
         .catch((caught: unknown) => {
@@ -203,7 +229,10 @@ export function useJob(jobId: string | undefined, initial?: Job): UseJobResult {
             );
             return;
           }
-          pollDelayMs = Math.min(pollDelayMs * 2, MAX_POLL_INTERVAL_MS);
+          pollDelayMs = Math.min(
+            Math.max(pollDelayMs, POLL_INTERVAL_MS) * 2,
+            MAX_ERROR_POLL_INTERVAL_MS,
+          );
           schedulePoll(pollDelayMs);
         })
         .finally(() => {

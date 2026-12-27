@@ -182,6 +182,106 @@ internal class WakeLockRenewalTracker(
     }
 }
 
+internal class TaskProgressDispatcher(
+    private val scope: CoroutineScope,
+    private val activeTaskCountProvider: () -> Int,
+    private val progressBackoffUntilMs: AtomicLong,
+    private val nowMsProvider: () -> Long = System::currentTimeMillis,
+    private val onHeartbeatTick: (Long) -> Unit = {},
+    private val onLocalUpdate: (TaskProgress) -> Unit = {},
+    private val pushRemote: suspend (TaskProgress) -> Boolean,
+) {
+    private val currentProgress = AtomicReference(TaskProgress(percent = 0.0, step = "Working"))
+    private val lastProgressSentAt = AtomicLong(Long.MIN_VALUE / 4L)
+    private val urgentPending = AtomicBoolean(false)
+    private val progressInFlight = AtomicBoolean(false)
+    private val cancelledByServer = AtomicBoolean(false)
+    private val urgentProgressSignal = Channel<Unit>(Channel.CONFLATED)
+    private var heartbeatJob: Job? = null
+
+    fun isCancelledByServer(): Boolean = cancelledByServer.get()
+
+    fun start() {
+        if (heartbeatJob != null) return
+        heartbeatJob = scope.launch {
+            while (isActive && !cancelledByServer.get()) {
+                val throttleMs = NodeServicePolicy.effectiveProgressThrottleMs(activeTaskCountProvider())
+                val heartbeatMs = max(NodeServicePolicy.PROGRESS_HEARTBEAT_MS, throttleMs)
+                val received = withTimeoutOrNull(heartbeatMs) {
+                    urgentProgressSignal.receiveCatching()
+                }
+                if (received != null && received.isClosed) break
+                val signaled = received?.isSuccess == true
+                val now = nowMsProvider()
+                onHeartbeatTick(now)
+                if (cancelledByServer.get()) break
+                if (now < progressBackoffUntilMs.get()) continue
+                val isUrgent = urgentPending.getAndSet(false)
+                val elapsed = now - lastProgressSentAt.get()
+                val shouldPush = isUrgent ||
+                    (signaled && elapsed >= throttleMs) ||
+                    elapsed >= heartbeatMs
+                if (shouldPush) {
+                    if (!pushSnapshot(now)) break
+                }
+            }
+        }
+    }
+
+    fun onProgress(update: TaskProgress): Boolean {
+        if (cancelledByServer.get()) return false
+        val previous = currentProgress.getAndSet(update)
+        onLocalUpdate(update)
+        val stepChanged = previous.step != update.step
+        val now = nowMsProvider()
+        val throttleMs = NodeServicePolicy.effectiveProgressThrottleMs(activeTaskCountProvider())
+        if (stepChanged) {
+            urgentPending.set(true)
+            urgentProgressSignal.trySend(Unit)
+        } else if (now - lastProgressSentAt.get() >= throttleMs) {
+            urgentProgressSignal.trySend(Unit)
+        }
+        return !cancelledByServer.get()
+    }
+
+    fun recordUploadProgress(update: TaskProgress) {
+        if (cancelledByServer.get()) return
+        val previous = currentProgress.getAndSet(update)
+        val stepChanged = previous.step != update.step
+        val now = nowMsProvider()
+        val throttleMs = NodeServicePolicy.effectiveProgressThrottleMs(activeTaskCountProvider())
+        if (stepChanged) {
+            urgentPending.set(true)
+            urgentProgressSignal.trySend(Unit)
+        } else if (now - lastProgressSentAt.get() >= throttleMs) {
+            urgentProgressSignal.trySend(Unit)
+        }
+    }
+
+    private suspend fun pushSnapshot(now: Long): Boolean {
+        if (cancelledByServer.get()) return false
+        if (now < progressBackoffUntilMs.get()) return true
+        if (!progressInFlight.compareAndSet(false, true)) return true
+        return try {
+            lastProgressSentAt.set(now)
+            val snapshot = currentProgress.get()
+            val keepGoing = pushRemote(snapshot)
+            if (!keepGoing) {
+                cancelledByServer.set(true)
+            }
+            keepGoing
+        } finally {
+            progressInFlight.set(false)
+        }
+    }
+
+    fun stop() {
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        urgentProgressSignal.close()
+    }
+}
+
 internal class ServiceCommandSerializer(
     scope: CoroutineScope,
     private val handler: suspend (ServiceCommand, isStopSuperseded: (Int) -> Boolean) -> Unit,
@@ -374,6 +474,9 @@ class NodeForegroundService : Service() {
                 if (isStopSuperseded(command.startId)) return
                 prefs.setServiceEnabled(enabled = false, explicitStop = true)
                 prefs.setServicePaused(false)
+                latestSettingsRef.updateAndGet {
+                    it?.copy(serviceEnabled = false, userExplicitlyStopped = true, servicePaused = false)
+                }
                 if (isStopSuperseded(command.startId)) return
                 notifyServerDisconnectIfConnected(current, forceImmediate = true)
                 if (!isStopSuperseded(command.startId) && commandSerializer?.hasPendingStart() != true) {
@@ -388,6 +491,7 @@ class NodeForegroundService : Service() {
                 val prefs = ServiceLocator.preferences(this@NodeForegroundService)
                 val current = latestSettingsRef.get() ?: runCatchingCancellable { prefs.current() }.getOrNull()
                 prefs.setServicePaused(true)
+                latestSettingsRef.updateAndGet { it?.copy(servicePaused = true) }
                 notifyServerDisconnectIfConnected(current)
                 syncPowerLocks()
                 signalLoopWake()
@@ -399,6 +503,7 @@ class NodeForegroundService : Service() {
                 disconnectController.cancelDeferredDisconnect()
                 startupStateReady.complete(Unit)
                 ServiceLocator.preferences(this@NodeForegroundService).setServicePaused(false)
+                latestSettingsRef.updateAndGet { it?.copy(servicePaused = false) }
                 syncPowerLocks()
                 signalLoopWake()
                 refreshNotification(immediate = true)
@@ -425,6 +530,9 @@ class NodeForegroundService : Service() {
                 val prefs = ServiceLocator.preferences(this@NodeForegroundService)
                 prefs.setServiceEnabled(enabled = true, explicitStop = false)
                 prefs.setServicePaused(false)
+                latestSettingsRef.updateAndGet {
+                    it?.copy(serviceEnabled = true, userExplicitlyStopped = false, servicePaused = false)
+                }
                 startupStateReady.complete(Unit)
                 syncPowerLocks()
                 signalLoopWake()
@@ -597,7 +705,9 @@ class NodeForegroundService : Service() {
             var authFailures = 0
 
             while (isActive) {
-                val settings = preferences.current()
+                val settings = latestSettingsRef.get() ?: preferences.current().also {
+                    latestSettingsRef.compareAndSet(null, it)
+                }
                 val serializer = commandSerializer
                 val currentStartId = serializer?.latestStartId ?: 0
                 if (
@@ -768,6 +878,9 @@ class NodeForegroundService : Service() {
                             logStore.error("NODE", "Stopping node after repeated authentication rejections")
                             stoppedDueToAuthError.set(true)
                             preferences.setServiceEnabled(enabled = false, explicitStop = false)
+                            latestSettingsRef.updateAndGet {
+                                it?.copy(serviceEnabled = false, userExplicitlyStopped = false, servicePaused = false)
+                            }
                             if (stopSelfResult(claimStartId)) {
                                 break
                             }
@@ -837,7 +950,11 @@ class NodeForegroundService : Service() {
         val activityStore = ServiceLocator.activityStore(this)
 
         val job = serviceScope.launch(start = CoroutineStart.LAZY) {
-            val runtimeConfig = settings.toRuntimeConfig(workRoot.absolutePath)
+            val initialNet = connectivity.networkState.value
+            val runtimeConfig = settings.toRuntimeConfig(
+                workDirPath = workRoot.absolutePath,
+                isMeteredNetwork = initialNet.isMetered || initialNet.transport == NetworkTransport.CELLULAR,
+            )
             val taskStartedAtMs = System.currentTimeMillis()
             val requester = task.requester
             val originSuffix = TaskActivityStore.formatOriginSummary(
@@ -846,15 +963,6 @@ class NodeForegroundService : Service() {
                 countryCode = requester?.countryCode,
                 ipLabels = activityStore.ipLabels.value,
             )?.let { " from $it" }.orEmpty()
-            val currentPercent = AtomicReference(0.0)
-            val currentStep = AtomicReference("Working")
-            val currentBytesDown = AtomicReference<Long?>(null)
-            val currentBytesTotal = AtomicReference<Long?>(null)
-            val currentSpeed = AtomicReference<Double?>(null)
-            val currentEta = AtomicReference<Double?>(null)
-            val lastProgressSentAt = AtomicLong(0L)
-            val progressInFlight = AtomicBoolean(false)
-            val cancelledByServer = AtomicBoolean(false)
 
             tracker.upsertTask(
                 ActiveTaskInfo(
@@ -875,105 +983,63 @@ class NodeForegroundService : Service() {
 
             val selfJob = coroutineContext[Job]!!
 
-            suspend fun pushProgressNow(
-                percent: Double,
-                step: String,
-                bytesDown: Long?,
-                bytesTotal: Long?,
-                speedBytesPerSecond: Double?,
-                etaSeconds: Double?,
-            ): Boolean {
-                if (cancelledByServer.get()) return false
-                val now = System.currentTimeMillis()
-                if (now < progressBackoffUntilMs.get()) return true
-                if (!progressInFlight.compareAndSet(false, true)) return true
-                try {
-                    lastProgressSentAt.set(now)
-                    val response = try {
-                        val res = apiClient.reportProgress(
-                            baseUrl = settings.apiBaseUrl,
-                            token = settings.nodeToken,
-                            taskId = task.id,
-                            progress = ProgressRequest(
-                                percent = percent.coerceIn(0.0, 100.0),
-                                step = step.ifBlank { "Working" }.take(120),
-                                bytesDownloaded = bytesDown,
-                                bytesTotal = bytesTotal,
-                                speedBytesPerSecond = speedBytesPerSecond?.takeIf { it.isFinite() && it >= 0.0 },
-                                etaSeconds = etaSeconds?.takeIf { it.isFinite() && it >= 0.0 },
-                            ),
+            suspend fun pushProgressNow(update: TaskProgress): Boolean {
+                val response = try {
+                    val res = apiClient.reportProgress(
+                        baseUrl = settings.apiBaseUrl,
+                        token = settings.nodeToken,
+                        taskId = task.id,
+                        progress = ProgressRequest(
+                            percent = update.percent.coerceIn(0.0, 100.0),
+                            step = update.step.ifBlank { "Working" }.take(120),
+                            bytesDownloaded = update.bytesDownloaded,
+                            bytesTotal = update.bytesTotal,
+                            speedBytesPerSecond = update.speedBytesPerSecond?.takeIf { it.isFinite() && it >= 0.0 },
+                            etaSeconds = update.etaSeconds?.takeIf { it.isFinite() && it >= 0.0 },
+                        ),
+                    )
+                    progressBackoffMs.set(0L)
+                    progressBackoffUntilMs.set(0L)
+                    res
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (statusError: ApiStatusException) {
+                    if (statusError.statusCode == 429) {
+                        val backoff = NodeServicePolicy.computeProgressRateLimitBackoffMs(
+                            previousBackoffMs = progressBackoffMs.get(),
+                            retryAfterSeconds = statusError.retryAfterSeconds,
                         )
-                        progressBackoffMs.set(0L)
-                        progressBackoffUntilMs.set(0L)
-                        res
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (statusError: ApiStatusException) {
-                        if (statusError.statusCode == 429) {
-                            val backoff = NodeServicePolicy.computeProgressRateLimitBackoffMs(
-                                previousBackoffMs = progressBackoffMs.get(),
-                                retryAfterSeconds = statusError.retryAfterSeconds,
-                            )
-                            progressBackoffMs.set(backoff)
-                            val backoffNow = System.currentTimeMillis()
-                            progressBackoffUntilMs.set(backoffNow + backoff)
-                            val prevLog = lastRateLimitLogAtMs.get()
-                            if (backoffNow - prevLog >= 10_000L && lastRateLimitLogAtMs.compareAndSet(prevLog, backoffNow)) {
-                                logStore.warn("NODE", "Progress rate-limited (HTTP 429); backing off ${backoff / 1000}s")
-                            }
+                        progressBackoffMs.set(backoff)
+                        val backoffNow = System.currentTimeMillis()
+                        progressBackoffUntilMs.set(backoffNow + backoff)
+                        val prevLog = lastRateLimitLogAtMs.get()
+                        if (backoffNow - prevLog >= 10_000L && lastRateLimitLogAtMs.compareAndSet(prevLog, backoffNow)) {
+                            logStore.warn("NODE", "Progress rate-limited (HTTP 429); backing off ${backoff / 1000}s")
                         }
-                        null
-                    } catch (_: Throwable) {
-                        null
                     }
-
-                    if (response?.cancelled == true) {
-                        cancelledByServer.set(true)
-                        logStore.warn("NODE", "Server cancelled task ${task.id.take(8)}")
-                        selfJob.cancel(CancellationException("Server cancelled task"))
-                        return false
-                    }
-                    return true
-                } finally {
-                    progressInFlight.set(false)
+                    null
+                } catch (_: Throwable) {
+                    null
                 }
+
+                if (response?.cancelled == true) {
+                    logStore.warn("NODE", "Server cancelled task ${task.id.take(8)}")
+                    selfJob.cancel(CancellationException("Server cancelled task"))
+                    return false
+                }
+                return true
             }
 
-            val heartbeatJob = launch {
-                while (isActive && !cancelledByServer.get()) {
-                    val intervalMs = max(
-                        NodeServicePolicy.PROGRESS_HEARTBEAT_MS,
-                        NodeServicePolicy.effectiveProgressThrottleMs(activeTasks.size),
-                    )
-                    delay(intervalMs)
-                    val now = System.currentTimeMillis()
+            val progressDispatcher = TaskProgressDispatcher(
+                scope = this,
+                activeTaskCountProvider = { activeTasks.size },
+                progressBackoffUntilMs = progressBackoffUntilMs,
+                onHeartbeatTick = { now ->
                     if (wakeLockRenewalTracker.shouldRenew(activeTasks.isNotEmpty(), now)) {
                         syncPowerLocks()
                     }
-                    if (now >= progressBackoffUntilMs.get() && now - lastProgressSentAt.get() >= intervalMs) {
-                        pushProgressNow(
-                            currentPercent.get(),
-                            currentStep.get(),
-                            currentBytesDown.get(),
-                            currentBytesTotal.get(),
-                            currentSpeed.get(),
-                            currentEta.get(),
-                        )
-                    }
-                }
-            }
-
-            val onProgress: suspend (TaskProgress) -> Boolean = { update ->
-                if (cancelledByServer.get()) {
-                    false
-                } else {
-                    val prevStep = currentStep.getAndSet(update.step)
-                    currentPercent.set(update.percent)
-                    currentBytesDown.set(update.bytesDownloaded)
-                    currentBytesTotal.set(update.bytesTotal)
-                    currentSpeed.set(update.speedBytesPerSecond)
-                    currentEta.set(update.etaSeconds)
-
+                },
+                onLocalUpdate = { update ->
                     tracker.upsertTask(
                         ActiveTaskInfo(
                             taskId = task.id,
@@ -991,26 +1057,17 @@ class NodeForegroundService : Service() {
                         ),
                     )
                     refreshNotification()
+                },
+                pushRemote = ::pushProgressNow,
+            )
+            progressDispatcher.start()
 
-                    val now = System.currentTimeMillis()
-                    val throttleMs = NodeServicePolicy.effectiveProgressThrottleMs(activeTasks.size)
-                    if (prevStep != update.step || now - lastProgressSentAt.get() >= throttleMs) {
-                        pushProgressNow(
-                            update.percent,
-                            update.step,
-                            update.bytesDownloaded,
-                            update.bytesTotal,
-                            update.speedBytesPerSecond,
-                            update.etaSeconds,
-                        )
-                    } else {
-                        true
-                    }
-                }
+            val onProgress: suspend (TaskProgress) -> Boolean = { update ->
+                progressDispatcher.onProgress(update)
             }
 
             try {
-                val hotConfig = preferences.current().cachedProviderHotConfig
+                val hotConfig = (latestSettingsRef.get() ?: preferences.current()).cachedProviderHotConfig
                 when (val outcome = taskRunner.executeTask(task, runtimeConfig, hotConfig, onProgress)) {
                     is TaskExecutionOutcome.Resolved -> {
                         retryTransientFinalize("submitResolved", task.id, logStore) {
@@ -1040,7 +1097,9 @@ class NodeForegroundService : Service() {
                             val lastUploadUiAtMs = AtomicLong(0L)
                             onProgress(TaskProgress(85.0, "Uploading", 0L, totalBytes))
 
-                            val semaphore = Semaphore(2)
+                            val semaphore = Semaphore(
+                                NodeServicePolicy.uploadConcurrencyFor(connectivity.networkState.value),
+                            )
                             coroutineScope {
                                 outcome.files.map { produced ->
                                     async {
@@ -1052,7 +1111,7 @@ class NodeForegroundService : Service() {
                                                 apiClient = apiClient,
                                                 connectivity = connectivity,
                                                 logStore = logStore,
-                                                isCancelled = { cancelledByServer.get() },
+                                                isCancelled = { progressDispatcher.isCancelledByServer() },
                                             ) { delta ->
                                                 val totalUploaded = uploadedCounter.addAndGet(delta).coerceAtLeast(0L)
                                                 val frac = if (totalBytes > 0L) {
@@ -1072,12 +1131,16 @@ class NodeForegroundService : Service() {
                                                 } else {
                                                     null
                                                 }
-                                                currentPercent.set(pct)
-                                                currentStep.set("Uploading")
-                                                currentBytesDown.set(totalUploaded)
-                                                currentBytesTotal.set(totalBytes)
-                                                currentSpeed.set(speed)
-                                                currentEta.set(eta)
+                                                progressDispatcher.recordUploadProgress(
+                                                    TaskProgress(
+                                                        percent = pct,
+                                                        step = "Uploading",
+                                                        bytesDownloaded = totalUploaded,
+                                                        bytesTotal = totalBytes,
+                                                        speedBytesPerSecond = speed,
+                                                        etaSeconds = eta,
+                                                    ),
+                                                )
 
                                                 val nowMs = System.currentTimeMillis()
                                                 val prevUi = lastUploadUiAtMs.get()
@@ -1106,7 +1169,7 @@ class NodeForegroundService : Service() {
                                 }.awaitAll()
                             }
 
-                            if (cancelledByServer.get()) throw TaskCancelledException()
+                            if (progressDispatcher.isCancelledByServer()) throw TaskCancelledException()
                             retryTransientFinalize("completeTask", task.id, logStore) {
                                 apiClient.completeTask(settings.apiBaseUrl, settings.nodeToken, task.id)
                             }
@@ -1167,7 +1230,7 @@ class NodeForegroundService : Service() {
                             status = TaskActivityStore.STATUS_CANCELLED,
                             durationMs = System.currentTimeMillis() - taskStartedAtMs,
                         )
-                        if (!cancelledByServer.get()) {
+                        if (!progressDispatcher.isCancelledByServer()) {
                             withContext(NonCancellable) {
                                 withTimeoutOrNull(3_000L) {
                                     runCatchingCancellable {
@@ -1195,7 +1258,7 @@ class NodeForegroundService : Service() {
                     status = TaskActivityStore.STATUS_CANCELLED,
                     durationMs = System.currentTimeMillis() - taskStartedAtMs,
                 )
-                if (!cancelledByServer.get()) {
+                if (!progressDispatcher.isCancelledByServer()) {
                     withContext(NonCancellable) {
                         withTimeoutOrNull(3_000L) {
                             runCatchingCancellable {
@@ -1252,7 +1315,7 @@ class NodeForegroundService : Service() {
                     }
                 }
             } finally {
-                heartbeatJob.cancel()
+                progressDispatcher.stop()
                 withContext(NonCancellable + Dispatchers.IO) {
                     runCatchingCancellable { workRoot.deleteRecursively() }
                 }

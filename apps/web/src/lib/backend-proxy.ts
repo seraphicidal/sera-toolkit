@@ -9,6 +9,8 @@ import {
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 import type { NextRequest } from 'next/server';
 
+const STREAM_HIGH_WATER_MARK = 256 * 1024;
+
 const AGENT_OPTIONS = {
   keepAlive: true,
   keepAliveMsecs: 60_000,
@@ -315,6 +317,11 @@ function sendUpstreamRequest(
       },
     );
 
+    upstreamReq.setNoDelay(true);
+    upstreamReq.on('socket', (socket) => {
+      socket.setNoDelay(true);
+    });
+
     const onAbort = (): void => {
       if (settled) return;
       settled = true;
@@ -363,87 +370,91 @@ function createResponseStream(
   let closed = false;
   let cleanup = (): void => undefined;
 
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      const onData = (chunk: Buffer | string): void => {
-        if (closed) return;
-        const bytes =
-          typeof chunk === 'string'
-            ? Buffer.from(chunk)
-            : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-        controller.enqueue(bytes);
-        if (controller.desiredSize !== null && controller.desiredSize <= 0) {
-          upstreamRes.pause();
-        }
-      };
+  return new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        const onData = (chunk: Buffer | string): void => {
+          if (closed) return;
+          const bytes =
+            typeof chunk === 'string'
+              ? Buffer.from(chunk)
+              : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+          if (bytes.byteLength === 0) return;
+          controller.enqueue(bytes);
+          if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+            upstreamRes.pause();
+          }
+        };
 
-      const onEnd = (): void => {
-        if (closed) return;
-        closed = true;
-        cleanup();
-        controller.close();
-      };
-
-      const onError = (error: Error): void => {
-        if (closed) return;
-        closed = true;
-        cleanup();
-        controller.error(error);
-      };
-
-      const onClose = (): void => {
-        if (closed) return;
-        closed = true;
-        cleanup();
-        if (upstreamRes.complete) {
+        const onEnd = (): void => {
+          if (closed) return;
+          closed = true;
+          cleanup();
           controller.close();
-        } else {
-          controller.error(new Error('Upstream response closed prematurely'));
-        }
-      };
+        };
 
-      const onAbort = (): void => {
+        const onError = (error: Error): void => {
+          if (closed) return;
+          closed = true;
+          cleanup();
+          controller.error(error);
+        };
+
+        const onClose = (): void => {
+          if (closed) return;
+          closed = true;
+          cleanup();
+          if (upstreamRes.complete) {
+            controller.close();
+          } else {
+            controller.error(new Error('Upstream response closed prematurely'));
+          }
+        };
+
+        const onAbort = (): void => {
+          if (closed) return;
+          closed = true;
+          cleanup();
+          upstreamRes.destroy();
+          upstreamReq.destroy();
+          try {
+            controller.close();
+          } catch {}
+        };
+
+        cleanup = () => {
+          upstreamRes.off('data', onData);
+          upstreamRes.off('end', onEnd);
+          upstreamRes.off('close', onClose);
+          signal.removeEventListener('abort', onAbort);
+        };
+
+        upstreamRes.on('data', onData);
+        upstreamRes.on('end', onEnd);
+        upstreamRes.on('error', onError);
+        upstreamRes.on('close', onClose);
+
+        if (signal.aborted) {
+          onAbort();
+        } else {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      },
+      pull() {
+        if (!closed && !upstreamRes.destroyed) {
+          upstreamRes.resume();
+        }
+      },
+      cancel() {
         if (closed) return;
         closed = true;
         cleanup();
         upstreamRes.destroy();
         upstreamReq.destroy();
-        try {
-          controller.close();
-        } catch {}
-      };
-
-      cleanup = () => {
-        upstreamRes.off('data', onData);
-        upstreamRes.off('end', onEnd);
-        upstreamRes.off('close', onClose);
-        signal.removeEventListener('abort', onAbort);
-      };
-
-      upstreamRes.on('data', onData);
-      upstreamRes.on('end', onEnd);
-      upstreamRes.on('error', onError);
-      upstreamRes.on('close', onClose);
-
-      if (signal.aborted) {
-        onAbort();
-      } else {
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
+      },
     },
-    pull() {
-      if (!closed && !upstreamRes.destroyed) {
-        upstreamRes.resume();
-      }
-    },
-    cancel() {
-      if (closed) return;
-      closed = true;
-      cleanup();
-      upstreamRes.destroy();
-      upstreamReq.destroy();
-    },
-  });
+    new ByteLengthQueuingStrategy({ highWaterMark: STREAM_HIGH_WATER_MARK }),
+  );
 }
 
 export async function proxyToBackend(request: NextRequest, targetPath: string): Promise<Response> {

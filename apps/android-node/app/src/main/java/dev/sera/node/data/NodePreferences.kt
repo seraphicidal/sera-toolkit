@@ -85,7 +85,10 @@ data class NodeSettings(
         if (enableAllProviders) addAll(ALL_OTHER_PROVIDER_IDS)
     }
 
-    fun toRuntimeConfig(workDirPath: String): NodeRuntimeConfig {
+    fun toRuntimeConfig(
+        workDirPath: String,
+        isMeteredNetwork: Boolean = false,
+    ): NodeRuntimeConfig {
         return NodeRuntimeConfig(
             apiBaseUrl = normalizeBaseUrl(apiBaseUrl),
             nodeToken = nodeToken.trim(),
@@ -100,6 +103,7 @@ data class NodeSettings(
             redditClientSecret = redditClientSecret.trim().ifEmpty { null },
             preferredCapacity = preferredCapacity.coerceIn(1, 8),
             workDirPath = workDirPath,
+            isMeteredNetwork = isMeteredNetwork,
         )
     }
 

@@ -6,6 +6,7 @@ import dev.sera.node.data.NonRetryableUploadException
 import dev.sera.node.data.TaskCancelledException
 import dev.sera.node.data.UploadOffsetMismatchException
 import dev.sera.node.model.NetworkState
+import dev.sera.node.model.NetworkTransport
 import kotlinx.coroutines.CancellationException
 import java.io.IOException
 import kotlin.math.max
@@ -24,6 +25,15 @@ object NodeServicePolicy {
     const val PROGRESS_429_BASE_BACKOFF_MS = 2_000L
     const val PROGRESS_429_MAX_BACKOFF_MS = 15_000L
     const val MAX_UPLOAD_RETRIES = 4
+    const val WIFI_UPLOAD_CONCURRENCY = 4
+    const val CELLULAR_UPLOAD_CONCURRENCY = 3
+
+    fun uploadConcurrencyFor(networkState: NetworkState): Int =
+        if (networkState.transport == NetworkTransport.CELLULAR || networkState.isMetered) {
+            CELLULAR_UPLOAD_CONCURRENCY
+        } else {
+            WIFI_UPLOAD_CONCURRENCY
+        }
 
     fun effectiveProgressThrottleMs(activeTaskCount: Int): Long {
         val scaled = activeTaskCount.coerceAtLeast(1).toLong() * PROGRESS_PER_TASK_BUDGET_MS

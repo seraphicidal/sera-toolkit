@@ -78,22 +78,27 @@ sealed interface ShareUiState {
         val maxItems: Int = MAX_SELECTED_ITEMS,
         val nodesOffline: Boolean = false,
     ) : ShareUiState {
-        val activeKinds: List<MediaKind>
-            get() = SelectionLogic.availableKinds(info, selectedIds)
+        val activeKinds: List<MediaKind> by lazy(LazyThreadSafetyMode.NONE) {
+            SelectionLogic.availableKinds(info, selectedIds)
+        }
 
-        val effectiveKind: MediaKind
-            get() = if (selectedKind in activeKinds) selectedKind else activeKinds.firstOrNull() ?: selectedKind
+        val effectiveKind: MediaKind by lazy(LazyThreadSafetyMode.NONE) {
+            if (selectedKind in activeKinds) selectedKind else activeKinds.firstOrNull() ?: selectedKind
+        }
 
-        val activeLabels: List<String>
-            get() = SelectionLogic.qualityLabels(info, effectiveKind, selectedIds)
+        val activeLabels: List<String> by lazy(LazyThreadSafetyMode.NONE) {
+            SelectionLogic.qualityLabels(info, effectiveKind, selectedIds)
+        }
 
-        val effectiveLabel: String?
-            get() = selectedLabel?.takeIf { it in activeLabels }
+        val effectiveLabel: String? by lazy(LazyThreadSafetyMode.NONE) {
+            selectedLabel?.takeIf { it in activeLabels }
                 ?: SelectionLogic.preferredLabelForKind(info, effectiveKind, selectedIds)
                 ?: activeLabels.firstOrNull()
+        }
 
-        val selection: ResolvedSelection
-            get() = SelectionLogic.resolveSelection(info, selectedIds, effectiveKind, effectiveLabel)
+        val selection: ResolvedSelection by lazy(LazyThreadSafetyMode.NONE) {
+            SelectionLogic.resolveSelection(info, selectedIds, effectiveKind, effectiveLabel)
+        }
     }
 }
 

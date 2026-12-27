@@ -1,5 +1,13 @@
 import type { Job, JobError, JobProgress, JobResult, JobState } from '@sera/contracts/types';
 import type { JobSpec } from '../jobs/runner.js';
+import type { ResolvedMedia } from '../providers/types.js';
+
+export interface JobResolutionSnapshot {
+  readonly resolvedMedia?: ResolvedMedia;
+  readonly rawInfoJson?: string;
+  readonly rawInfoUrl?: string;
+  readonly resolvedAt?: number;
+}
 
 export interface JobRecord {
   readonly id: string;
@@ -44,6 +52,8 @@ export interface JobBackend {
   submit(record: JobRecord): Promise<void>;
 
   get(id: string): Promise<JobRecord | undefined>;
+
+  consumeSnapshot?(id: string): Promise<JobResolutionSnapshot | undefined>;
 
   patch(id: string, patch: JobPatch): Promise<JobRecord | undefined>;
 

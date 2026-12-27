@@ -218,6 +218,7 @@ export class RemoteOverHttp implements RemoteExtraction {
     let seenStep: string | undefined;
     let seenPercent: number | undefined;
     let seenClaimedBy: string | undefined;
+    let seenBytesDownloaded: number | undefined;
     let settledRemotely = false;
 
     try {
@@ -248,6 +249,11 @@ export class RemoteOverHttp implements RemoteExtraction {
           error?: { code: string; message?: string; detail?: string };
         }>(response, 'invalid extraction status response');
 
+        const prevClaimedBy = seenClaimedBy;
+        const prevStep = seenStep;
+        const prevPercent = seenPercent;
+        const prevBytesDownloaded = seenBytesDownloaded;
+
         if (
           state.nodeTaskId &&
           VALID_TASK_ID.test(state.nodeTaskId) &&
@@ -264,6 +270,7 @@ export class RemoteOverHttp implements RemoteExtraction {
           options.onProgress?.(state.progress);
           seenStep = state.progress.step;
           seenPercent = state.progress.percent;
+          seenBytesDownloaded = state.progress.bytesDownloaded;
         }
         if (state.state === 'done') {
           settledRemotely = true;
@@ -282,8 +289,14 @@ export class RemoteOverHttp implements RemoteExtraction {
           });
         }
 
-        if (reqDuration < 200) {
-          await new Promise((done) => setTimeout(done, this.pollIntervalMs));
+        const changed =
+          seenClaimedBy !== prevClaimedBy ||
+          seenStep !== prevStep ||
+          seenPercent !== prevPercent ||
+          seenBytesDownloaded !== prevBytesDownloaded;
+
+        if (state.state === 'pending' && !changed && reqDuration < 200) {
+          await abortableSleep(this.pollIntervalMs, options.signal);
         }
       }
     } catch (error) {
@@ -337,4 +350,20 @@ export class RemoteOverHttp implements RemoteExtraction {
     }
     return response;
   }
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(seraError('CANCELLED'));
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(seraError('CANCELLED'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }

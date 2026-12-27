@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import java.io.File
 import java.net.URI
@@ -43,6 +44,7 @@ class TaskActivityStore(
     private val ioLock = Any()
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val writeChannel = Channel<Unit>(Channel.CONFLATED)
+    private val immediateFlushChannel = Channel<Unit>(Channel.CONFLATED)
     private val entriesFile = File(storageDir, "task_activity_history.json")
     private val labelsFile = File(storageDir, "task_ip_labels.json")
 
@@ -68,6 +70,15 @@ class TaskActivityStore(
             ioScope.launch {
                 loadFromDisk()
                 for (signal in writeChannel) {
+                    if (immediateFlushChannel.tryReceive().isFailure) {
+                        withTimeoutOrNull(WRITE_DEBOUNCE_MS) {
+                            immediateFlushChannel.receive()
+                        }
+                    }
+                    while (writeChannel.tryReceive().isSuccess) {
+                    }
+                    while (immediateFlushChannel.tryReceive().isSuccess) {
+                    }
                     flushPendingWrites()
                 }
             }
@@ -164,7 +175,7 @@ class TaskActivityStore(
             _entries.value = emptyList()
             entriesDirty = true
         }
-        requestPersist()
+        requestPersist(immediate = true)
     }
 
     private fun upsertEntries(incomingList: List<TaskActivityEntry>) {
@@ -242,8 +253,11 @@ class TaskActivityStore(
         }
     }
 
-    private fun requestPersist() {
+    private fun requestPersist(immediate: Boolean = false) {
         if (persistAsync) {
+            if (immediate) {
+                immediateFlushChannel.trySend(Unit)
+            }
             writeChannel.trySend(Unit)
         } else {
             flushPendingWrites()
@@ -290,6 +304,7 @@ class TaskActivityStore(
 
     companion object {
         const val DEFAULT_MAX_ENTRIES = 250
+        private const val WRITE_DEBOUNCE_MS = 500L
         const val STATUS_RUNNING = "running"
         const val STATUS_SUCCEEDED = "succeeded"
         const val STATUS_FAILED = "failed"

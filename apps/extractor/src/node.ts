@@ -108,6 +108,16 @@ export function parseNodePriority(raw: string | undefined): number | undefined {
   return Math.max(-1000, Math.min(1000, parsed));
 }
 
+const DEFAULT_NODE_CONCURRENCY = 2;
+const MAX_NODE_CONCURRENCY = 8;
+
+export function parseNodeConcurrency(raw: string | undefined): number {
+  if (!raw?.trim()) return DEFAULT_NODE_CONCURRENCY;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed)) return DEFAULT_NODE_CONCURRENCY;
+  return Math.max(1, Math.min(MAX_NODE_CONCURRENCY, parsed));
+}
+
 export function taskSubtitles(task: Pick<RemoteTask, 'subtitles'>): RemoteTask['subtitles'] {
   const subtitles = task.subtitles;
   if (subtitles === undefined) return undefined;
@@ -144,6 +154,7 @@ export interface NodeOptions {
   readonly providers: readonly string[];
   readonly role?: NodeRole;
   readonly priority?: number;
+  readonly concurrency?: number;
 }
 
 const IDLE_BACKOFF_MS = 2_000;
@@ -153,6 +164,7 @@ const PROGRESS_INTERVAL_MS = 1_000;
 const PROGRESS_THROTTLE_MS = 250;
 const AUTH_BACKOFF_MS = 30_000;
 const MAX_AUTH_FAILURES = 3;
+const UPLOAD_HIGH_WATER_MARK = 512 * 1024;
 
 class FatalAuthError extends Error {
   constructor(status: number) {
@@ -235,10 +247,13 @@ export class ExtractionNode {
   private readonly providers: string[];
   private readonly role: NodeRole;
   private readonly priority: number | undefined;
+  private readonly concurrency: number;
   private readonly features: NodeFeature[];
   private stopping = false;
+  private stopController = new AbortController();
   private claimAbort: AbortController | undefined;
-  private taskAbort: AbortController | undefined;
+  private readonly taskAborts = new Set<AbortController>();
+  private readonly inFlight = new Set<Promise<void>>();
 
   constructor(
     options: NodeOptions,
@@ -256,6 +271,11 @@ export class ExtractionNode {
     this.providers = nodeProviders(options.providers, config);
     this.role = options.role ?? 'primary';
     this.priority = options.priority;
+    const rawConcurrency =
+      options.concurrency ?? parseNodeConcurrency(process.env.SERA_NODE_CONCURRENCY);
+    this.concurrency = Number.isFinite(rawConcurrency)
+      ? Math.max(1, Math.min(MAX_NODE_CONCURRENCY, Math.floor(rawConcurrency)))
+      : DEFAULT_NODE_CONCURRENCY;
     this.features = nodeFeatures(config);
 
     if (!this.apiUrl || !this.token) {
@@ -265,11 +285,17 @@ export class ExtractionNode {
 
   stop(): void {
     this.stopping = true;
+    this.stopController.abort();
     this.claimAbort?.abort();
-    this.taskAbort?.abort();
+    for (const abort of this.taskAborts) {
+      abort.abort();
+    }
   }
 
   async run(): Promise<void> {
+    if (!this.stopping && this.stopController.signal.aborted) {
+      this.stopController = new AbortController();
+    }
     let backoff = ERROR_BACKOFF_MS;
     let authFailures = 0;
     this.logger.info(
@@ -280,6 +306,7 @@ export class ExtractionNode {
         networkClass: this.networkClass,
         role: this.role,
         ...(this.priority !== undefined ? { priority: this.priority } : {}),
+        concurrency: this.concurrency,
         features: this.features,
       },
       'extraction node started',
@@ -287,12 +314,20 @@ export class ExtractionNode {
 
     try {
       while (!this.stopping) {
+        if (this.inFlight.size >= this.concurrency) {
+          await Promise.race(this.inFlight);
+          continue;
+        }
         try {
           const task = await this.claim();
           backoff = ERROR_BACKOFF_MS;
           authFailures = 0;
           if (!task || this.stopping) continue;
-          await this.handle(task);
+          const runPromise = this.handle(task);
+          this.inFlight.add(runPromise);
+          void runPromise.finally(() => {
+            this.inFlight.delete(runPromise);
+          });
         } catch (error) {
           if (this.stopping) break;
           if (error instanceof FatalAuthError) {
@@ -302,7 +337,7 @@ export class ExtractionNode {
               'extraction node token rejected by API',
             );
             if (authFailures >= MAX_AUTH_FAILURES) throw error;
-            await sleep(AUTH_BACKOFF_MS);
+            await abortableSleep(AUTH_BACKOFF_MS, this.stopController.signal);
             continue;
           }
           authFailures = 0;
@@ -310,11 +345,14 @@ export class ExtractionNode {
             { err: error instanceof Error ? error.message : String(error), backoffMs: backoff },
             'could not reach the SERA API',
           );
-          await sleep(backoff);
+          await abortableSleep(backoff, this.stopController.signal);
           backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);
         }
       }
     } finally {
+      if (this.inFlight.size > 0) {
+        await Promise.allSettled([...this.inFlight]);
+      }
       if (this.stopping) {
         await this.disconnect();
       }
@@ -342,7 +380,7 @@ export class ExtractionNode {
         {
           nodeId: this.nodeId,
           providers: this.providers,
-          capacity: 1,
+          capacity: this.concurrency,
           networkClass: this.networkClass,
           role: this.role,
           ...(this.priority !== undefined ? { priority: this.priority } : {}),
@@ -353,7 +391,9 @@ export class ExtractionNode {
       );
       if (response.status === 204) {
         await response.body?.cancel().catch(() => undefined);
-        if (!this.stopping && Date.now() - startedAt < 5_000) await sleep(IDLE_BACKOFF_MS);
+        if (!this.stopping && Date.now() - startedAt < 5_000) {
+          await abortableSleep(IDLE_BACKOFF_MS, this.stopController.signal);
+        }
         return undefined;
       }
       if (response.status === 401 || response.status === 403) {
@@ -400,7 +440,7 @@ export class ExtractionNode {
     }
     const started = Date.now();
     const abort = new AbortController();
-    this.taskAbort = abort;
+    this.taskAborts.add(abort);
     let currentProgress: RemoteProgress = { percent: 0, step: 'Working' };
     let lastSentAt = 0;
     let finished = false;
@@ -511,7 +551,7 @@ export class ExtractionNode {
       finished = true;
       pendingProgress = undefined;
       clearInterval(heartbeat);
-      if (this.taskAbort === abort) this.taskAbort = undefined;
+      this.taskAborts.delete(abort);
     }
   }
 
@@ -691,7 +731,7 @@ export class ExtractionNode {
       if (abort.signal.aborted) throw seraError('CANCELLED');
 
       if (attempt > 0) {
-        await sleep(UPLOAD_RETRY_BASE_MS * attempt);
+        await abortableSleep(UPLOAD_RETRY_BASE_MS * attempt, abort.signal);
         if (abort.signal.aborted) throw seraError('CANCELLED');
         if (authoritativeOffset) {
           authoritativeOffset = false;
@@ -709,11 +749,15 @@ export class ExtractionNode {
       if (offset > 0) query.set('offset', String(offset));
       const remaining = Math.max(0, totalSize - offset);
       let sent = offset;
-      const stream = createReadStream(path, { start: offset });
+      const stream = createReadStream(path, {
+        start: offset,
+        highWaterMark: UPLOAD_HIGH_WATER_MARK,
+      });
       let trackingStream: Transform | undefined;
       let bodyStream: ReadableStream<Uint8Array>;
       if (onProgress) {
         trackingStream = new Transform({
+          highWaterMark: UPLOAD_HIGH_WATER_MARK,
           transform(chunk: Buffer, _encoding, callback) {
             sent += chunk.length;
             onProgress(sent);
@@ -896,4 +940,17 @@ export class ExtractionNode {
   }
 }
 
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}

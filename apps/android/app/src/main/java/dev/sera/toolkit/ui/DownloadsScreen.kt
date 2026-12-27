@@ -221,20 +221,29 @@ private fun ActiveDownloadCard(
     onCancel: () -> Unit,
 ) {
     val palette = LocalSeraPalette.current
-    val speed = Formatters.formatSpeed(task.speedBytesPerSecond)
-    val eta = Formatters.formatEta(task.etaSeconds)
     val fileInfo = if (task.currentFile != null && task.totalFiles != null && task.totalFiles > 1) {
         stringResource(R.string.downloads_file_progress, task.currentFile, task.totalFiles)
     } else {
         ""
     }
-    val metaLine = listOfNotNull(
-        task.step.takeIf { it.isNotBlank() },
-        if (!task.indeterminate && task.percent in 1..100) "${task.percent}%" else null,
-        speed.takeIf { it.isNotEmpty() },
-        eta.takeIf { it.isNotEmpty() },
-        fileInfo.takeIf { it.isNotEmpty() },
-    ).joinToString(" · ")
+    val metaLine = remember(
+        task.step,
+        task.indeterminate,
+        task.percent,
+        task.speedBytesPerSecond,
+        task.etaSeconds,
+        fileInfo,
+    ) {
+        val speed = Formatters.formatSpeed(task.speedBytesPerSecond)
+        val eta = Formatters.formatEta(task.etaSeconds)
+        listOfNotNull(
+            task.step.takeIf { it.isNotBlank() },
+            if (!task.indeterminate && task.percent in 1..100) "${task.percent}%" else null,
+            speed.takeIf { it.isNotEmpty() },
+            eta.takeIf { it.isNotEmpty() },
+            fileInfo.takeIf { it.isNotEmpty() },
+        ).joinToString(" · ")
+    }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -395,19 +404,21 @@ private fun HistoryDownloadCard(
     onRemove: () -> Unit,
 ) {
     val palette = LocalSeraPalette.current
-    val sizeText = Formatters.formatBytes(entry.sizeBytes)
-    val timeAgo = HistoryModel.timeAgo(entry.savedAt)
+    val sizeText = remember(entry.sizeBytes) { Formatters.formatBytes(entry.sizeBytes) }
+    val timeAgo = remember(entry.savedAt) { HistoryModel.timeAgo(entry.savedAt) }
     val filesLabel = if (entry.fileCount != null && entry.fileCount > 1) {
         stringResource(R.string.downloads_files_saved, entry.fileCount)
     } else {
         ""
     }
-    val metaParts = listOfNotNull(
-        entry.source.takeIf { it.isNotBlank() },
-        filesLabel.takeIf { it.isNotEmpty() },
-        sizeText.takeIf { it.isNotEmpty() },
-        timeAgo.takeIf { it.isNotEmpty() },
-    ).joinToString(" · ")
+    val metaParts = remember(entry.source, filesLabel, sizeText, timeAgo) {
+        listOfNotNull(
+            entry.source.takeIf { it.isNotBlank() },
+            filesLabel.takeIf { it.isNotEmpty() },
+            sizeText.takeIf { it.isNotEmpty() },
+            timeAgo.takeIf { it.isNotEmpty() },
+        ).joinToString(" · ")
+    }
     val hasLocalFile = !entry.localUri.isNullOrBlank()
 
     Surface(

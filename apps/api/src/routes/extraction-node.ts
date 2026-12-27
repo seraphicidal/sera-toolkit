@@ -119,6 +119,7 @@ const nodeClaimSchema = claimSchema.extend({
 
 const RESOLVED_BODY_LIMIT = 4 * 1024 * 1024;
 const UPLOAD_LEASE_RENEW_INTERVAL_MS = 5_000;
+const UPLOAD_HIGH_WATER_MARK = 512 * 1024;
 
 interface ParsedContentRange {
   readonly start: number;
@@ -790,6 +791,7 @@ export function registerExtractionNodeRoutes(
           let receivedThisRequest = 0;
           let lastLeaseRenewAt = Date.now();
           const limiter = new Transform({
+            highWaterMark: UPLOAD_HIGH_WATER_MARK,
             transform(chunk: Buffer, _encoding, done) {
               if (extractionNodes.isCancelled(taskId) || entry.generation !== myGeneration) {
                 done(seraError('CANCELLED'));
@@ -846,8 +848,8 @@ export function registerExtractionNodeRoutes(
 
           const writeStream =
             startOffset === 0
-              ? createWriteStream(path, { flags: 'w' })
-              : createWriteStream(path, { flags: 'a' });
+              ? createWriteStream(path, { flags: 'w', highWaterMark: UPLOAD_HIGH_WATER_MARK })
+              : createWriteStream(path, { flags: 'a', highWaterMark: UPLOAD_HIGH_WATER_MARK });
 
           try {
             await pipeline(request.raw, limiter, writeStream, {

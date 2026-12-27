@@ -294,7 +294,7 @@ const ItemTile = memo(function ItemTile({
         }
       }}
       className={cx(
-        'group relative flex flex-col overflow-hidden rounded-xl border transition-all duration-150',
+        'group relative flex flex-col overflow-hidden rounded-xl border transition-all duration-150 [contain-intrinsic-size:auto_150px] [content-visibility:auto]',
         disabled
           ? 'cursor-not-allowed border-[var(--color-line)] bg-[var(--color-surface)] opacity-45'
           : selected
@@ -325,12 +325,13 @@ const ItemTile = memo(function ItemTile({
             decoding="async"
             onError={() => {
               if (!safeThumbnail) return;
-              if (retries < 2) {
+              const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+              if (!isOffline && retries < 1) {
                 const nextRetry = retries + 1;
                 if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
                 retryTimerRef.current = setTimeout(
                   () => setRetryState({ url: safeThumbnail, count: nextRetry }),
-                  1000 * nextRetry,
+                  1000,
                 );
               } else {
                 setFailedThumbnail(safeThumbnail);

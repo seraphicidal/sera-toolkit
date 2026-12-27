@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { Job } from '@sera/contracts/types';
-import { mergeJobUpdate } from './use-job';
+import {
+  hasJobPollChanged,
+  MAX_POLL_INTERVAL_MS,
+  mergeJobUpdate,
+  nextPollDelayMs,
+  POLL_INTERVAL_MS,
+} from './use-job';
 
 function makeJob(overrides: Partial<Job> = {}): Job {
   return {
@@ -110,5 +116,66 @@ describe('mergeJobUpdate', () => {
       updatedAt: '2026-10-04T10:00:11.000Z',
     });
     expect(mergeJobUpdate(prev, regressed)).toBe(prev);
+  });
+});
+
+describe('nextPollDelayMs', () => {
+  it('stays at POLL_INTERVAL_MS on first poll and whenever state, step, or percent changes', () => {
+    const first = makeJob({ state: 'downloading', step: 'Downloading', progress: { percent: 10 } });
+    const morePercent = makeJob({
+      state: 'downloading',
+      step: 'Downloading',
+      progress: { percent: 25 },
+    });
+    const newStep = makeJob({
+      state: 'downloading',
+      step: 'Merging streams',
+      progress: { percent: 25 },
+    });
+    const newState = makeJob({
+      state: 'converting',
+      step: 'Merging streams',
+      progress: { percent: 25 },
+    });
+
+    expect(POLL_INTERVAL_MS).toBe(1_000);
+    expect(MAX_POLL_INTERVAL_MS).toBe(3_000);
+    expect(hasJobPollChanged(undefined, first)).toBe(true);
+    expect(nextPollDelayMs(undefined, first, POLL_INTERVAL_MS)).toBe(POLL_INTERVAL_MS);
+    expect(nextPollDelayMs(first, morePercent, 3_000)).toBe(POLL_INTERVAL_MS);
+    expect(nextPollDelayMs(morePercent, newStep, 3_000)).toBe(POLL_INTERVAL_MS);
+    expect(nextPollDelayMs(newStep, newState, 3_000)).toBe(POLL_INTERVAL_MS);
+  });
+
+  it('backs off gently up to 3000ms on identical consecutive polls and resets on any change', () => {
+    const stagnant = makeJob({
+      state: 'downloading',
+      step: 'Downloading',
+      progress: { percent: 42 },
+    });
+    const same = makeJob({
+      state: 'downloading',
+      step: 'Downloading',
+      progress: { percent: 42 },
+    });
+
+    expect(hasJobPollChanged(stagnant, same)).toBe(false);
+    const delay1 = nextPollDelayMs(stagnant, same, POLL_INTERVAL_MS);
+    const delay2 = nextPollDelayMs(stagnant, same, delay1);
+    const delay3 = nextPollDelayMs(stagnant, same, delay2);
+    const delay4 = nextPollDelayMs(stagnant, same, delay3);
+
+    expect(delay1).toBe(1_500);
+    expect(delay2).toBe(2_250);
+    expect(delay3).toBe(3_000);
+    expect(delay4).toBe(3_000);
+
+    const moved = makeJob({
+      state: 'downloading',
+      step: 'Downloading',
+      progress: { percent: 43 },
+    });
+    expect(nextPollDelayMs(same, moved, delay4)).toBe(POLL_INTERVAL_MS);
+    expect(nextPollDelayMs(stagnant, same, 8_000)).toBe(MAX_POLL_INTERVAL_MS);
   });
 });

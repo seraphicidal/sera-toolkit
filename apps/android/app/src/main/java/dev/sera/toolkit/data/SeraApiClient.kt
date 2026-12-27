@@ -31,6 +31,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
+import okhttp3.Cache
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -41,10 +44,12 @@ import okhttp3.ResponseBody
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
+import java.io.File
 import java.io.IOException
 import java.time.Instant
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -57,7 +62,7 @@ class SeraApiException(
 ) : Exception(apiError.message)
 
 class SeraApiClient(
-    val httpClient: OkHttpClient = defaultHttpClient(),
+    httpClientProvider: () -> OkHttpClient = { defaultHttpClient() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val sleeper: suspend (Long) -> Unit = { delay(it) },
     private val streamGraceMs: Long = STREAM_GRACE_MS,
@@ -66,17 +71,78 @@ class SeraApiClient(
     private val maxConsecutivePollFailures: Int = DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES,
     private val maxObserveDurationMs: Long = DEFAULT_MAX_OBSERVE_DURATION_MS,
     private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val serviceInfoCacheTtlMs: Long = DEFAULT_SERVICE_INFO_CACHE_TTL_MS,
 ) {
-    private val sseClient: OkHttpClient by lazy {
+    constructor(
+        httpClient: OkHttpClient,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        sleeper: suspend (Long) -> Unit = { delay(it) },
+        streamGraceMs: Long = STREAM_GRACE_MS,
+        pollIntervalMs: Long = POLL_INTERVAL_MS,
+        maxRateLimitRetries: Int = DEFAULT_RATE_LIMIT_RETRIES,
+        maxConsecutivePollFailures: Int = DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES,
+        maxObserveDurationMs: Long = DEFAULT_MAX_OBSERVE_DURATION_MS,
+        nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+        serviceInfoCacheTtlMs: Long = DEFAULT_SERVICE_INFO_CACHE_TTL_MS,
+    ) : this(
+        httpClientProvider = { httpClient },
+        ioDispatcher = ioDispatcher,
+        sleeper = sleeper,
+        streamGraceMs = streamGraceMs,
+        pollIntervalMs = pollIntervalMs,
+        maxRateLimitRetries = maxRateLimitRetries,
+        maxConsecutivePollFailures = maxConsecutivePollFailures,
+        maxObserveDurationMs = maxObserveDurationMs,
+        nowMillis = nowMillis,
+        serviceInfoCacheTtlMs = serviceInfoCacheTtlMs,
+    )
+
+    private data class CachedServiceInfo(
+        val value: ServiceInfo,
+        val cachedAtMonoMs: Long,
+    )
+
+    private val httpClientLazy = lazy(httpClientProvider)
+    val httpClient: OkHttpClient
+        get() = httpClientLazy.value
+
+    private val sseClientLazy = lazy {
         httpClient.newBuilder()
             .readTimeout(SSE_IDLE_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(false)
             .build()
     }
 
+    private val serviceInfoCache = ConcurrentHashMap<String, CachedServiceInfo>()
+
     private val json = SeraJson
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    private suspend fun resolvedHttpClient(): OkHttpClient {
+        return if (httpClientLazy.isInitialized()) {
+            httpClientLazy.value
+        } else {
+            withContext(ioDispatcher) { httpClientLazy.value }
+        }
+    }
+
+    private suspend fun resolvedSseClient(): OkHttpClient {
+        return if (sseClientLazy.isInitialized()) {
+            sseClientLazy.value
+        } else {
+            withContext(ioDispatcher) { sseClientLazy.value }
+        }
+    }
+
+    fun invalidateServiceInfoCache(baseUrl: String? = null) {
+        if (baseUrl == null) {
+            serviceInfoCache.clear()
+        } else {
+            val normalized = parseBaseUrlOrNull(baseUrl) ?: return
+            serviceInfoCache.remove(normalized)
+        }
+    }
 
     suspend fun fetchHealth(baseUrl: String): HealthReport {
         val request = Request.Builder()
@@ -87,12 +153,33 @@ class SeraApiClient(
         return executeJson(request)
     }
 
-    suspend fun fetchServiceInfo(baseUrl: String): ServiceInfo {
+    suspend fun fetchServiceInfo(
+        baseUrl: String,
+        forceRefresh: Boolean = false,
+    ): ServiceInfo {
+        val normalizedBase = requireBaseUrl(baseUrl)
+        val now = nowMillis()
+        if (!forceRefresh && serviceInfoCacheTtlMs > 0L) {
+            val cached = serviceInfoCache[normalizedBase]
+            if (cached != null && now - cached.cachedAtMonoMs < serviceInfoCacheTtlMs) {
+                return cached.value
+            }
+        }
         val request = Request.Builder()
-            .url("${requireBaseUrl(baseUrl)}/api/info")
+            .url("$normalizedBase/api/info")
             .get()
             .build()
-        return executeJson(request)
+        val loaded = executeJson<ServiceInfo>(request)
+        if (serviceInfoCacheTtlMs > 0L) {
+            if (serviceInfoCache.size >= MAX_SERVICE_INFO_CACHE_ENTRIES && !serviceInfoCache.containsKey(normalizedBase)) {
+                serviceInfoCache.clear()
+            }
+            serviceInfoCache[normalizedBase] = CachedServiceInfo(
+                value = loaded,
+                cachedAtMonoMs = nowMillis(),
+            )
+        }
+        return loaded
     }
 
     suspend fun resolveMedia(baseUrl: String, url: String): MediaInfo {
@@ -148,7 +235,7 @@ class SeraApiClient(
             .delete()
             .build()
         return try {
-            val call = httpClient.newCall(request)
+            val call = resolvedHttpClient().newCall(request)
             withCallCancellation(call) {
                 call.awaitResponse().use { response ->
                     response.isSuccessful
@@ -317,7 +404,7 @@ class SeraApiClient(
             .header("Accept", "text/event-stream")
             .build()
 
-        val factory = EventSources.createFactory(sseClient)
+        val factory = EventSources.createFactory(resolvedSseClient())
         val createdEventSource = factory.newEventSource(
             request,
             object : EventSourceListener() {
@@ -352,9 +439,20 @@ class SeraApiClient(
                     t: Throwable?,
                     response: Response?,
                 ) {
-                    if (!stopped.get()) {
-                        startPolling()
+                    if (stopped.get()) return
+                    val statusCode = response?.code
+                    if (statusCode == 404 || statusCode == 410) {
+                        emitTerminalFailure(
+                            error = JobError(
+                                code = if (statusCode == 410) ErrorCodes.EXPIRED else ErrorCodes.NOT_FOUND,
+                                message = "That download has expired.",
+                                retryable = false,
+                            ),
+                            state = JobState.EXPIRED,
+                        )
+                        return
                     }
+                    startPolling()
                 }
 
                 override fun onClosed(eventSource: EventSource) {
@@ -420,7 +518,7 @@ class SeraApiClient(
         while (true) {
             currentCoroutineContext().ensureActive()
             val outcome = try {
-                val call = httpClient.newCall(request)
+                val call = resolvedHttpClient().newCall(request)
                 withCallCancellation(call) {
                     call.awaitResponse().use { res ->
                         withContext(ioDispatcher) {
@@ -514,12 +612,15 @@ class SeraApiClient(
     }
 
     companion object {
-        const val STREAM_GRACE_MS = 6_000L
-        const val POLL_INTERVAL_MS = 1_500L
+        const val STREAM_GRACE_MS = 2_500L
+        const val POLL_INTERVAL_MS = 800L
         const val SSE_IDLE_READ_TIMEOUT_MS = 90_000L
         const val DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES = 12
         const val DEFAULT_MAX_OBSERVE_DURATION_MS = 30L * 60L * 1_000L
-        private const val MAX_POLL_INTERVAL_MS = 4_000L
+        const val DEFAULT_SERVICE_INFO_CACHE_TTL_MS = 60_000L
+        private const val MAX_SERVICE_INFO_CACHE_ENTRIES = 16
+        private const val HTTP_CACHE_MAX_BYTES = 10L * 1024L * 1024L
+        private const val MAX_POLL_INTERVAL_MS = 2_000L
         private const val DEFAULT_RATE_LIMIT_RETRIES = 2
         private const val DEFAULT_RETRY_AFTER_SECONDS = 2L
         private const val MAX_AUTO_RETRY_AFTER_SECONDS = 60L
@@ -593,14 +694,23 @@ class SeraApiClient(
             return trimmed
         }
 
-        fun defaultHttpClient(): OkHttpClient {
-            return OkHttpClient.Builder()
+        fun defaultHttpClient(cacheDir: File? = null): OkHttpClient {
+            val dispatcher = Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 16
+            }
+            val builder = OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .connectionPool(ConnectionPool(12, 5, TimeUnit.MINUTES))
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(60, TimeUnit.SECONDS)
                 .writeTimeout(30, TimeUnit.SECONDS)
                 .followRedirects(false)
                 .followSslRedirects(false)
-                .build()
+            if (cacheDir != null) {
+                builder.cache(Cache(cacheDir, HTTP_CACHE_MAX_BYTES))
+            }
+            return builder.build()
         }
 
         fun parseBaseUrlOrNull(raw: String): String? {

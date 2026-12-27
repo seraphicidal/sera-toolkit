@@ -203,9 +203,24 @@ class ErrorClassificationAndUtilsTest {
             runtimePaths = YtdlpRuntimePaths(),
         )
         assertEquals(1, defaultArgs.count { it == "--concurrent-fragments" })
-        assertEquals("4", defaultArgs[defaultArgs.indexOf("--concurrent-fragments") + 1])
+        assertEquals("8", defaultArgs[defaultArgs.indexOf("--concurrent-fragments") + 1])
         assertEquals(1, defaultArgs.count { it == "--buffer-size" })
-        assertEquals("64K", defaultArgs[defaultArgs.indexOf("--buffer-size") + 1])
+        assertEquals("256K", defaultArgs[defaultArgs.indexOf("--buffer-size") + 1])
+
+        val meteredArgs = YtdlpCommandBuilder.buildDownloadArgs(
+            options = YtdlpDownloadOptions(
+                url = "https://www.youtube.com/watch?v=abc",
+                format = "best",
+                workdir = File("/tmp/work"),
+                outputTemplate = "media.%(ext)s",
+                timeoutMs = 60_000L,
+                isMeteredNetwork = true,
+            ),
+            runtimePaths = YtdlpRuntimePaths(),
+        )
+        assertEquals(1, meteredArgs.count { it == "--concurrent-fragments" })
+        assertEquals("4", meteredArgs[meteredArgs.indexOf("--concurrent-fragments") + 1])
+        assertEquals("256K", meteredArgs[meteredArgs.indexOf("--buffer-size") + 1])
         val whitelistIdx = defaultArgs.indexOf("--downloader-args")
         assertTrue(whitelistIdx >= 0)
         assertEquals(
@@ -328,5 +343,251 @@ class ErrorClassificationAndUtilsTest {
             }
         }
         assertEquals(SeraErrorCode.CONVERSION_FAILED, shortTrimEx.code)
+    }
+
+    @Test
+    fun decouplesVideoAndAudioStreamCopyAndCopiesCompatibleTrimAudio() = runTest {
+        val capturedFfmpegArgs = mutableListOf<List<String>>()
+        var probeAudioCodec: String? = "aac"
+        val processor = FfmpegMediaProcessor(
+            object : MediaCommandExecutor {
+                override suspend fun dumpInfo(url: String, options: YtdlpProbeOptions) = throw UnsupportedOperationException()
+                override suspend fun download(options: YtdlpDownloadOptions) = Unit
+                override suspend fun downloadSubtitles(options: YtdlpSubtitleOptions) = throw UnsupportedOperationException()
+                override suspend fun probeMedia(path: File, timeoutMs: Long, isCancelled: () -> Boolean) = FfprobeResult(
+                    durationSeconds = 30.0,
+                    video = FfprobeVideoStream("h264", 1920, 1080),
+                    audio = probeAudioCodec?.let { FfprobeAudioStream(it, 2, 48000) },
+                )
+                override suspend fun keyframeAtOrBefore(path: File, seconds: Double, timeoutMs: Long, isCancelled: () -> Boolean) = 5.0
+                override suspend fun runFfmpeg(
+                    args: List<String>,
+                    workDir: File,
+                    timeoutMs: Long,
+                    onStdoutLine: ((String) -> Unit)?,
+                    isCancelled: () -> Boolean,
+                ): CommandOutput {
+                    capturedFfmpegArgs.add(args)
+                    return CommandOutput(0, "", "")
+                }
+            },
+        )
+
+        val expectedThreads = defaultFfmpegThreads()
+        assertTrue(expectedThreads in 2..4)
+
+        val h264OpusToMp4 = processor.buildConvertArgs(
+            input = File("in.mkv"),
+            output = File("out.mp4"),
+            spec = ConversionSpec.Video("mp4"),
+            source = FfprobeResult(
+                video = FfprobeVideoStream("h264", 1920, 1080),
+                audio = FfprobeAudioStream("opus", 2, 48000),
+            ),
+        )
+        assertEquals(expectedThreads.toString(), h264OpusToMp4[h264OpusToMp4.indexOf("-threads") + 1])
+        assertEquals("copy", h264OpusToMp4[h264OpusToMp4.indexOf("-c:v") + 1])
+        assertEquals("aac", h264OpusToMp4[h264OpusToMp4.indexOf("-c:a") + 1])
+        assertEquals("160k", h264OpusToMp4[h264OpusToMp4.indexOf("-b:a") + 1])
+        assertEquals("+faststart", h264OpusToMp4[h264OpusToMp4.indexOf("-movflags") + 1])
+        assertFalse(h264OpusToMp4.contains("libx264"))
+
+        val vp9AacToMp4 = processor.buildConvertArgs(
+            input = File("in.mkv"),
+            output = File("out.mp4"),
+            spec = ConversionSpec.Video("mp4"),
+            source = FfprobeResult(
+                video = FfprobeVideoStream("vp9", 1920, 1080),
+                audio = FfprobeAudioStream("aac", 2, 44100),
+            ),
+        )
+        assertEquals("libx264", vp9AacToMp4[vp9AacToMp4.indexOf("-c:v") + 1])
+        assertEquals("copy", vp9AacToMp4[vp9AacToMp4.indexOf("-c:a") + 1])
+        assertEquals("+faststart", vp9AacToMp4[vp9AacToMp4.indexOf("-movflags") + 1])
+
+        val vp9AacToWebm = processor.buildConvertArgs(
+            input = File("in.mkv"),
+            output = File("out.webm"),
+            spec = ConversionSpec.Video("webm"),
+            source = FfprobeResult(
+                video = FfprobeVideoStream("vp9", 1920, 1080),
+                audio = FfprobeAudioStream("aac", 2, 44100),
+            ),
+        )
+        assertEquals("copy", vp9AacToWebm[vp9AacToWebm.indexOf("-c:v") + 1])
+        assertEquals("libopus", vp9AacToWebm[vp9AacToWebm.indexOf("-c:a") + 1])
+        assertEquals("128k", vp9AacToWebm[vp9AacToWebm.indexOf("-b:a") + 1])
+        assertFalse(vp9AacToWebm.contains("libvpx-vp9"))
+
+        val h264OpusToWebm = processor.buildConvertArgs(
+            input = File("in.mp4"),
+            output = File("out.webm"),
+            spec = ConversionSpec.Video("webm"),
+            source = FfprobeResult(
+                video = FfprobeVideoStream("h264", 1280, 720),
+                audio = FfprobeAudioStream("opus", 2, 48000),
+            ),
+        )
+        assertEquals("libvpx-vp9", h264OpusToWebm[h264OpusToWebm.indexOf("-c:v") + 1])
+        assertEquals("copy", h264OpusToWebm[h264OpusToWebm.indexOf("-c:a") + 1])
+
+        probeAudioCodec = "aac"
+        val reencodedMp4 = processor.trimMedia(
+            input = File("in.mp4"),
+            output = File("out.mp4"),
+            range = RemoteTrimRange(start = 10.0, end = 20.0),
+            timeoutMs = 10_000L,
+        )
+        assertTrue(reencodedMp4)
+        val mp4TrimArgs = capturedFfmpegArgs.last()
+        assertEquals("libx264", mp4TrimArgs[mp4TrimArgs.indexOf("-c:v") + 1])
+        assertEquals("copy", mp4TrimArgs[mp4TrimArgs.indexOf("-c:a") + 1])
+        assertEquals(expectedThreads.toString(), mp4TrimArgs[mp4TrimArgs.indexOf("-threads") + 1])
+
+        probeAudioCodec = "opus"
+        processor.trimMedia(
+            input = File("in.mkv"),
+            output = File("out.mp4"),
+            range = RemoteTrimRange(start = 10.0, end = 20.0),
+            timeoutMs = 10_000L,
+        )
+        val mp4OpusTrimArgs = capturedFfmpegArgs.last()
+        assertEquals("aac", mp4OpusTrimArgs[mp4OpusTrimArgs.indexOf("-c:a") + 1])
+
+        processor.trimMedia(
+            input = File("in.webm"),
+            output = File("out.webm"),
+            range = RemoteTrimRange(start = 10.0, end = 20.0),
+            timeoutMs = 10_000L,
+        )
+        val webmOpusTrimArgs = capturedFfmpegArgs.last()
+        assertEquals("libvpx-vp9", webmOpusTrimArgs[webmOpusTrimArgs.indexOf("-c:v") + 1])
+        assertEquals("copy", webmOpusTrimArgs[webmOpusTrimArgs.indexOf("-c:a") + 1])
+
+        probeAudioCodec = null
+        processor.trimMedia(
+            input = File("silent.mp4"),
+            output = File("out.mp4"),
+            range = RemoteTrimRange(start = 10.0, end = 20.0),
+            timeoutMs = 10_000L,
+        )
+        assertTrue(capturedFfmpegArgs.last().contains("-an"))
+    }
+
+    @Test
+    fun parsesJpegSofDimensionsAndSkipsFfprobeInOpusTagging() = runTest {
+        fun buildSyntheticJpeg(sofMarker: Int, width: Int, height: Int): ByteArray = byteArrayOf(
+            0xFF.toByte(), 0xD8.toByte(),
+            0xFF.toByte(), 0xE0.toByte(), 0x00, 0x06, 0x4A, 0x46, 0x49, 0x46,
+            0xFF.toByte(), 0xFF.toByte(), sofMarker.toByte(),
+            0x00, 0x0B,
+            0x08,
+            ((height ushr 8) and 0xFF).toByte(), (height and 0xFF).toByte(),
+            ((width ushr 8) and 0xFF).toByte(), (width and 0xFF).toByte(),
+            0x01, 0x01, 0x11, 0x00,
+            0xFF.toByte(), 0xD9.toByte(),
+        )
+
+        assertEquals(1000 to 1000, parseJpegDimensions(buildSyntheticJpeg(0xC0, 1000, 1000)))
+        assertEquals(640 to 480, parseJpegDimensions(buildSyntheticJpeg(0xC1, 640, 480)))
+        assertEquals(1280 to 720, parseJpegDimensions(buildSyntheticJpeg(0xC2, 1280, 720)))
+        assertNull(parseJpegDimensions(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)))
+        assertNull(parseJpegDimensions(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())))
+
+        val tempDir = java.nio.file.Files.createTempDirectory("sera-jpeg-sof-test").toFile()
+        try {
+            var probeCalls = 0
+            val processor = FfmpegMediaProcessor(
+                object : MediaCommandExecutor {
+                    override suspend fun dumpInfo(url: String, options: YtdlpProbeOptions) = throw UnsupportedOperationException()
+                    override suspend fun download(options: YtdlpDownloadOptions) = Unit
+                    override suspend fun downloadSubtitles(options: YtdlpSubtitleOptions) = throw UnsupportedOperationException()
+                    override suspend fun probeMedia(path: File, timeoutMs: Long, isCancelled: () -> Boolean): FfprobeResult {
+                        probeCalls += 1
+                        return FfprobeResult(video = FfprobeVideoStream("mjpeg", 512, 512))
+                    }
+                    override suspend fun keyframeAtOrBefore(path: File, seconds: Double, timeoutMs: Long, isCancelled: () -> Boolean) = null
+                    override suspend fun runFfmpeg(
+                        args: List<String>,
+                        workDir: File,
+                        timeoutMs: Long,
+                        onStdoutLine: ((String) -> Unit)?,
+                        isCancelled: () -> Boolean,
+                    ) = CommandOutput(0, "", "")
+                },
+            )
+            val inputOpus = File(tempDir, "in.opus").apply { writeBytes(ByteArray(32)) }
+            val outputOpus = File(tempDir, "out.opus")
+            val validCover = File(tempDir, "cover.jpg").apply {
+                writeBytes(buildSyntheticJpeg(0xC0, 800, 800))
+            }
+
+            processor.tagAudio(
+                input = inputOpus,
+                output = outputOpus,
+                tags = MediaAudioTags(title = "Track", artist = "Artist"),
+                coverPath = validCover,
+                scratchDir = tempDir,
+            )
+            assertEquals(0, probeCalls)
+            val metaText = File(tempDir, "tags.ffmeta").readText()
+            assertTrue(metaText.contains("METADATA_BLOCK_PICTURE="))
+
+            val fallbackCover = File(tempDir, "fallback.jpg").apply {
+                writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()))
+            }
+            processor.tagAudio(
+                input = inputOpus,
+                output = outputOpus,
+                tags = MediaAudioTags(title = "Track"),
+                coverPath = fallbackCover,
+                scratchDir = tempDir,
+            )
+            assertEquals(1, probeCalls)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun retainsAndCompactsLargeYtdlpInfoJsonAboveOneMegabyte() {
+        val bloat = "x".repeat(600_000)
+        val largeWithBloat = """
+            {
+              "id": "yt_big_1",
+              "title": "Large YouTube Video",
+              "description": "$bloat",
+              "heatmap": [{"start_time": 0, "end_time": 10, "value": 1.0}],
+              "chapters": [{"title": "Intro", "start_time": 0, "end_time": 10}],
+              "comments": ["$bloat"],
+              "thumbnails": [{"url": "https://i.ytimg.com/vi/yt_big_1/hqdefault.jpg", "width": 480, "height": 360}],
+              "formats": [
+                { "format_id": "137", "ext": "mp4", "protocol": "https", "vcodec": "avc1", "acodec": "none", "width": 1920, "height": 1080 }
+              ]
+            }
+        """.trimIndent()
+        assertTrue(largeWithBloat.length > 1024 * 1024)
+        val parsedCompact = parseYtdlpInfo(largeWithBloat)
+        assertEquals("yt_big_1", parsedCompact.info.id.asStr())
+        assertTrue(parsedCompact.rawJson != null)
+        assertTrue(parsedCompact.rawJson!!.length < 1024 * 1024)
+        assertFalse(parsedCompact.rawJson!!.contains("\"heatmap\""))
+        assertFalse(parsedCompact.rawJson!!.contains("\"comments\""))
+        assertFalse(parsedCompact.rawJson!!.contains("\"description\""))
+        assertTrue(parsedCompact.rawJson!!.contains("\"formats\""))
+
+        val manyFormats = (1..9_000).joinToString(",") { idx ->
+            """{"format_id":"f$idx","ext":"mp4","protocol":"https","vcodec":"avc1","acodec":"mp4a","width":640,"height":360,"url":"https://cdn.example.com/v/$idx/${"a".repeat(60)}"}"""
+        }
+        val largeEssential = """{"id":"yt_big_2","title":"Many Formats","formats":[$manyFormats]}"""
+        assertTrue(largeEssential.length > 1024 * 1024)
+        assertTrue(largeEssential.length < 4 * 1024 * 1024)
+        val parsedEssential = parseYtdlpInfo(largeEssential)
+        assertTrue(parsedEssential.rawJson != null)
+        assertTrue(parsedEssential.rawJson!!.contains("yt_big_2"))
+
+        val tooHuge = """{"id":"yt_huge","title":"${"t".repeat(4_500_000)}","formats":[]}"""
+        val parsedTooHuge = parseYtdlpInfo(tooHuge)
+        assertNull(parsedTooHuge.rawJson)
     }
 }

@@ -31,6 +31,7 @@ import {
   validateProviderUrl,
   type ProviderUrlValidationOptions,
 } from '../security/url.js';
+import { InFlightCoalescer } from '../util/coalesce.js';
 import { codecLabel, formatBytes, qualityLabel, truncate } from '../util/format.js';
 import { normalizeContainer } from './direct.js';
 import {
@@ -1243,12 +1244,13 @@ function safeHost(rawUrl: string): string {
   }
 }
 
-const ROBOTS_CACHE_TTL_MS = 60_000;
+const ROBOTS_CACHE_TTL_MS = 15 * 60_000;
 const ROBOTS_CACHE_MAX_ORIGINS = 200;
 const robotsCacheByConfig = new WeakMap<
   object,
   Map<string, { readonly rules: RobotsRules | null; readonly expiresAt: number }>
 >();
+const robotsCoalescerByConfig = new WeakMap<object, InFlightCoalescer<RobotsRules | null>>();
 
 function sameOriginUrl(resolved: ResolvedMedia, originalUrl: URL): ResolvedMedia {
   try {
@@ -1268,6 +1270,80 @@ function getRobotsCache(
   return cache;
 }
 
+function getRobotsCoalescer(
+  config: ProviderContext['config'],
+): InFlightCoalescer<RobotsRules | null> {
+  let coalescer = robotsCoalescerByConfig.get(config);
+  if (!coalescer) {
+    coalescer = new InFlightCoalescer<RobotsRules | null>();
+    robotsCoalescerByConfig.set(config, coalescer);
+  }
+  return coalescer;
+}
+
+function storeRobotsCacheEntry(
+  originCache: Map<string, { readonly rules: RobotsRules | null; readonly expiresAt: number }>,
+  origin: string,
+  rules: RobotsRules | null,
+): void {
+  if (originCache.size >= ROBOTS_CACHE_MAX_ORIGINS) {
+    const oldest = originCache.keys().next().value;
+    if (oldest !== undefined) originCache.delete(oldest);
+  }
+  originCache.set(origin, { rules, expiresAt: Date.now() + ROBOTS_CACHE_TTL_MS });
+}
+
+async function fetchRobotsRules(
+  url: URL,
+  robotsUrl: URL,
+  context: ProviderContext,
+  originCache: Map<string, { readonly rules: RobotsRules | null; readonly expiresAt: number }>,
+): Promise<RobotsRules | null> {
+  const existing = originCache.get(url.origin);
+  if (existing && existing.expiresAt > Date.now()) {
+    return existing.rules;
+  }
+
+  const allowPrivateAddresses = context.config.allowPrivateAddresses;
+  let response: { body: string; url: string };
+  try {
+    response = await context.fetchText(robotsUrl, 512 * 1024);
+  } catch (error) {
+    if (
+      error instanceof SeraError &&
+      (error.code === 'BLOCKED_ADDRESS' || error.code === 'CANCELLED')
+    ) {
+      throw error;
+    }
+    if (context.signal?.aborted) {
+      throw seraError('CANCELLED', { cause: error });
+    }
+    const isMissingRobots =
+      error instanceof SeraError
+        ? error.code === 'MEDIA_UNAVAILABLE' ||
+          error.code === 'NOT_FOUND' ||
+          (error.code === 'NETWORK_ERROR' && /\b(?:404|410)\b/.test(error.detail ?? ''))
+        : error instanceof Error && /\b(?:404|410)\b/.test(error.message);
+    if (isMissingRobots) {
+      storeRobotsCacheEntry(originCache, url.origin, null);
+    }
+    return null;
+  }
+
+  if (response.url) {
+    const redirected = parseUserUrl(response.url, { allowPrivateAddresses });
+    if (hostMatchesAny(redirected.url.hostname, context.config.blockedHosts)) {
+      throw seraError('BLOCKED_ADDRESS', {
+        detail: `redirect to blocked host ${redirected.url.hostname}`,
+      });
+    }
+  }
+
+  const rules = parseRobots(response.body, 'sera-toolkit');
+  storeRobotsCacheEntry(originCache, url.origin, rules);
+  return rules;
+}
+
 export async function assertRobotsAllows(url: URL, context: ProviderContext): Promise<void> {
   if (context.signal?.aborted) {
     throw seraError('CANCELLED');
@@ -1283,54 +1359,33 @@ export async function assertRobotsAllows(url: URL, context: ProviderContext): Pr
   const originCache = getRobotsCache(context.config);
   const now = Date.now();
   const cached = originCache.get(url.origin);
-  let rules: RobotsRules | null | undefined;
+  let rules: RobotsRules | null;
   if (cached && cached.expiresAt > now) {
     rules = cached.rules;
   } else {
-    let response: { body: string; url: string };
+    const coalescer = getRobotsCoalescer(context.config);
+    let startedByMe = false;
     try {
-      response = await context.fetchText(robotsUrl, 512 * 1024);
+      rules = await coalescer.run(
+        url.origin,
+        () => {
+          startedByMe = true;
+          return fetchRobotsRules(url, robotsUrl, context, originCache);
+        },
+        context.signal,
+      );
     } catch (error) {
-      if (
-        error instanceof SeraError &&
-        (error.code === 'BLOCKED_ADDRESS' || error.code === 'CANCELLED')
-      ) {
+      if (context.signal?.aborted) {
+        throw error instanceof SeraError && error.code === 'CANCELLED'
+          ? error
+          : seraError('CANCELLED', { cause: error });
+      }
+      if (!startedByMe && error instanceof SeraError && error.code === 'CANCELLED') {
+        rules = await fetchRobotsRules(url, robotsUrl, context, originCache);
+      } else {
         throw error;
       }
-      if (context.signal?.aborted) {
-        throw seraError('CANCELLED', { cause: error });
-      }
-      const isMissingRobots =
-        error instanceof SeraError
-          ? error.code === 'MEDIA_UNAVAILABLE' ||
-            error.code === 'NOT_FOUND' ||
-            (error.code === 'NETWORK_ERROR' && /\b(?:404|410)\b/.test(error.detail ?? ''))
-          : error instanceof Error && /\b(?:404|410)\b/.test(error.message);
-      if (isMissingRobots) {
-        if (originCache.size >= ROBOTS_CACHE_MAX_ORIGINS) {
-          const oldest = originCache.keys().next().value;
-          if (oldest !== undefined) originCache.delete(oldest);
-        }
-        originCache.set(url.origin, { rules: null, expiresAt: now + ROBOTS_CACHE_TTL_MS });
-      }
-      return;
     }
-
-    if (response.url) {
-      const redirected = parseUserUrl(response.url, { allowPrivateAddresses });
-      if (hostMatchesAny(redirected.url.hostname, context.config.blockedHosts)) {
-        throw seraError('BLOCKED_ADDRESS', {
-          detail: `redirect to blocked host ${redirected.url.hostname}`,
-        });
-      }
-    }
-
-    rules = parseRobots(response.body, 'sera-toolkit');
-    if (originCache.size >= ROBOTS_CACHE_MAX_ORIGINS) {
-      const oldest = originCache.keys().next().value;
-      if (oldest !== undefined) originCache.delete(oldest);
-    }
-    originCache.set(url.origin, { rules, expiresAt: now + ROBOTS_CACHE_TTL_MS });
   }
 
   if (!rules) return;

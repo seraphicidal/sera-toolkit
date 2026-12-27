@@ -331,6 +331,14 @@ fun KindSelectorRow(
     }
 }
 
+private data class QualityOptionRowModel(
+    val label: String,
+    val option: DownloadOption?,
+    val sizeBytes: Long?,
+    val approximate: Boolean,
+    val badges: List<String>,
+)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun QualityOptionList(
@@ -351,14 +359,73 @@ fun QualityOptionList(
     }
     if (labels.isEmpty()) return
 
+    val preferredLabel = remember(info, kind, effectiveIds) {
+        SelectionLogic.preferredLabelForKind(info, kind, effectiveIds)
+    }
     val activeLabel = selectedLabel?.takeIf { it in labels }
-        ?: SelectionLogic.preferredLabelForKind(info, kind, effectiveIds)
+        ?: preferredLabel
         ?: labels.first()
 
-    val matchingOptions = remember(info.items, effectiveIds, kind) {
-        info.items
-            .filter { it.id in effectiveIds }
-            .flatMap { SelectionLogic.optionsOfKind(it, kind) }
+    val rows = remember(info.items, effectiveIds, kind, labels) {
+        val selectedItems = info.items.filter { it.id in effectiveIds }
+        val byItemKindLabel = HashMap<Triple<String, MediaKind, String>, DownloadOption>()
+        val defaultByItem = HashMap<String, DownloadOption>()
+        val firstOptionByLabel = HashMap<String, DownloadOption>()
+
+        for (item in selectedItems) {
+            val kindOptions = SelectionLogic.optionsOfKind(item, kind)
+            val fallback = kindOptions.firstOrNull { it.recommended }
+                ?: kindOptions.firstOrNull()
+                ?: item.options.firstOrNull { it.recommended }
+                ?: item.options.firstOrNull()
+            if (fallback != null) {
+                defaultByItem[item.id] = fallback
+            }
+            for (option in kindOptions) {
+                byItemKindLabel.putIfAbsent(Triple(item.id, kind, option.label), option)
+                firstOptionByLabel.putIfAbsent(option.label, option)
+            }
+        }
+
+        val multiItem = effectiveIds.size > 1
+        labels.map { candidate ->
+            val option = firstOptionByLabel[candidate]
+            val sizeBytes: Long?
+            val approximate: Boolean
+            if (multiItem) {
+                var total = 0L
+                var everySizeKnown = true
+                var anyApprox = false
+                var matchedCount = 0
+                for (item in selectedItems) {
+                    val chosen = byItemKindLabel[Triple(item.id, kind, candidate)]
+                        ?: defaultByItem[item.id]
+                        ?: continue
+                    matchedCount += 1
+                    val bytes = chosen.filesizeBytes
+                    if (bytes == null) {
+                        everySizeKnown = false
+                    } else {
+                        total += bytes
+                    }
+                    if (chosen.filesizeIsApproximate == true) {
+                        anyApprox = true
+                    }
+                }
+                sizeBytes = if (everySizeKnown && matchedCount > 0) total else null
+                approximate = anyApprox
+            } else {
+                sizeBytes = option?.filesizeBytes
+                approximate = option?.filesizeIsApproximate == true
+            }
+            QualityOptionRowModel(
+                label = candidate,
+                option = option,
+                sizeBytes = sizeBytes,
+                approximate = approximate,
+                badges = option?.let { Formatters.optionBadges(it) }.orEmpty(),
+            )
+        }
     }
 
     Column(
@@ -370,35 +437,16 @@ fun QualityOptionList(
             style = MaterialTheme.typography.labelMedium,
             color = palette.inkFaint,
         )
-        labels.forEach { candidate ->
-            val option = remember(matchingOptions, candidate) {
-                matchingOptions.firstOrNull { it.label == candidate }
-            }
-            val aggregated = remember(info, effectiveIds, kind, candidate) {
-                if (effectiveIds.size > 1) {
-                    SelectionLogic.resolveSelection(info, effectiveIds, kind, candidate)
-                } else {
-                    null
-                }
-            }
-            val sizeBytes = if (effectiveIds.size > 1) {
-                aggregated?.totalBytes
-            } else {
-                option?.filesizeBytes
-            }
-            val approximate = aggregated?.anyApproximate ?: (option?.filesizeIsApproximate == true)
-            val badges = remember(option) { option?.let { Formatters.optionBadges(it) }.orEmpty() }
-            val isSelected = candidate == activeLabel
-
+        rows.forEach { row ->
             QualityOptionCard(
-                label = candidate,
-                option = option,
-                sizeBytes = sizeBytes,
-                approximate = approximate,
-                badges = badges,
-                selected = isSelected,
+                label = row.label,
+                option = row.option,
+                sizeBytes = row.sizeBytes,
+                approximate = row.approximate,
+                badges = row.badges,
+                selected = row.label == activeLabel,
                 enabled = enabled,
-                onClick = { onSelectLabel(candidate) },
+                onClick = { onSelectLabel(row.label) },
             )
         }
     }

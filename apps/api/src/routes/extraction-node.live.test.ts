@@ -94,7 +94,7 @@ describe('the shipped extraction node, as a child process', () => {
     expect(status, 'the node never registered').toBeDefined();
     expect(status!.id).toBe('live-test-node');
     expect(status!.providers).toEqual(['youtube']);
-    expect(status!.capacity).toBe(1);
+    expect(status!.capacity).toBe(2);
   }, 40_000);
 
   it('reports itself through /health, where an operator would look', async () => {

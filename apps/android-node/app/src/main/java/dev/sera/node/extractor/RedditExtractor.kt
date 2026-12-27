@@ -9,6 +9,8 @@ import dev.sera.node.model.ResolvedMedia
 import dev.sera.node.model.ResolvedPlan
 import dev.sera.node.model.SeraJson
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
@@ -785,25 +787,32 @@ suspend fun readRedditViaEmbed(
         .addQueryParameter("url", oembedTarget)
         .build()
 
-    val htmlResponse = httpFetcher.fetchText(
-        url = embedUrl,
-        maxBytes = 2L * 1024L * 1024L,
-        allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
-        timeoutMs = context.resolveTimeoutMs,
-        userAgent = REDDIT_EMBED_AGENT,
-        isCancelled = context.isCancelled,
-    )
-    val oembed = runCatchingCancellable {
-        val resp = httpFetcher.fetchText(
-            url = oembedUrl,
-            maxBytes = 256L * 1024L,
-            allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
-            timeoutMs = context.resolveTimeoutMs,
-            userAgent = REDDIT_EMBED_AGENT,
-            isCancelled = context.isCancelled,
-        )
-        SeraJson.decodeFromString(RedditOembed.serializer(), resp.body)
-    }.getOrNull()
+    val (htmlResponse, oembed) = coroutineScope {
+        val htmlDeferred = async {
+            httpFetcher.fetchText(
+                url = embedUrl,
+                maxBytes = 2L * 1024L * 1024L,
+                allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
+                timeoutMs = context.resolveTimeoutMs,
+                userAgent = REDDIT_EMBED_AGENT,
+                isCancelled = context.isCancelled,
+            )
+        }
+        val oembedDeferred = async {
+            runCatchingCancellable {
+                val resp = httpFetcher.fetchText(
+                    url = oembedUrl,
+                    maxBytes = 256L * 1024L,
+                    allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
+                    timeoutMs = context.resolveTimeoutMs,
+                    userAgent = REDDIT_EMBED_AGENT,
+                    isCancelled = context.isCancelled,
+                )
+                SeraJson.decodeFromString(RedditOembed.serializer(), resp.body)
+            }.getOrNull()
+        }
+        htmlDeferred.await() to oembedDeferred.await()
+    }
 
     val html = htmlResponse.body
     val screenview = SCREENVIEW_ATTR_REGEX.find(html)?.groupValues?.get(1)?.let { rawAttr ->

@@ -204,14 +204,16 @@ export async function probeHeadOrRange(
       headers: { range: 'bytes=0-0' },
       ...(context.signal ? { signal: context.signal } : {}),
     });
-    discard(opened.body);
+    const fallbackLength =
+      opened.status === 200 ? Number(header(opened.headers, 'content-length')) : NaN;
+    discard(opened.body, {
+      drain: opened.status === 206 || (Number.isFinite(fallbackLength) && fallbackLength <= 8192),
+    });
     const contentType = header(opened.headers, 'content-type');
     const contentDisposition = header(opened.headers, 'content-disposition');
     const contentRange = header(opened.headers, 'content-range');
     const rangeMatch = contentRange ? /^bytes\s+\d+-\d+\/(\d+)$/i.exec(contentRange.trim()) : null;
     const rangeTotal = rangeMatch?.[1] ? Number(rangeMatch[1]) : NaN;
-    const fallbackLength =
-      opened.status === 200 ? Number(header(opened.headers, 'content-length')) : NaN;
     const contentLength =
       Number.isSafeInteger(rangeTotal) && rangeTotal > 0
         ? rangeTotal

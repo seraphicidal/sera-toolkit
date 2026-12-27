@@ -57,6 +57,8 @@ import dev.sera.toolkit.ui.components.QualityOptionList
 import dev.sera.toolkit.ui.components.SubtitleOptionsSection
 import dev.sera.toolkit.ui.theme.LocalSeraPalette
 
+private val NEWLINE_REGEX = Regex("[\\r\\n]+")
+
 @Composable
 fun HomeScreen(
     state: HomeUiState,
@@ -113,7 +115,7 @@ fun HomeScreen(
                     value = state.urlInput,
                     onValueChange = { raw ->
                         val normalized = if ('\n' in raw || '\r' in raw) {
-                            raw.replace(Regex("[\\r\\n]+"), " ")
+                            raw.replace(NEWLINE_REGEX, " ")
                         } else {
                             raw
                         }

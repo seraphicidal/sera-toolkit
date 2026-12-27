@@ -32,7 +32,7 @@ function childEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     LC_ALL: 'C',
     LANG: 'C',
   };
-  for (const key of ['TMPDIR', 'TEMP', 'TMP'] as const) {
+  for (const key of ['TMPDIR', 'TEMP', 'TMP', 'XDG_CACHE_HOME'] as const) {
     const value = process.env[key];
     if (value) base[key] = value;
   }

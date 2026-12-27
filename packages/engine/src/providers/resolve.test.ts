@@ -180,7 +180,7 @@ describe('YouTube video', () => {
     );
     const mov = media.items[0]!.plans.find((p) => p.container === 'mov');
     expect(mov?.requiresConversion).toBe(false);
-    expect(mov?.fetch).toMatchObject({ remux: 'mov' });
+    expect(mov?.fetch).toMatchObject({ merge: 'mov' });
   });
 
   it('offers no MOV when the best rendition is VP9, which MOV cannot hold', async () => {

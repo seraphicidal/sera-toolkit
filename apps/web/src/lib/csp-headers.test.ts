@@ -107,12 +107,13 @@ describe('the installable app under the site-wide policy', () => {
     );
   });
 
-  it('does not bypass nonce middleware on prefetch headers and skips /health and /ready', () => {
+  it('does not bypass nonce middleware on prefetch headers and skips /health, /ready, and /livez', () => {
     expect(proxyConfig.matcher).toHaveLength(1);
     const pattern = proxyConfig.matcher[0];
     expect(typeof pattern).toBe('string');
     expect(pattern).toContain('health$');
     expect(pattern).toContain('ready$');
+    expect(pattern).toContain('livez$');
   });
 
   it('names only same-origin paths in the manifest, and shares into /share', async () => {

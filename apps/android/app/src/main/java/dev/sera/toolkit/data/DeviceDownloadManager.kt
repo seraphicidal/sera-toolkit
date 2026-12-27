@@ -12,6 +12,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -27,7 +28,10 @@ import dev.sera.toolkit.worker.DownloadActionReceiver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
@@ -45,14 +49,49 @@ class DeviceDownloadManager(
     private val context: Context,
     httpClient: OkHttpClient = SeraApiClient.defaultHttpClient(),
 ) {
+    private val connectivityManager: ConnectivityManager? =
+        context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+
     private val transferClient = httpClient.newBuilder()
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = 32
+                maxRequestsPerHost = 12
+            },
+        )
         .readTimeout(10, TimeUnit.MINUTES)
         .build()
 
-    private val resumableDownloader = ResumableDownloader(transferClient)
+    private val parallelRangeClient = httpClient.newBuilder()
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = 32
+                maxRequestsPerHost = 12
+            },
+        )
+        .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+        .readTimeout(10, TimeUnit.MINUTES)
+        .build()
+
+    private val resumableDownloader = ResumableDownloader(
+        httpClient = transferClient,
+        parallelHttpClient = parallelRangeClient,
+    )
 
     init {
         ensureNotificationChannels()
+    }
+
+    private fun resolveParallelConnections(expectedSizeBytes: Long?): Int {
+        val size = expectedSizeBytes ?: return 1
+        if (size < ResumableDownloader.DEFAULT_PARALLEL_MIN_SIZE_BYTES) return 1
+        val isMetered = connectivityManager?.isActiveNetworkMetered == true
+        return if (size >= ResumableDownloader.DEFAULT_PARALLEL_FOUR_WAY_MIN_SIZE_BYTES && !isMetered) {
+            4
+        } else {
+            2
+        }
     }
 
     suspend fun downloadAndSave(
@@ -139,16 +178,20 @@ class DeviceDownloadManager(
 
         try {
             val writtenBytes = withContext(Dispatchers.IO) {
-                val pfd = runCatching { resolver.openFileDescriptor(itemUri, "rw") }.getOrNull()
+                val rwPfd = runCatching { resolver.openFileDescriptor(itemUri, "rw") }.getOrNull()
+                val pfd = rwPfd
                     ?: resolver.openFileDescriptor(itemUri, "w")
                     ?: throw IllegalStateException("Could not open MediaStore file descriptor.")
+                val canSeekWrite = rwPfd != null
                 pfd.use { descriptor ->
                     FileOutputStream(descriptor.fileDescriptor).use { fos ->
-                        val sink = FileChannelSink(fos.channel)
+                        val sink = FileChannelSink(fos.channel, supportsPositionalWrite = canSeekWrite)
+                        val connections = if (canSeekWrite) resolveParallelConnections(expectedSizeBytes) else 1
                         val written = resumableDownloader.downloadToSink(
                             url = resolvedUrl,
                             sink = sink,
                             expectedSizeBytes = expectedSizeBytes,
+                            parallelConnections = connections,
                             onProgress = onProgress,
                         )
                         fos.flush()
@@ -223,11 +266,12 @@ class DeviceDownloadManager(
                 val file = RandomAccessFile(destFile, "rw")
                 raf = file
                 file.setLength(0L)
-                val sink = FileChannelSink(file.channel)
+                val sink = FileChannelSink(file.channel, supportsPositionalWrite = true)
                 val written = resumableDownloader.downloadToSink(
                     url = resolvedUrl,
                     sink = sink,
                     expectedSizeBytes = expectedSizeBytes,
+                    parallelConnections = resolveParallelConnections(expectedSizeBytes),
                     onProgress = onProgress,
                 )
                 file.close()
@@ -301,6 +345,28 @@ class DeviceDownloadManager(
             )
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
+    }
+
+    fun postProgressNotification(
+        taskId: String,
+        title: String,
+        statusText: String,
+        percent: Int,
+        indeterminate: Boolean,
+    ) {
+        if (!canPostNotifications(context)) return
+        val notification = buildProgressNotification(
+            taskId = taskId,
+            title = title,
+            statusText = statusText,
+            percent = percent,
+            indeterminate = indeterminate,
+        )
+        try {
+            NotificationManagerCompat.from(context).notify(PROGRESS_NOTIFICATION_ID, notification)
+        } catch (_: SecurityException) {
+            Unit
+        }
     }
 
     fun postCompletionNotification(

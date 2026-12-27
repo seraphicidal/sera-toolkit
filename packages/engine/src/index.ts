@@ -87,6 +87,7 @@ export {
   ACTIVE_STATES,
   type JobBackend,
   type JobRecord,
+  type JobResolutionSnapshot,
   type JobPatch,
   type WorkerHandle,
 } from './queue/types.js';
@@ -138,6 +139,8 @@ export {
   dumpInfo,
   download,
   headerArgs,
+  compactInfoJson,
+  MAX_RAW_INFO_JSON_BYTES,
   classifyYtdlpFailure,
   assertNotDrmProtected,
   version as ytdlpVersion,

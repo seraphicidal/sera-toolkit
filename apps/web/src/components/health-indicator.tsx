@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useId, useReducer, useRef, useState } from 'react';
+import { usePathname } from 'next/navigation';
 import { createTimeoutSignal } from '@/lib/abort';
 import { cx } from '@/lib/format';
 import {
@@ -16,6 +17,7 @@ import {
 
 const POLL_MS = 60_000;
 const INITIAL_RETRY_MS = 5_000;
+const INITIAL_HASH_DEFER_MS = 250;
 const REQUEST_TIMEOUT_MS = 10_000;
 
 const DOT: Record<HealthLight, string> = {
@@ -42,6 +44,8 @@ async function observe(signal: AbortSignal) {
 }
 
 export function HealthIndicator() {
+  const pathname = usePathname();
+  const isShareRoute = pathname === '/share' || Boolean(pathname?.startsWith('/share/'));
   const [state, dispatch] = useReducer(nextHealth, initialHealth);
   const [open, setOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -69,6 +73,8 @@ export function HealthIndicator() {
   }, []);
 
   useEffect(() => {
+    if (isShareRoute) return undefined;
+
     let timer: ReturnType<typeof setTimeout> | undefined;
     const stop = () => {
       if (timer !== undefined) clearTimeout(timer);
@@ -84,34 +90,40 @@ export function HealthIndicator() {
         schedule(POLL_MS);
       }, delayMs);
     };
-    const start = () => {
+    const start = (deferInitialMs = 0) => {
       if (timer !== undefined || document.visibilityState !== 'visible') return;
       const elapsed = lastPoll.current > 0 ? Date.now() - lastPoll.current : POLL_MS;
       if (elapsed >= POLL_MS) {
-        void poll();
-        schedule(POLL_MS);
+        if (deferInitialMs > 0) {
+          schedule(deferInitialMs);
+        } else {
+          void poll();
+          schedule(POLL_MS);
+        }
       } else {
         schedule(Math.min(POLL_MS, Math.max(0, POLL_MS - elapsed)));
       }
     };
     const onVisibility = () => (document.visibilityState === 'visible' ? start() : stop());
 
-    start();
+    const deferMs =
+      lastPoll.current === 0 && window.location.hash.includes('url=') ? INITIAL_HASH_DEFER_MS : 0;
+    start(deferMs);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       stop();
       abortRef.current?.abort();
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [poll]);
+  }, [isShareRoute, poll]);
 
   useEffect(() => {
-    if (state.light !== 'unknown' || state.failures !== 1) return undefined;
+    if (isShareRoute || state.light !== 'unknown' || state.failures !== 1) return undefined;
     const retryTimer = setTimeout(() => {
       if (document.visibilityState === 'visible') void poll();
     }, INITIAL_RETRY_MS);
     return () => clearTimeout(retryTimer);
-  }, [state.light, state.failures, poll]);
+  }, [isShareRoute, state.light, state.failures, poll]);
 
   useEffect(() => {
     if (!open) return undefined;

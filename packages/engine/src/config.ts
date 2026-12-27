@@ -160,6 +160,11 @@ export const envSchema = z.object({
   SERA_TRUSTED_EDGE: trustedEdgeValue,
 
   SERA_YTDLP_PATH: z.string().default(''),
+  SERA_YTDLP_CONCURRENT_FRAGMENTS: z.coerce
+    .number()
+    .int()
+    .default(8)
+    .transform((v) => Math.max(1, Math.min(16, v))),
   SERA_FFMPEG_PATH: z.string().default(''),
   SERA_FFPROBE_PATH: z.string().default(''),
 
@@ -259,6 +264,7 @@ export interface EngineConfig {
   readonly trustedEdge: TrustedEdge;
 
   readonly ytdlpPath: string;
+  readonly ytdlpConcurrentFragments: number;
   readonly ffmpegPath: string;
   readonly ffprobePath: string;
 
@@ -464,6 +470,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): EngineConfig {
     trustedEdge: e.SERA_TRUSTED_EDGE,
 
     ytdlpPath: locateTool('yt-dlp', e.SERA_YTDLP_PATH),
+    ytdlpConcurrentFragments: e.SERA_YTDLP_CONCURRENT_FRAGMENTS,
     ffmpegPath: locateTool('ffmpeg', e.SERA_FFMPEG_PATH),
     ffprobePath: locateTool('ffprobe', e.SERA_FFPROBE_PATH),
 

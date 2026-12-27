@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createJob, getJob, getServiceInfo, type ApiError } from './api';
+import { createJob, getJob, getServiceInfo, resetServiceInfoCache, type ApiError } from './api';
 
 describe('web api client', () => {
   afterEach(() => {
+    resetServiceInfoCache();
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -154,5 +155,58 @@ describe('web api client', () => {
     await vi.advanceTimersByTimeAsync(30_000);
     await jobExpectation;
     await infoExpectation;
+  });
+
+  it('caches getServiceInfo for 60s and coalesces concurrent in-flight requests', async () => {
+    vi.useFakeTimers();
+    let resolveResponse!: (value: Response) => void;
+    const makePayload = (maxItems: number) =>
+      new Response(
+        JSON.stringify({
+          name: 'SERA.toolkit',
+          version: '2.0.0',
+          providers: [],
+          limits: {
+            maxFilesizeBytes: 1024,
+            maxDurationSeconds: 3600,
+            maxItemsPerJob: maxItems,
+            retentionSeconds: 1800,
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveResponse = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(makePayload(75));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const controllerA = new AbortController();
+    const controllerB = new AbortController();
+    const first = getServiceInfo(controllerA.signal);
+    const second = getServiceInfo(controllerB.signal);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    controllerA.abort();
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+
+    resolveResponse(makePayload(40));
+    const resultB = await second;
+    expect(resultB.limits.maxItemsPerJob).toBe(40);
+
+    const cached = await getServiceInfo();
+    expect(cached.limits.maxItemsPerJob).toBe(40);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    const refreshed = await getServiceInfo();
+    expect(refreshed.limits.maxItemsPerJob).toBe(75);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

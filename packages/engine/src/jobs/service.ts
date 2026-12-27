@@ -131,15 +131,18 @@ export class JobService {
       let rawInfoUrl: string | undefined;
       let resolvedAt: number | undefined;
 
-      if (!info.m && backend.driver !== 'redis') {
+      if (!info.m) {
         const cached = resolver.getCached(info.p, info.u);
         if (cached) {
           try {
             const mediaJson = JSON.stringify(cached.media);
-            if (mediaJson.length <= 512 * 1024) {
+            if (Buffer.byteLength(mediaJson, 'utf8') <= 2 * 1024 * 1024) {
               resolvedMedia = cached.media;
               resolvedAt = cached.resolvedAt ?? Date.now();
-              if (cached.rawInfoJson && cached.rawInfoJson.length <= 512 * 1024) {
+              if (
+                cached.rawInfoJson &&
+                Buffer.byteLength(cached.rawInfoJson, 'utf8') <= 2 * 1024 * 1024
+              ) {
                 rawInfoJson = cached.rawInfoJson;
                 rawInfoUrl = cached.rawInfoUrl;
               }
@@ -538,8 +541,29 @@ export class JobService {
 
     try {
       workspaces.markActive(record.id);
+      let runSpec = record.spec;
+      if (
+        runSpec.resolvedMedia === undefined &&
+        runSpec.rawInfoJson === undefined &&
+        backend.consumeSnapshot
+      ) {
+        const snapshot = await backend.consumeSnapshot(record.id).catch(() => undefined);
+        if (snapshot) {
+          runSpec = {
+            ...runSpec,
+            ...(snapshot.resolvedMedia !== undefined
+              ? { resolvedMedia: snapshot.resolvedMedia }
+              : {}),
+            ...(snapshot.rawInfoJson !== undefined ? { rawInfoJson: snapshot.rawInfoJson } : {}),
+            ...(snapshot.rawInfoJson !== undefined && snapshot.rawInfoUrl !== undefined
+              ? { rawInfoUrl: snapshot.rawInfoUrl }
+              : {}),
+            ...(snapshot.resolvedAt !== undefined ? { resolvedAt: snapshot.resolvedAt } : {}),
+          };
+        }
+      }
       const result = await this.runner.run(
-        record.spec,
+        runSpec,
         (update) => {
           pending = update;
           const now = Date.now();

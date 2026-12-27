@@ -20,9 +20,22 @@ import dev.sera.toolkit.model.SubtitleRequest
 import dev.sera.toolkit.model.TrimRequest
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+
+data class LiveTaskProgress(
+    val step: String,
+    val percent: Int = 0,
+    val indeterminate: Boolean = true,
+    val speedBytesPerSecond: Double? = null,
+    val etaSeconds: Double? = null,
+    val currentFile: Int? = null,
+    val totalFiles: Int? = null,
+)
 
 internal interface DownloadTaskStore {
     val tasks: Flow<List<DownloadTaskRecord>>
@@ -76,8 +89,42 @@ class DownloadCoordinator internal constructor(
     private val runningJobs = ConcurrentHashMap<String, Job>()
     private val activeTaskIds = ConcurrentHashMap.newKeySet<String>()
     private val cancelledTaskIds = ConcurrentHashMap.newKeySet<String>()
+    private val liveProgress = MutableStateFlow<Map<String, LiveTaskProgress>>(emptyMap())
 
-    val tasks: Flow<List<DownloadTaskRecord>> = taskStore.tasks
+    val tasks: Flow<List<DownloadTaskRecord>> = combine(taskStore.tasks, liveProgress) { persisted, live ->
+        if (live.isEmpty()) {
+            persisted
+        } else {
+            persisted.map { task ->
+                val progress = live[task.id]
+                if (progress != null && task.status == DownloadTaskStatus.RUNNING) {
+                    task.copy(
+                        step = progress.step,
+                        percent = progress.percent,
+                        indeterminate = progress.indeterminate,
+                        speedBytesPerSecond = progress.speedBytesPerSecond,
+                        etaSeconds = progress.etaSeconds,
+                        currentFile = progress.currentFile,
+                        totalFiles = progress.totalFiles,
+                    )
+                } else {
+                    task
+                }
+            }
+        }
+    }
+
+    internal fun updateLiveProgress(taskId: String, progress: LiveTaskProgress) {
+        liveProgress.update { current ->
+            if (current[taskId] == progress) current else current + (taskId to progress)
+        }
+    }
+
+    internal fun clearLiveProgress(taskId: String) {
+        liveProgress.update { current ->
+            if (taskId in current) current - taskId else current
+        }
+    }
 
     internal fun markTaskActive(taskId: String) {
         activeTaskIds.add(taskId)
@@ -108,6 +155,7 @@ class DownloadCoordinator internal constructor(
         runningJobs.remove(taskId)
         activeTaskIds.remove(taskId)
         cancelledTaskIds.remove(taskId)
+        clearLiveProgress(taskId)
     }
 
     internal fun isTaskCancelledByUser(taskId: String): Boolean {
@@ -186,6 +234,7 @@ class DownloadCoordinator internal constructor(
 
     suspend fun cancelTask(taskId: String) {
         cancelledTaskIds.add(taskId)
+        clearLiveProgress(taskId)
         var existing: DownloadTaskRecord? = null
         var remainingActive = false
         taskStore.updateDownloadTasks { list ->
@@ -220,6 +269,7 @@ class DownloadCoordinator internal constructor(
     suspend fun retryTask(taskId: String) {
         if (taskId in activeTaskIds || runningJobs.containsKey(taskId)) return
         cancelledTaskIds.remove(taskId)
+        clearLiveProgress(taskId)
         val settings = taskStore.currentSettings()
         val now = System.currentTimeMillis()
         var requeued = false
@@ -254,6 +304,7 @@ class DownloadCoordinator internal constructor(
     }
 
     suspend fun removeTask(taskId: String) {
+        clearLiveProgress(taskId)
         taskStore.updateDownloadTasks { list -> list.filterNot { it.id == taskId } }
     }
 
