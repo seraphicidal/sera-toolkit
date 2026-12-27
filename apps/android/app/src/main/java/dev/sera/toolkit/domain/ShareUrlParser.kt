@@ -96,7 +96,11 @@ object ShareUrlParser {
         var candidate = raw
         while (trailingPunctuation.containsMatchIn(candidate)) {
             val last = candidate.last()
-            if (last == ')' && candidate.count { it == '(' } >= candidate.count { it == ')' }) {
+            if (
+                (last == ')' && candidate.count { it == '(' } >= candidate.count { it == ')' }) ||
+                (last == ']' && candidate.count { it == '[' } >= candidate.count { it == ']' }) ||
+                (last == '}' && candidate.count { it == '{' } >= candidate.count { it == '}' })
+            ) {
                 break
             }
             candidate = candidate.dropLast(1)

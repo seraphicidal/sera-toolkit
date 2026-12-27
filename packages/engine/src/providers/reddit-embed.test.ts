@@ -113,9 +113,19 @@ describe('reading a post', () => {
     const { fetchText } = serving(bothHosts(videoPage));
     const media = await readViaEmbed(POST, fetchText, 50);
 
-    expect(media.url).toBe('https://v.redd.it/p4rkjzjtr2oh1/HLSPlaylist.m3u8');
+    expect(media.url).toBe(POST.toString());
     expect(media.items[0]?.kind).toBe('video');
     expect(media.items[0]?.plans.map((plan) => plan.kind)).toEqual(['video', 'audio']);
+    expect(media.items[0]?.plans.map((plan) => plan.fetch)).toEqual([
+      expect.objectContaining({
+        via: 'ytdlp',
+        target: 'https://v.redd.it/p4rkjzjtr2oh1/HLSPlaylist.m3u8',
+      }),
+      expect.objectContaining({
+        via: 'ytdlp',
+        target: 'https://v.redd.it/p4rkjzjtr2oh1/HLSPlaylist.m3u8',
+      }),
+    ]);
   });
 
   it('lets yt-dlp read the manifest, which only its generic extractor understands', async () => {
@@ -123,8 +133,16 @@ describe('reading a post', () => {
     const media = await readViaEmbed(POST, fetchText, 50);
 
     expect(media.items[0]?.plans.map((plan) => plan.fetch)).toEqual([
-      expect.objectContaining({ via: 'ytdlp', useExtractors: 'generic' }),
-      expect.objectContaining({ via: 'ytdlp', useExtractors: 'generic' }),
+      expect.objectContaining({
+        via: 'ytdlp',
+        target: 'https://v.redd.it/p4rkjzjtr2oh1/HLSPlaylist.m3u8',
+        useExtractors: 'generic',
+      }),
+      expect.objectContaining({
+        via: 'ytdlp',
+        target: 'https://v.redd.it/p4rkjzjtr2oh1/HLSPlaylist.m3u8',
+        useExtractors: 'generic',
+      }),
     ]);
   });
 
@@ -156,7 +174,12 @@ describe('resolving the same media twice', () => {
     const media = await readViaEmbed(new URL('https://v.redd.it/p4rkjzjtr2oh1'), fetchText, 50);
 
     expect(media.items[0]?.kind).toBe('video');
-    expect(media.url).toBe('https://v.redd.it/p4rkjzjtr2oh1/HLSPlaylist.m3u8');
+    expect(media.url).toBe('https://v.redd.it/p4rkjzjtr2oh1');
+    expect(media.items[0]?.plans[0]?.fetch).toMatchObject({
+      via: 'ytdlp',
+      target: 'https://v.redd.it/p4rkjzjtr2oh1/HLSPlaylist.m3u8',
+      useExtractors: 'generic',
+    });
     expect(seen).toEqual([]);
   });
 
@@ -168,6 +191,10 @@ describe('resolving the same media twice', () => {
       50,
     );
     expect(media.url).toBe('https://v.redd.it/p4rkjzjtr2oh1/HLSPlaylist.m3u8');
+    expect(media.items[0]?.plans[0]?.fetch).toMatchObject({
+      via: 'ytdlp',
+      target: 'https://v.redd.it/p4rkjzjtr2oh1/HLSPlaylist.m3u8',
+    });
   });
 
   it('does not mistake a post URL for a media host', () => {

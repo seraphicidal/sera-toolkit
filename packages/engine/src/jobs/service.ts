@@ -128,6 +128,7 @@ export class JobService {
 
       let resolvedMedia;
       let rawInfoJson: string | undefined;
+      let rawInfoUrl: string | undefined;
       let resolvedAt: number | undefined;
 
       if (!info.m && backend.driver !== 'redis') {
@@ -140,6 +141,7 @@ export class JobService {
               resolvedAt = cached.resolvedAt ?? Date.now();
               if (cached.rawInfoJson && cached.rawInfoJson.length <= 512 * 1024) {
                 rawInfoJson = cached.rawInfoJson;
+                rawInfoUrl = cached.rawInfoUrl;
               }
             }
           } catch {}
@@ -157,6 +159,7 @@ export class JobService {
         ...(subtitles ? { subtitles } : {}),
         ...(resolvedMedia ? { resolvedMedia } : {}),
         ...(rawInfoJson ? { rawInfoJson } : {}),
+        ...(rawInfoJson && rawInfoUrl ? { rawInfoUrl } : {}),
         ...(resolvedAt !== undefined ? { resolvedAt } : {}),
         ...(requester ? { requester } : {}),
         ...(info.m

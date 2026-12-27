@@ -62,11 +62,14 @@ class DownloadWorker(
         )
 
         val connectivityManager = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val constrainedUnmetered = inputData.getBoolean(DownloadCoordinator.EXTRA_CONSTRAINED_UNMETERED, false)
         return runDownloadQueue(
             taskStore = PreferencesDownloadTaskStore(preferences),
             coordinator = coordinator,
             pipeline = pipeline,
             isNetworkMetered = { connectivityManager?.isActiveNetworkMetered == true },
+            constrainedUnmetered = constrainedUnmetered,
+            onCleanupOrphanedPending = { downloadManager.cleanupOrphanedPendingMediaStoreDownloads() },
             onSetForeground = { taskId, title, statusText, percent, indeterminate ->
                 setForeground(
                     buildForegroundInfo(
@@ -134,6 +137,8 @@ class DownloadWorker(
             coordinator: DownloadCoordinator,
             pipeline: DownloadPipeline,
             isNetworkMetered: () -> Boolean = { false },
+            constrainedUnmetered: Boolean = false,
+            onCleanupOrphanedPending: suspend () -> Unit = {},
             onSetForeground: suspend (
                 taskId: String,
                 title: String,
@@ -155,6 +160,10 @@ class DownloadWorker(
                 hint: String?,
             ) -> Unit,
         ): Result {
+            if (!coordinator.hasActiveTasks()) {
+                onCleanupOrphanedPending()
+            }
+
             taskStore.updateDownloadTasks { tasks ->
                 tasks.map { task ->
                     if (task.status == DownloadTaskStatus.RUNNING && !coordinator.isTaskActive(task.id)) {
@@ -172,6 +181,9 @@ class DownloadWorker(
                         it.status == DownloadTaskStatus.QUEUED && !coordinator.isTaskCancelledByUser(it.id)
                     }
                     if (hasQueued) {
+                        if (constrainedUnmetered) {
+                            return Result.retry()
+                        }
                         coordinator.scheduleWorker(wifiOnly = true, replaceIfIdle = true)
                     }
                     return Result.success()
@@ -218,6 +230,9 @@ class DownloadWorker(
                         return Result.success()
                     }
                     throw e
+                } catch (t: Throwable) {
+                    claimedTask?.let { coordinator.finishTask(it.id) }
+                    throw t
                 }
 
                 val nextTask = claimedTask ?: break
@@ -314,7 +329,8 @@ class DownloadWorker(
                 hint: String?,
             ) -> Unit,
         ) {
-            var lastUpdateAt = 0L
+            var lastUpdateAtMonoMs = 0L
+            var hasUpdated = false
             var lastPercent = -1
             var lastStep = ""
 
@@ -322,15 +338,17 @@ class DownloadWorker(
             coroutineScope {
                 val childJob = launch(start = CoroutineStart.LAZY) {
                     outcome = pipeline.execute(task) { progress ->
-                        val now = System.currentTimeMillis()
+                        val nowMonoMs = System.nanoTime() / 1_000_000L
                         val stepChanged = progress.step != lastStep
                         val pctChanged = progress.percent != lastPercent
-                        if (!stepChanged && !pctChanged && now - lastUpdateAt < 300L) {
+                        if (hasUpdated && !stepChanged && !pctChanged && nowMonoMs - lastUpdateAtMonoMs < 300L) {
                             return@execute
                         }
-                        lastUpdateAt = now
+                        hasUpdated = true
+                        lastUpdateAtMonoMs = nowMonoMs
                         lastPercent = progress.percent
                         lastStep = progress.step
+                        val nowEpochMs = System.currentTimeMillis()
 
                         taskStore.updateDownloadTasks { tasks ->
                             tasks.map { existing ->
@@ -347,7 +365,7 @@ class DownloadWorker(
                                         etaSeconds = progress.etaSeconds,
                                         currentFile = progress.currentFile,
                                         totalFiles = progress.totalFiles,
-                                        updatedAtEpochMs = now,
+                                        updatedAtEpochMs = nowEpochMs,
                                     )
                                 } else {
                                     existing
@@ -395,8 +413,7 @@ class DownloadWorker(
                         sizeBytes = totalBytes,
                         fileCount = result.files.size,
                     )
-                    taskStore.addHistoryEntry(entry)
-                    taskStore.updateDownloadTasks { tasks -> tasks.filterNot { it.id == task.id } }
+                    taskStore.completeTaskWithHistory(task.id, entry)
                     onPostCompletion(
                         task.id,
                         result.title,

@@ -24,6 +24,8 @@ import org.junit.Test
 import java.io.File
 import java.nio.file.Files
 import java.security.KeyStoreException
+import java.security.UnrecoverableKeyException
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -324,6 +326,90 @@ class SecretCipherAndPreferencesTest {
                 val clearedState = NodeViewModel.resolveSecretStorageState(recovered.unreadableSecretFields)
                 assertFalse(clearedState.requiresRePair)
                 assertNull(clearedState.message)
+            }
+        } finally {
+            migrationScope.cancel()
+            dsScope.cancel()
+        }
+    }
+
+    @Test
+    fun regeneratesCorruptedKeyOnEncryptAndRetriesLegacyMigrationAfterTransientFailure() = runTest {
+        val originalKey = generateAesKey()
+        val freshKey = generateAesKey()
+        val oldCiphertext = SecretCipher.encryptWithKey("old-secret", originalKey)
+        val regeneratedCount = AtomicInteger(0)
+
+        val corruptedKeyBackend = object : SecretCipher.Backend {
+            override fun isAndroidRuntime(): Boolean = true
+            override fun isKeyStoreAvailable(): Boolean = true
+            override fun getOrCreateKey(): SecretKey {
+                if (regeneratedCount.get() == 0) {
+                    throw UnrecoverableKeyException("Corrupted alias")
+                }
+                return freshKey
+            }
+
+            override fun regenerateKey(): SecretKey {
+                regeneratedCount.incrementAndGet()
+                return freshKey
+            }
+
+            override fun useKeystoreIv(): Boolean = false
+        }
+
+        SecretCipher.withBackendForTesting(corruptedKeyBackend) {
+            val decryptFailed = SecretCipher.decryptWithStatus(oldCiphertext)
+            assertTrue(decryptFailed.failed)
+            assertEquals("", decryptFailed.value)
+
+            val encryptedWithFresh = SecretCipher.encrypt("new-secret-value")
+            assertEquals(1, regeneratedCount.get())
+            assertTrue(SecretCipher.isEncrypted(encryptedWithFresh))
+            val decryptedNew = SecretCipher.decryptWithStatus(encryptedWithFresh)
+            assertFalse(decryptedNew.failed)
+            assertEquals("new-secret-value", decryptedNew.value)
+        }
+
+        val failEncrypt = AtomicReference(true)
+        val transientBackend = fakeAndroidBackend(
+            keySupplier = {
+                if (failEncrypt.get()) {
+                    throw KeyStoreException("Keystore locked during boot")
+                }
+                freshKey
+            },
+        )
+        val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val migrationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val dataStore = PreferenceDataStoreFactory.create(
+                scope = dsScope,
+                produceFile = { File(tempDir, "retry-migration.preferences_pb") },
+            )
+            dataStore.edit { prefs ->
+                prefs[NodePreferences.Keys.NODE_TOKEN] = "legacy-boot-token"
+            }
+
+            SecretCipher.withBackendForTestingSuspend(transientBackend) {
+                val prefs = NodePreferences(dataStore, migrationScope)
+                assertEquals("legacy-boot-token", prefs.current().nodeToken)
+                delay(150L)
+                assertEquals("legacy-boot-token", dataStore.data.first()[NodePreferences.Keys.NODE_TOKEN])
+
+                failEncrypt.set(false)
+                assertEquals("legacy-boot-token", prefs.current().nodeToken)
+                var migrated: String? = null
+                repeat(40) {
+                    val raw = dataStore.data.first()[NodePreferences.Keys.NODE_TOKEN]
+                    if (raw != null && SecretCipher.isEncrypted(raw)) {
+                        migrated = raw
+                        return@repeat
+                    }
+                    delay(25L)
+                }
+                assertNotNull(migrated)
+                assertEquals("legacy-boot-token", prefs.current().nodeToken)
             }
         } finally {
             migrationScope.cancel()

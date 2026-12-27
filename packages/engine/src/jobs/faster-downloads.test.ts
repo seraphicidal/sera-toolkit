@@ -283,6 +283,7 @@ describe('download acceleration and efficiency', () => {
       fallbackUsed: false,
       attempts: 1,
       rawInfoJson: '{"id":"xyz"}',
+      rawInfoUrl: multiMedia.url,
       resolvedAt: 123456789,
     });
 
@@ -303,7 +304,92 @@ describe('download acceleration and efficiency', () => {
     const record = await backend.get(job.id);
     expect(record?.spec.resolvedMedia).toEqual(multiMedia);
     expect(record?.spec.rawInfoJson).toBe('{"id":"xyz"}');
+    expect(record?.spec.rawInfoUrl).toBe(multiMedia.url);
     expect(record?.spec.resolvedAt).toBe(123456789);
+  });
+
+  it('skips loadInfoJsonPath when rawInfoUrl does not match item target URL', async () => {
+    const pathsPassed: (string | undefined)[] = [];
+    vi.spyOn(ytdlpModule, 'download').mockImplementation(async (req) => {
+      pathsPassed.push(req.loadInfoJsonPath);
+      await realVideo(req.workdir, 'media.mp4');
+    });
+
+    const singleWithDifferentTarget: ResolvedMedia = {
+      provider: 'generic',
+      providerLabel: 'Web page',
+      url: 'https://blog.example/post',
+      type: 'single',
+      title: 'Embedded Clip',
+      items: [
+        {
+          index: 0,
+          kind: 'video',
+          title: 'Clip',
+          plans: [
+            {
+              kind: 'video',
+              container: 'mp4',
+              label: '1080p',
+              requiresConversion: false,
+              recommended: true,
+              fetch: {
+                via: 'ytdlp',
+                selector: 'best',
+                target: 'https://cdn.example/actual.m3u8',
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const runner = new JobRunner({
+      config: { ...config, dataDir },
+      logger: silentLogger(),
+      resolver: {
+        resolveCanonical: vi.fn().mockResolvedValue(singleWithDifferentTarget),
+        dispatcher: undefined,
+      } as never,
+      workspaces,
+    });
+
+    await runner.run(
+      {
+        jobId: '44444444444444444444444444444445',
+        provider: 'generic',
+        url: singleWithDifferentTarget.url,
+        selections: [{ itemIndex: 0, planKey: 'video/mp4/1080p' }],
+        packaging: 'auto',
+        resolvedMedia: singleWithDifferentTarget,
+        rawInfoJson: JSON.stringify({ id: 'stale', webpage_url: 'https://blog.example/post' }),
+        rawInfoUrl: 'https://blog.example/post',
+        resolvedAt: Date.now(),
+      },
+      () => undefined,
+    );
+
+    expect(pathsPassed).toEqual([undefined]);
+
+    await runner.run(
+      {
+        jobId: '44444444444444444444444444444446',
+        provider: 'generic',
+        url: singleWithDifferentTarget.url,
+        selections: [{ itemIndex: 0, planKey: 'video/mp4/1080p' }],
+        packaging: 'auto',
+        resolvedMedia: singleWithDifferentTarget,
+        rawInfoJson: JSON.stringify({
+          id: 'exact',
+          webpage_url: 'https://cdn.example/actual.m3u8',
+        }),
+        rawInfoUrl: 'https://cdn.example/actual.m3u8',
+        resolvedAt: Date.now(),
+      },
+      () => undefined,
+    );
+
+    expect(pathsPassed[1]).toContain('info.json');
   });
 
   it('enforces shared cumulative byte budget across sequential items before fetching remaining items', async () => {

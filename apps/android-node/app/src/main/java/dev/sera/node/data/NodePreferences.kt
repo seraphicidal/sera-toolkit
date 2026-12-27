@@ -24,6 +24,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -191,7 +193,8 @@ class NodePreferences internal constructor(
 
     private val decryptedSecretCache = ConcurrentHashMap<String, String>()
     private val unreadableSecretCiphertexts = ConcurrentHashMap.newKeySet<String>()
-    private val legacyMigrationScheduled = AtomicBoolean(false)
+    private val migrationMutex = Mutex()
+    private val legacyMigrationInFlight = AtomicBoolean(false)
 
     private fun decodeHotConfig(rawHotConfig: String?): ProviderHotConfig? {
         if (rawHotConfig.isNullOrBlank()) return null
@@ -207,10 +210,18 @@ class NodePreferences internal constructor(
     private fun decryptSecretWithStatus(stored: String?): SecretDecryptResult =
         resolveDecryptedSecretWithStatus(stored, decryptedSecretCache, unreadableSecretCiphertexts)
 
-    private fun triggerLegacyMigrationOnce() {
-        if (legacyMigrationScheduled.compareAndSet(false, true)) {
+    fun scheduleLegacyMigrationIfNeeded() {
+        if (!SecretCipher.isKeyStoreAvailable()) return
+        if (legacyMigrationInFlight.compareAndSet(false, true)) {
             migrationScope.launch {
-                runCatching { migratePlaintextSecretsIfNeeded() }
+                try {
+                    migratePlaintextSecretsIfNeeded()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                } finally {
+                    legacyMigrationInFlight.set(false)
+                }
             }
         }
     }
@@ -336,7 +347,7 @@ class NodePreferences internal constructor(
                 instagramSessionResult.isLegacyPlaintext ||
                 redditSecretResult.isLegacyPlaintext
         if (hasLegacyPlaintext && SecretCipher.isKeyStoreAvailable()) {
-            triggerLegacyMigrationOnce()
+            scheduleLegacyMigrationIfNeeded()
         }
 
         val unreadableFields = buildSet {
@@ -386,26 +397,31 @@ class NodePreferences internal constructor(
 
     suspend fun current(): NodeSettings = settings.first()
 
-    suspend fun migratePlaintextSecretsIfNeeded() {
-        if (!SecretCipher.isKeyStoreAvailable()) return
-        dataStore.edit { prefs ->
-            for (key in listOf(Keys.NODE_TOKEN, Keys.INSTAGRAM_SESSION_ID, Keys.REDDIT_CLIENT_SECRET)) {
-                val raw = prefs[key]
-                if (!raw.isNullOrBlank() && !SecretCipher.isEncrypted(raw)) {
-                    val trimmed = raw.trim()
-                    val encrypted = try {
-                        SecretCipher.encryptNew(trimmed)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: SecretCipherException) {
-                        null
-                    }
-                    if (encrypted != null && SecretCipher.isEncrypted(encrypted)) {
-                        prefs[key] = encrypted
-                        decryptedSecretCache[encrypted] = trimmed
+    suspend fun migratePlaintextSecretsIfNeeded(): Boolean {
+        if (!SecretCipher.isKeyStoreAvailable()) return false
+        return migrationMutex.withLock {
+            var hadTransientFailure = false
+            dataStore.edit { prefs ->
+                for (key in listOf(Keys.NODE_TOKEN, Keys.INSTAGRAM_SESSION_ID, Keys.REDDIT_CLIENT_SECRET)) {
+                    val raw = prefs[key]
+                    if (!raw.isNullOrBlank() && !SecretCipher.isEncrypted(raw)) {
+                        val trimmed = raw.trim()
+                        val encrypted = try {
+                            SecretCipher.encryptNew(trimmed)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: SecretCipherException) {
+                            hadTransientFailure = true
+                            null
+                        }
+                        if (encrypted != null && SecretCipher.isEncrypted(encrypted)) {
+                            prefs[key] = encrypted
+                            decryptedSecretCache[encrypted] = trimmed
+                        }
                     }
                 }
             }
+            !hadTransientFailure
         }
     }
 

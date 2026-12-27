@@ -9,6 +9,7 @@ export type NetworkClass = NodeNetworkClass;
 export interface ResolveContext {
   readonly activityId?: string;
   readonly requester?: TaskRequester;
+  readonly referer?: string;
   readonly onHandledBy?: (nodeId: string) => void;
 }
 
@@ -36,6 +37,7 @@ export interface ExtractionBackend {
     | {
         readonly media: ResolvedMedia;
         readonly rawInfoJson?: string;
+        readonly rawInfoUrl?: string;
         readonly networkClass?: NetworkClass;
       }
   >;
@@ -51,6 +53,7 @@ export interface ExtractionOutcome {
   readonly attempts: number;
   readonly firstFailure?: FailureClass;
   readonly rawInfoJson?: string;
+  readonly rawInfoUrl?: string;
   readonly resolvedAt?: number;
 }
 
@@ -65,7 +68,11 @@ export interface RouterDependencies {
     url: URL,
     providerId: string,
     signal?: AbortSignal,
-  ) => Promise<ResolvedMedia | { readonly media: ResolvedMedia; readonly rawInfoJson?: string }>;
+    context?: ResolveContext,
+  ) => Promise<
+    | ResolvedMedia
+    | { readonly media: ResolvedMedia; readonly rawInfoJson?: string; readonly rawInfoUrl?: string }
+  >;
 }
 
 export class ExtractionRouter {
@@ -152,12 +159,19 @@ export class ExtractionRouter {
     providerId: string,
     failure: FailureClass,
     signal?: AbortSignal,
-  ): Promise<{ media: ResolvedMedia; rawInfoJson?: string } | undefined> {
+    context?: ResolveContext,
+  ): Promise<{ media: ResolvedMedia; rawInfoJson?: string; rawInfoUrl?: string } | undefined> {
     if (!this.deps.lastResort || isDefinitive(failure)) return undefined;
     try {
-      const res = await this.deps.lastResort(url, providerId, signal);
+      const res = await this.deps.lastResort(url, providerId, signal, context);
       if (!res) return undefined;
-      return 'media' in res ? { media: res.media, rawInfoJson: res.rawInfoJson } : { media: res };
+      return 'media' in res
+        ? {
+            media: res.media,
+            ...(res.rawInfoJson ? { rawInfoJson: res.rawInfoJson } : {}),
+            ...(res.rawInfoUrl ? { rawInfoUrl: res.rawInfoUrl } : {}),
+          }
+        : { media: res };
     } catch (error) {
       if (signal?.aborted || SeraError.from(error).code === 'CANCELLED') {
         throw SeraError.from(error);
@@ -179,6 +193,7 @@ export class ExtractionRouter {
         handledBy?: string;
         networkClass: NetworkClass;
         rawInfoJson?: string;
+        rawInfoUrl?: string;
       }
     | undefined
   > {
@@ -189,6 +204,7 @@ export class ExtractionRouter {
     const accountContext: ResolveContext = {
       ...(context?.activityId ? { activityId: context.activityId } : {}),
       ...(context?.requester ? { requester: context.requester } : {}),
+      ...(context?.referer ? { referer: context.referer } : {}),
       onHandledBy: (nodeId) => {
         handledBy = nodeId;
         context?.onHandledBy?.(nodeId);
@@ -198,6 +214,7 @@ export class ExtractionRouter {
       const outcome = await backend.resolve(url, providerId, signal, accountContext);
       const media = 'media' in outcome ? outcome.media : outcome;
       const rawInfoJson = 'rawInfoJson' in outcome ? outcome.rawInfoJson : undefined;
+      const rawInfoUrl = 'rawInfoUrl' in outcome ? outcome.rawInfoUrl : undefined;
       const networkClass =
         'networkClass' in outcome && outcome.networkClass
           ? outcome.networkClass
@@ -212,6 +229,7 @@ export class ExtractionRouter {
         ...(handledBy ? { handledBy } : {}),
         networkClass,
         ...(rawInfoJson ? { rawInfoJson } : {}),
+        ...(rawInfoUrl ? { rawInfoUrl } : {}),
       };
     } catch (error) {
       rethrowIfCancelled(error, signal);
@@ -243,6 +261,7 @@ export class ExtractionRouter {
       const backendContext: ResolveContext = {
         ...(context?.activityId ? { activityId: context.activityId } : {}),
         ...(context?.requester ? { requester: context.requester } : {}),
+        ...(context?.referer ? { referer: context.referer } : {}),
         onHandledBy: (nodeId) => {
           handledBy = nodeId;
           context?.onHandledBy?.(nodeId);
@@ -255,6 +274,7 @@ export class ExtractionRouter {
         const outcome = await backend.resolve(url, providerId, signal, backendContext);
         const media = 'media' in outcome ? outcome.media : outcome;
         const rawInfoJson = 'rawInfoJson' in outcome ? outcome.rawInfoJson : undefined;
+        const rawInfoUrl = 'rawInfoUrl' in outcome ? outcome.rawInfoUrl : undefined;
         if (index > 0) {
           logger.info(
             {
@@ -277,6 +297,7 @@ export class ExtractionRouter {
             attempts: index + 1,
             ...(firstFailure ? { firstFailure } : {}),
             ...(rawInfoJson ? { rawInfoJson } : {}),
+            ...(rawInfoUrl ? { rawInfoUrl } : {}),
             resolvedAt: Date.now(),
           };
         }
@@ -289,6 +310,7 @@ export class ExtractionRouter {
           fallbackUsed: false,
           attempts: 1,
           ...(rawInfoJson ? { rawInfoJson } : {}),
+          ...(rawInfoUrl ? { rawInfoUrl } : {}),
           resolvedAt: Date.now(),
         };
       } catch (error) {
@@ -314,10 +336,11 @@ export class ExtractionRouter {
               attempts: index + 2,
               ...(firstFailure ? { firstFailure } : {}),
               ...(signedIn.rawInfoJson ? { rawInfoJson: signedIn.rawInfoJson } : {}),
+              ...(signedIn.rawInfoUrl ? { rawInfoUrl: signedIn.rawInfoUrl } : {}),
               resolvedAt: Date.now(),
             };
           }
-          const salvaged = await this.lastResort(url, providerId, failure, signal);
+          const salvaged = await this.lastResort(url, providerId, failure, signal, context);
           if (salvaged) {
             context?.onHandledBy?.('server');
             logger.info(
@@ -340,6 +363,7 @@ export class ExtractionRouter {
               attempts: index + 2,
               ...(firstFailure ? { firstFailure } : {}),
               ...(salvaged.rawInfoJson ? { rawInfoJson: salvaged.rawInfoJson } : {}),
+              ...(salvaged.rawInfoUrl ? { rawInfoUrl: salvaged.rawInfoUrl } : {}),
               resolvedAt: Date.now(),
             };
           }

@@ -41,9 +41,23 @@ export function ActiveJobPanel({
   useEffect(() => {
     if (!job || !jobId || job.id !== jobId) return;
     if (job.state === 'ready') {
-      if (notifiedIdRef.current !== `${job.id}:ready`) {
-        notifiedIdRef.current = `${job.id}:ready`;
-        onReady(job);
+      if (job.result) {
+        if (notifiedIdRef.current !== `${job.id}:ready`) {
+          notifiedIdRef.current = `${job.id}:ready`;
+          onReady(job);
+        }
+      } else if (notifiedIdRef.current !== `${job.id}:ready-missing-result`) {
+        notifiedIdRef.current = `${job.id}:ready-missing-result`;
+        onFailed({
+          ...job,
+          state: 'failed',
+          error: {
+            code: 'INTERNAL',
+            message: 'The download finished without a file.',
+            hint: 'Please try again.',
+            retryable: true,
+          },
+        });
       }
       return;
     }
@@ -74,21 +88,30 @@ export function ActiveJobPanel({
   }
 
   if (submitting || (jobId && !job)) {
-    return <QueuedNotice />;
+    return <QueuedNotice onCancel={onCancel} />;
   }
 
   return null;
 }
 
-function QueuedNotice() {
+function QueuedNotice({ onCancel }: { readonly onCancel: () => void }) {
   return (
     <section
       role="status"
       aria-live="polite"
-      className="animate-fade-up flex items-center gap-2.5 rounded-[var(--radius-panel)] border border-[var(--color-line)] bg-[var(--color-surface)] p-5"
+      className="animate-fade-up flex items-center justify-between gap-4 rounded-[var(--radius-panel)] border border-[var(--color-line)] bg-[var(--color-surface)] p-5"
     >
-      <SpinnerIcon size={17} className="text-[var(--color-accent)]" />
-      <p className="text-[0.9375rem] text-[var(--color-ink-muted)]">Starting…</p>
+      <div className="flex items-center gap-2.5">
+        <SpinnerIcon size={17} className="text-[var(--color-accent)]" />
+        <p className="text-[0.9375rem] text-[var(--color-ink-muted)]">Starting…</p>
+      </div>
+      <button
+        type="button"
+        onClick={onCancel}
+        className="inline-flex min-h-9 shrink-0 cursor-pointer items-center rounded-md px-2 text-[0.8125rem] text-[var(--color-ink-faint)] transition-colors hover:bg-[var(--color-sunken)] hover:text-[var(--color-danger)]"
+      >
+        Cancel
+      </button>
     </section>
   );
 }

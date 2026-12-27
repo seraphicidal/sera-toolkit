@@ -19,7 +19,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -42,6 +41,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -115,13 +115,15 @@ fun LogsScreen(
         }
     }
 
-    val isAtBottom by remember(filtered) {
+    val latestFiltered by rememberUpdatedState(filtered)
+    val isAtBottom by remember {
         derivedStateOf {
-            if (filtered.isEmpty()) {
+            val current = latestFiltered
+            if (current.isEmpty()) {
                 true
             } else {
                 val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                lastVisible >= filtered.lastIndex - 1
+                lastVisible >= current.lastIndex - 1
             }
         }
     }
@@ -242,17 +244,15 @@ fun LogsScreen(
                 }
             } else {
                 Box(modifier = Modifier.fillMaxSize()) {
-                    SelectionContainer {
-                        LazyColumn(
-                            state = listState,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            items(filtered, key = { it.id }) { entry ->
-                                LogLineRow(entry)
-                            }
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(filtered, key = { it.id }) { entry ->
+                            LogLineRow(entry)
                         }
                     }
 

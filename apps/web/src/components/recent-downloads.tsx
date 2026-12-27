@@ -13,6 +13,7 @@ import {
 } from '@/lib/history';
 
 const TICK_MS = 30_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export const RecentDownloads = memo(function RecentDownloads({
   onAgain,
@@ -66,6 +67,46 @@ export const RecentDownloads = memo(function RecentDownloads({
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [entries.length]);
+
+  const nextExpiryMs = entries.reduce<number | undefined>((earliest, entry) => {
+    const parsed = Date.parse(entry.expiresAt);
+    if (Number.isNaN(parsed) || parsed <= now) return earliest;
+    return earliest === undefined || parsed < earliest ? parsed : earliest;
+  }, undefined);
+
+  useEffect(() => {
+    if (nextExpiryMs === undefined) return undefined;
+    let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      if (expiryTimer) clearTimeout(expiryTimer);
+      expiryTimer = undefined;
+      if (document.visibilityState !== 'visible') return;
+      const remaining = nextExpiryMs - Date.now();
+      if (remaining <= 0) {
+        setNow(Date.now());
+        return;
+      }
+      expiryTimer = setTimeout(
+        () => {
+          const current = Date.now();
+          setNow(current);
+          if (current < nextExpiryMs) schedule();
+        },
+        Math.min(remaining, MAX_TIMEOUT_MS),
+      );
+    };
+    const stop = () => {
+      if (expiryTimer) clearTimeout(expiryTimer);
+      expiryTimer = undefined;
+    };
+    const onVisibility = () => (document.visibilityState === 'visible' ? schedule() : stop());
+    schedule();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [nextExpiryMs]);
 
   const handleCleared = () => {
     setClearedNotice(true);

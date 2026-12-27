@@ -56,17 +56,22 @@ beforeAll(async () => {
   app.post('/internal/extraction/dispatch', (request) => {
     seen[seen.length - 1]!.body = request.body;
     polls = 0;
-    return { taskId: 'task-1' };
+    return { taskId: 'task-1', nodeTaskId: 'node-task-1' };
   });
 
   app.get('/internal/extraction/dispatch/:taskId', () => {
     polls += 1;
     if (behaviour === 'slow' && polls < 3) {
-      return { state: 'pending', progress: { percent: polls * 25, step: 'Downloading' } };
+      return {
+        state: 'pending',
+        nodeTaskId: 'node-task-1',
+        progress: { percent: polls * 25, step: 'Downloading' },
+      };
     }
     if (behaviour === 'fail') {
       return {
         state: 'failed',
+        nodeTaskId: 'node-task-1',
         error: {
           code: 'PRIVATE_CONTENT',
           message: 'That post is private.',
@@ -77,11 +82,14 @@ beforeAll(async () => {
     if (behaviour === 'job') {
       return {
         state: 'done',
+        nodeTaskId: 'node-task-1',
         files: [{ name: 'clip.mp4', mimeType: 'video/mp4', path: '/data/remote-1/clip.mp4' }],
       };
     }
-    return { state: 'done', media };
+    return { state: 'done', nodeTaskId: 'node-task-1', media };
   });
+
+  app.post('/internal/extraction/dispatch/:taskId/ack', () => ({ acknowledged: true }));
 
   app.delete('/internal/extraction/dispatch/:taskId', () => ({ cancelled: true }));
 
@@ -279,6 +287,44 @@ describe('a worker reaching the node through the API', () => {
       await client.waitForInitialRefresh();
       expect(client.hasHealthyNode('residential')).toBe(true);
       expect(client.availableProviders('residential')).toEqual(['*']);
+    } finally {
+      client.close();
+    }
+  });
+
+  it('reports nodeTaskId to onTaskId and acknowledges completed dispatches', async () => {
+    behaviour = 'job';
+    seen.length = 0;
+    const client = clientFor();
+    const taskIds: string[] = [];
+    const dispatchIds: string[] = [];
+    try {
+      const files = await client.dispatchJob(
+        {
+          kind: 'job',
+          url: 'https://www.youtube.com/watch?v=x',
+          providerId: 'youtube',
+          planKeys: ['video/mp4/1080p'],
+        },
+        {
+          onTaskId: (id) => taskIds.push(id),
+          onDispatchId: (id) => dispatchIds.push(id),
+        },
+      );
+      expect(files).toHaveLength(1);
+      expect(taskIds).toEqual(['node-task-1']);
+      expect(dispatchIds).toEqual(['task-1']);
+      expect(seen.some((entry) => entry.path === '/internal/extraction/dispatch/task-1/ack')).toBe(
+        false,
+      );
+
+      await client.acknowledgeDispatch(dispatchIds[0]!);
+      expect(
+        seen.some(
+          (entry) =>
+            entry.method === 'POST' && entry.path === '/internal/extraction/dispatch/task-1/ack',
+        ),
+      ).toBe(true);
     } finally {
       client.close();
     }

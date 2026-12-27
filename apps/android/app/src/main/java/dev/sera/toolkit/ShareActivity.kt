@@ -53,7 +53,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -68,6 +67,7 @@ import dev.sera.toolkit.domain.ShareUrlParser
 import dev.sera.toolkit.domain.TrimSummary
 import dev.sera.toolkit.model.MediaKind
 import dev.sera.toolkit.ui.PendingShareAction
+import dev.sera.toolkit.ui.ShareCompletionEvent
 import dev.sera.toolkit.ui.ShareUiState
 import dev.sera.toolkit.ui.ShareViewModel
 import dev.sera.toolkit.ui.components.CollectionItemPicker
@@ -81,7 +81,6 @@ import dev.sera.toolkit.ui.components.QualityOptionList
 import dev.sera.toolkit.ui.theme.LocalSeraPalette
 import dev.sera.toolkit.ui.theme.SeraTheme
 import dev.sera.toolkit.ui.theme.isSeraDarkTheme
-import kotlinx.coroutines.launch
 
 class ShareActivity : ComponentActivity() {
     private val viewModel: ShareViewModel by viewModels()
@@ -101,7 +100,7 @@ class ShareActivity : ComponentActivity() {
                 val barStyle = if (useDark) {
                     SystemBarStyle.dark(Color.TRANSPARENT)
                 } else {
-                    SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    SystemBarStyle.light(Color.TRANSPARENT, Color.argb(0x80, 0x1b, 0x1b, 0x1b))
                 }
                 enableEdgeToEdge(
                     statusBarStyle = barStyle,
@@ -132,31 +131,47 @@ class ShareActivity : ComponentActivity() {
     companion object {
         fun extractIntentTexts(intent: Intent?): List<String?> {
             if (intent == null) return emptyList()
-            val texts = mutableListOf<String?>()
-            intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.let { texts.add(it.toString()) }
-            intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.let { texts.add(it.toString()) }
-            intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.let { texts.add(it.toString()) }
-            intent.dataString?.takeIf { it.isNotBlank() }?.let { texts.add(it) }
+            val primary = mutableListOf<String?>()
+            intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.let { primary.add(it.toString()) }
+            intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.let { primary.add(it.toString()) }
             if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
                 intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT)?.forEach {
-                    texts.add(it?.toString())
+                    primary.add(it?.toString())
                 }
                 intent.getStringArrayListExtra(Intent.EXTRA_TEXT)?.forEach {
-                    texts.add(it)
+                    primary.add(it)
                 }
             }
             val clip = intent.clipData
             if (clip != null) {
                 for (index in 0 until clip.itemCount) {
                     val item = clip.getItemAt(index)
-                    item.text?.let { texts.add(it.toString()) }
-                    item.htmlText?.let { texts.add(ShareUrlParser.unescapeHtml(it)) }
+                    item.text?.let { primary.add(it.toString()) }
                     item.uri?.toString()?.takeIf { it.startsWith("http", ignoreCase = true) }?.let {
-                        texts.add(it)
+                        primary.add(it)
                     }
                 }
             }
-            return texts
+
+            if (ShareUrlParser.extractFromIntentTexts(primary).isNotEmpty()) {
+                return primary
+            }
+
+            val fallback = mutableListOf<String?>()
+            intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.let { fallback.add(it.toString()) }
+            intent.dataString?.takeIf { it.isNotBlank() }?.let { fallback.add(it) }
+            if (clip != null) {
+                for (index in 0 until clip.itemCount) {
+                    val item = clip.getItemAt(index)
+                    item.htmlText?.let { fallback.add(ShareUrlParser.unescapeHtml(it)) }
+                }
+            }
+
+            return if (ShareUrlParser.extractFromIntentTexts(fallback).isNotEmpty()) {
+                fallback
+            } else {
+                primary + fallback
+            }
         }
     }
 }
@@ -172,62 +187,37 @@ private fun ShareSheetHost(
 ) {
     val context = LocalContext.current
     val palette = LocalSeraPalette.current
-    val scope = rememberCoroutineScope()
 
-    fun executeAction(action: PendingShareAction) {
-        if (!viewModel.tryBeginSubmit()) return
-        scope.launch {
-            try {
-                when (action) {
-                    is PendingShareAction.Quick -> {
-                        viewModel.enqueueQuick(action.urls)
-                        val toastText = if (action.urls.size > 1) {
-                            context.getString(R.string.share_quick_toast_multiple, action.urls.size)
-                        } else {
-                            context.getString(R.string.share_quick_toast_single)
-                        }
-                        Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
-                        onFinish()
-                    }
-                    is PendingShareAction.Multiple -> {
-                        viewModel.enqueueMultiple(action.urls, action.preferredKind)
-                        Toast.makeText(
-                            context,
-                            context.getString(R.string.share_quick_toast_multiple, action.urls.size),
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                        onFinish()
-                    }
-                    is PendingShareAction.Single -> {
-                        val queued = viewModel.enqueueSingleReady(action.state)
-                        if (queued) {
-                            Toast.makeText(
-                                context,
-                                context.getString(R.string.share_started_toast),
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                            onFinish()
-                        } else {
-                            viewModel.resetSubmit()
-                        }
+    LaunchedEffect(viewModel) {
+        viewModel.completionEvents.collect { event ->
+            if (event.generation != viewModel.currentGeneration) return@collect
+            val toastText = when (event) {
+                is ShareCompletionEvent.QuickQueued -> {
+                    if (event.count > 1) {
+                        context.getString(R.string.share_quick_toast_multiple, event.count)
+                    } else {
+                        context.getString(R.string.share_quick_toast_single)
                     }
                 }
-            } catch (_: Exception) {
-                viewModel.resetSubmit()
+                is ShareCompletionEvent.MultipleQueued -> {
+                    context.getString(R.string.share_quick_toast_multiple, event.count)
+                }
+                is ShareCompletionEvent.SingleQueued -> {
+                    context.getString(R.string.share_started_toast)
+                }
             }
+            Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
+            onFinish()
         }
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) {
-        val action = viewModel.consumePendingAction()
-        if (action != null) {
-            executeAction(action)
-        }
+        viewModel.onPermissionsResult()
     }
 
-    fun runWithPermissions(action: PendingShareAction) {
+    fun runWithPermissions(action: PendingShareAction, generation: Long) {
         val needed = buildList {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 !notificationsPrompted &&
@@ -240,19 +230,21 @@ private fun ShareSheetHost(
             }
         }
         if (needed.isEmpty()) {
-            executeAction(action)
+            viewModel.submitAction(action, generation)
         } else {
             if (Manifest.permission.POST_NOTIFICATIONS in needed) {
                 onMarkNotificationsPrompted()
             }
-            viewModel.setPendingAction(action)
+            viewModel.setPendingAction(action, generation)
             permissionLauncher.launch(needed.toTypedArray())
         }
     }
 
     LaunchedEffect(uiState, settingsLoaded) {
         if (settingsLoaded && uiState is ShareUiState.QuickPending) {
-            runWithPermissions(PendingShareAction.Quick(uiState.urls))
+            if (viewModel.shouldRequestQuickPermission(uiState.generation)) {
+                runWithPermissions(PendingShareAction.Quick(uiState.urls), uiState.generation)
+            }
         }
     }
 
@@ -400,7 +392,10 @@ private fun ShareSheetHost(
                             }
                             Button(
                                 onClick = {
-                                    runWithPermissions(PendingShareAction.Multiple(uiState.urls, uiState.preferredKind))
+                                    runWithPermissions(
+                                        PendingShareAction.Multiple(uiState.urls, uiState.preferredKind),
+                                        viewModel.currentGeneration,
+                                    )
                                 },
                                 shape = RoundedCornerShape(12.dp),
                                 colors = ButtonDefaults.buttonColors(
@@ -499,7 +494,10 @@ private fun ShareSheetHost(
                                 trimSummary = TrimSummary.None,
                                 subtitlesRequest = null,
                                 onClick = {
-                                    runWithPermissions(PendingShareAction.Single(uiState))
+                                    runWithPermissions(
+                                        PendingShareAction.Single(uiState),
+                                        viewModel.currentGeneration,
+                                    )
                                 },
                             )
                         }

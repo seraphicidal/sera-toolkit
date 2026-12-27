@@ -15,7 +15,7 @@ import {
   type ExtractionOutcome,
   type ResolveContext,
 } from './extract/router.js';
-import type { YtdlpInfo } from './extract/ytdlp-types.js';
+import { str, type YtdlpInfo } from './extract/ytdlp-types.js';
 import { createLogger, logSafeUrl, type Logger } from './logging.js';
 import { buildManifestItem } from './providers/generic.js';
 import { normalizeForProvider, ProviderRegistry } from './providers/index.js';
@@ -145,6 +145,8 @@ export class MediaResolver {
 
   private readonly probeImpl: NonNullable<ResolverDependencies['probe']>;
   private readonly browserLauncher: BrowserLauncher | undefined;
+  private readonly remoteBackends: () => readonly ExtractionBackend[];
+  private readonly sessionBackend: ResolverDependencies['sessionBackend'];
   private readonly cache = new TtlCache<ExtractionOutcome>(200, 5 * 60_000, {
     maxBytes: RESOLVE_CACHE_MAX_BYTES,
     sizeOf: estimateOutcomeBytes,
@@ -154,6 +156,8 @@ export class MediaResolver {
   constructor(deps: ResolverDependencies) {
     this.config = deps.config;
     this.browserLauncher = deps.browserLauncher;
+    this.remoteBackends = deps.remoteBackends ?? (() => []);
+    this.sessionBackend = deps.sessionBackend;
     this.importHosts = deps.importHosts ?? INSTAGRAM_MEDIA_HOSTS;
     this.logger =
       deps.logger ??
@@ -187,18 +191,24 @@ export class MediaResolver {
         networkClass: deps.config.networkClass,
         providers: [],
         isHealthy: () => true,
-        resolve: (url, providerId, signal) => this.runProvider(url, providerId, signal),
+        resolve: (url, providerId, signal, resolveContext) =>
+          this.runProvider(url, providerId, signal, {
+            ...(resolveContext?.referer ? { referer: resolveContext.referer } : {}),
+          }),
       },
       logger: this.logger,
-      fallbacks: deps.remoteBackends ?? (() => []),
+      fallbacks: this.remoteBackends,
       capabilitiesOf: (providerId) => this.registry.get(providerId)?.capabilities,
       preferRemote: deps.config.extractionNodes.preferNodes,
       authenticated: (providerId) => {
         const feature = this.registry.get(providerId)?.nodeSession;
-        return feature ? deps.sessionBackend?.(feature, providerId) : undefined;
+        return feature ? this.sessionBackend?.(feature, providerId) : undefined;
       },
-      lastResort: (url, providerId, signal) =>
-        this.runProvider(url, providerId, signal, { allowDegraded: true }),
+      lastResort: (url, providerId, signal, resolveContext) =>
+        this.runProvider(url, providerId, signal, {
+          allowDegraded: true,
+          ...(resolveContext?.referer ? { referer: resolveContext.referer } : {}),
+        }),
     });
     this.dispatcher =
       deps.dispatcher ??
@@ -568,11 +578,25 @@ export class MediaResolver {
       throw seraError('UNSUPPORTED_SOURCE', { detail: `unknown provider ${providerId}` });
     }
 
-    const cacheKey = `${providerId}|${canonical.toString()}`;
+    let refererOrigin: string | undefined;
+    if (context?.referer) {
+      try {
+        const parsedReferer = new URL(context.referer);
+        if (parsedReferer.origin && parsedReferer.origin !== 'null') {
+          refererOrigin = parsedReferer.origin;
+        }
+      } catch {}
+    }
+    const cacheKey = refererOrigin
+      ? `${providerId}|${canonical.toString()}|ref:${refererOrigin}`
+      : `${providerId}|${canonical.toString()}`;
     const cached = this.cache.get(cacheKey);
     if (cached) {
-      context?.onHandledBy?.(cached.handledBy ? `${cached.handledBy} (cached)` : 'cache');
-      return cached;
+      if (!cached.remote || this.isCachedRemoteHealthy(cached, providerId)) {
+        context?.onHandledBy?.(cached.handledBy ? `${cached.handledBy} (cached)` : 'cache');
+        return cached;
+      }
+      this.cache.delete(cacheKey);
     }
 
     const resolvedOutcome = await this.inFlightResolves.run(
@@ -595,8 +619,11 @@ export class MediaResolver {
           ...outcome,
           media,
           ...(usesYtdlp && outcome.rawInfoJson
-            ? { rawInfoJson: outcome.rawInfoJson }
-            : { rawInfoJson: undefined }),
+            ? {
+                rawInfoJson: outcome.rawInfoJson,
+                ...(outcome.rawInfoUrl ? { rawInfoUrl: outcome.rawInfoUrl } : {}),
+              }
+            : { rawInfoJson: undefined, rawInfoUrl: undefined }),
         };
         this.cache.set(cacheKey, withMedia);
         if (!outcome.remote && media.url !== canonical.toString()) {
@@ -613,7 +640,10 @@ export class MediaResolver {
             allowSecondary = false;
           }
           if (allowSecondary) {
-            this.cache.set(`${providerId}|${media.url}`, withMedia);
+            const secondaryKey = refererOrigin
+              ? `${providerId}|${media.url}|ref:${refererOrigin}`
+              : `${providerId}|${media.url}`;
+            this.cache.set(secondaryKey, withMedia);
           }
         }
         return withMedia;
@@ -626,8 +656,34 @@ export class MediaResolver {
     return resolvedOutcome;
   }
 
+  private isCachedRemoteHealthy(cached: ExtractionOutcome, providerId: string): boolean {
+    if (!cached.remote) return true;
+    const hasHealthyFallback = this.remoteBackends().some(
+      (backend) =>
+        backend.isHealthy() &&
+        backend.id === cached.backend &&
+        (backend.providers.length === 0 ||
+          backend.providers.includes('*') ||
+          backend.providers.includes('all') ||
+          backend.providers.includes(providerId)),
+    );
+    if (hasHealthyFallback) return true;
+    const feature = this.registry.get(providerId)?.nodeSession;
+    if (feature && cached.backend === feature) {
+      return this.sessionBackend?.(feature, providerId)?.isHealthy() === true;
+    }
+    return this.sessionBackend?.(cached.backend as NodeFeature, providerId)?.isHealthy() === true;
+  }
+
   getCached(providerId: string, url: string): ExtractionOutcome | undefined {
-    return this.cache.get(`${providerId}|${url}`);
+    const key = `${providerId}|${url}`;
+    const cached = this.cache.get(key);
+    if (!cached) return undefined;
+    if (cached.remote && !this.isCachedRemoteHealthy(cached, providerId)) {
+      this.cache.delete(key);
+      return undefined;
+    }
+    return cached;
   }
 
   setCached(providerId: string, url: string, outcome: ExtractionOutcome): void {
@@ -751,20 +807,34 @@ export class MediaResolver {
     canonical: URL,
     providerId: string,
     signal?: AbortSignal,
-    options: { allowDegraded?: boolean } = {},
-  ): Promise<ResolvedMedia | { readonly media: ResolvedMedia; readonly rawInfoJson?: string }> {
+    options: { allowDegraded?: boolean; referer?: string } = {},
+  ): Promise<
+    | ResolvedMedia
+    | { readonly media: ResolvedMedia; readonly rawInfoJson?: string; readonly rawInfoUrl?: string }
+  > {
     const provider = this.registry.get(providerId);
     if (!provider) {
       throw seraError('UNSUPPORTED_SOURCE', { detail: `unknown provider ${providerId}` });
     }
-    let rawInfoJson: string | undefined;
-    const baseContext = this.providerContext(signal);
+    let capturedRawInfo: { readonly rawInfoJson: string; readonly rawInfoUrl: string } | undefined;
+    const resetRawInfo = (): void => {
+      capturedRawInfo = undefined;
+    };
+    const baseContext = this.providerContext(signal, options.referer);
+    const urlValidation = {
+      allowPrivateAddresses: this.config.allowPrivateAddresses,
+      blockedHosts: this.config.blockedHosts,
+      ...(baseContext.allowUrl ? { allowUrl: baseContext.allowUrl } : {}),
+    };
     const context: ProviderContext = {
       ...baseContext,
+      resetRawInfo,
       probe: async (url, probeOptions) => {
+        capturedRawInfo = undefined;
         const info = await baseContext.probe(url, probeOptions);
-        if (info._rawJson) {
-          rawInfoJson = info._rawJson;
+        if (info._rawJson && !probeOptions?.flatPlaylist) {
+          const rawInfoUrl = validateProviderUrl(str(info.webpage_url), urlValidation) ?? url;
+          capturedRawInfo = { rawInfoJson: info._rawJson, rawInfoUrl };
         }
         return info;
       },
@@ -806,13 +876,15 @@ export class MediaResolver {
             manifestKind: inspection?.kind ?? (ext === 'mpd' ? 'dash' : 'hls'),
           },
         };
-        return rawInfoJson ? { media: enriched, rawInfoJson } : enriched;
+        return enriched;
       }
     }
-    return rawInfoJson ? { media, rawInfoJson } : media;
+    return capturedRawInfo
+      ? { media, rawInfoJson: capturedRawInfo.rawInfoJson, rawInfoUrl: capturedRawInfo.rawInfoUrl }
+      : media;
   }
 
-  private providerContext(signal?: AbortSignal): ProviderContext {
+  private providerContext(signal?: AbortSignal, referer?: string): ProviderContext {
     const allowCandidate = (candidate: URL) =>
       !hostMatchesAny(candidate.hostname, this.config.blockedHosts) &&
       !this.denylist.isBlocked(candidate).blocked;
@@ -830,10 +902,11 @@ export class MediaResolver {
       config: this.config,
       logger: this.logger,
       ...(signal ? { signal } : {}),
+      ...(referer ? { referer } : {}),
       allowUrl,
       egressProxy: (target, upstreamProxy) => this.egressProxy(target, upstreamProxy),
       dispatcher: this.dispatcher,
-      resolveEmbedded: async (embeddedUrl) => {
+      resolveEmbedded: async (embeddedUrl, embedOptions) => {
         const checked = allowUrl(embeddedUrl);
         if (!this.config.allowPrivateAddresses) {
           await this.egress.assertPublicDestination(checked);
@@ -849,7 +922,22 @@ export class MediaResolver {
         if (!this.config.allowPrivateAddresses && normalized.hostname !== checked.hostname) {
           await this.egress.assertPublicDestination(normalized);
         }
-        const outcome = await this.route(normalized, detected.id, signal);
+        const safeReferer = embedOptions?.referer
+          ? sanitizeFetchHeaders(
+              { referer: embedOptions.referer },
+              {
+                allowPrivateAddresses: this.config.allowPrivateAddresses,
+                blockedHosts: this.config.blockedHosts,
+                allowUrl,
+              },
+            )?.referer
+          : undefined;
+        const outcome = await this.route(
+          normalized,
+          detected.id,
+          signal,
+          safeReferer ? { referer: safeReferer } : undefined,
+        );
         return outcome.media;
       },
       sniffPage: async (targetUrl) => {
@@ -914,6 +1002,7 @@ export class MediaResolver {
           });
           discard(opened.body);
           const rangeContentType = header(opened.headers, 'content-type');
+          const rangeDisposition = header(opened.headers, 'content-disposition');
           const rangeTotal = parseContentRangeTotal(header(opened.headers, 'content-range'));
           const fallbackLen =
             opened.status === 200 ? Number(header(opened.headers, 'content-length')) : NaN;
@@ -924,15 +1013,19 @@ export class MediaResolver {
             status: opened.status === 206 ? 200 : opened.status,
             ...(rangeContentType ? { contentType: rangeContentType } : {}),
             ...(length !== undefined ? { contentLength: length } : {}),
+            ...(rangeDisposition ? { contentDisposition: rangeDisposition } : {}),
+            usedRangeFallback: true,
             url: opened.url,
           };
         }
         const contentType = header(response.headers, 'content-type');
+        const contentDisposition = header(response.headers, 'content-disposition');
         const length = Number(header(response.headers, 'content-length'));
         return {
           status: response.status,
           ...(contentType ? { contentType } : {}),
           ...(Number.isFinite(length) && length > 0 ? { contentLength: length } : {}),
+          ...(contentDisposition ? { contentDisposition } : {}),
           url: response.url,
         };
       },

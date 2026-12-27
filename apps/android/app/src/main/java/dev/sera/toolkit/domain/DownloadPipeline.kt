@@ -1,5 +1,6 @@
 package dev.sera.toolkit.domain
 
+import dev.sera.toolkit.data.DiskWriteException
 import dev.sera.toolkit.data.DownloadExpiredException
 import dev.sera.toolkit.data.DownloadHttpException
 import dev.sera.toolkit.data.DownloadTaskRecord
@@ -18,6 +19,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import kotlin.math.roundToInt
 
@@ -84,6 +86,7 @@ class DownloadPipeline(
         var activeOptionIds = task.optionIds
         var activeRemoteJobId: String? = null
         var recoveredOnce = false
+        val savedIndividualByIndex = LinkedHashMap<Int, SavedMediaFile>()
 
         try {
             while (true) {
@@ -179,15 +182,23 @@ class DownloadPipeline(
                 }
 
                 if (terminalJob.state != JobState.READY) {
-                    val failureError = terminalJob.error ?: JobError(
-                        code = if (terminalJob.state == JobState.EXPIRED) ErrorCodes.EXPIRED else ErrorCodes.INTERNAL,
-                        message = if (terminalJob.state == JobState.EXPIRED) {
-                            "That download has expired."
-                        } else {
-                            "The download failed."
-                        },
-                        retryable = true,
-                    )
+                    val failureError = terminalJob.error ?: when (terminalJob.state) {
+                        JobState.EXPIRED -> JobError(
+                            code = ErrorCodes.EXPIRED,
+                            message = "That download has expired.",
+                            retryable = true,
+                        )
+                        JobState.CANCELLED -> JobError(
+                            code = ErrorCodes.CANCELLED,
+                            message = "The download was cancelled.",
+                            retryable = false,
+                        )
+                        else -> JobError(
+                            code = ErrorCodes.INTERNAL,
+                            message = "The download failed.",
+                            retryable = true,
+                        )
+                    }
                     return PipelineResult.Failed(failureError, activeRemoteJobId)
                 }
 
@@ -206,6 +217,7 @@ class DownloadPipeline(
                         job = terminalJob,
                         title = currentTitle,
                         providerLabel = currentProvider,
+                        savedIndividualByIndex = savedIndividualByIndex,
                         onProgress = onProgress,
                     )
                 } catch (_: DownloadExpiredException) {
@@ -240,7 +252,11 @@ class DownloadPipeline(
             }
         } catch (e: CancellationException) {
             withContext(NonCancellable) {
-                activeRemoteJobId?.let { apiClient.cancelJob(baseUrl, it) }
+                activeRemoteJobId?.let { jobId ->
+                    withTimeoutOrNull(REMOTE_CANCEL_TIMEOUT_MS) {
+                        apiClient.cancelJob(baseUrl, jobId)
+                    }
+                }
             }
             throw e
         } catch (e: SeraApiException) {
@@ -251,6 +267,16 @@ class DownloadPipeline(
                     code = if (e.statusCode == 429) ErrorCodes.RATE_LIMITED else ErrorCodes.INTERNAL,
                     message = e.message ?: "Download failed (HTTP ${e.statusCode}).",
                     retryable = e.statusCode >= 500 || e.statusCode == 429,
+                ),
+                remoteJobId = activeRemoteJobId,
+            )
+        } catch (e: DiskWriteException) {
+            return PipelineResult.Failed(
+                error = JobError(
+                    code = ErrorCodes.INTERNAL,
+                    message = e.message ?: "Could not write download to device storage.",
+                    hint = "Check available storage space and try again.",
+                    retryable = false,
                 ),
                 remoteJobId = activeRemoteJobId,
             )
@@ -281,14 +307,24 @@ class DownloadPipeline(
         job: Job,
         title: String,
         providerLabel: String,
+        savedIndividualByIndex: MutableMap<Int, SavedMediaFile>,
         onProgress: suspend (PipelineProgress) -> Unit,
     ): List<SavedMediaFile> {
         val result = requireNotNull(job.result)
         val individualFiles = result.files?.takeIf { !result.isArchive && it.size > 1 }
         if (individualFiles != null) {
-            val saved = mutableListOf<SavedMediaFile>()
             val totalCount = individualFiles.size
+            val allSized = individualFiles.all { it.sizeBytes > 0L }
+            val totalKnownBytes = if (allSized) individualFiles.sumOf { it.sizeBytes } else 0L
+            var completedBytesBeforeCurrent = 0L
+
             for ((index, file) in individualFiles.withIndex()) {
+                if (index in savedIndividualByIndex) {
+                    if (allSized) {
+                        completedBytesBeforeCurrent += file.sizeBytes
+                    }
+                    continue
+                }
                 val fileNumber = index + 1
                 val savedFile = fileSaver.saveFile(
                     baseUrl = baseUrl,
@@ -297,24 +333,55 @@ class DownloadPipeline(
                     mimeType = file.mimeType,
                     expectedSizeBytes = file.sizeBytes.takeIf { it > 0L },
                 ) { transfer ->
+                    val overallPct: Int
+                    val overallEta: Double?
+                    val indeterminate: Boolean
+                    if (allSized && totalKnownBytes > 0L) {
+                        val currentFileBytes = transfer.bytesRead.coerceIn(0L, file.sizeBytes)
+                        val overallBytes = (completedBytesBeforeCurrent + currentFileBytes).coerceAtMost(totalKnownBytes)
+                        overallPct = ((overallBytes.toDouble() / totalKnownBytes.toDouble()) * 100.0)
+                            .roundToInt()
+                            .coerceIn(0, 100)
+                        val speed = transfer.speedBytesPerSecond
+                        overallEta = if (speed != null && speed > 0.0) {
+                            (totalKnownBytes - overallBytes).coerceAtLeast(0L).toDouble() / speed
+                        } else {
+                            transfer.etaSeconds
+                        }
+                        indeterminate = false
+                    } else {
+                        val fileFraction = if (transfer.totalBytes > 0L) {
+                            (transfer.bytesRead.toDouble() / transfer.totalBytes.toDouble()).coerceIn(0.0, 1.0)
+                        } else {
+                            (transfer.percent.coerceIn(0, 100) / 100.0)
+                        }
+                        overallPct = (((index.toDouble() + fileFraction) / totalCount.toDouble()) * 100.0)
+                            .roundToInt()
+                            .coerceIn(0, 100)
+                        overallEta = transfer.etaSeconds
+                        indeterminate = transfer.totalBytes <= 0L && index == 0
+                    }
                     onProgress(
                         PipelineProgress(
                             remoteJobId = job.id,
                             title = title,
                             providerLabel = providerLabel,
                             step = "Saving file $fileNumber of $totalCount…",
-                            percent = transfer.percent,
-                            indeterminate = transfer.totalBytes <= 0L,
+                            percent = overallPct,
+                            indeterminate = indeterminate,
                             speedBytesPerSecond = transfer.speedBytesPerSecond,
-                            etaSeconds = transfer.etaSeconds,
+                            etaSeconds = overallEta,
                             currentFile = fileNumber,
                             totalFiles = totalCount,
                         ),
                     )
                 }
-                saved.add(savedFile)
+                savedIndividualByIndex[index] = savedFile
+                if (allSized) {
+                    completedBytesBeforeCurrent += file.sizeBytes
+                }
             }
-            return saved
+            return individualFiles.indices.mapNotNull { savedIndividualByIndex[it] }
         }
 
         val savedFile = fileSaver.saveFile(
@@ -385,5 +452,9 @@ class DownloadPipeline(
         JobState.CANCELLED -> "Cancelled"
         JobState.EXPIRED -> "Expired"
         JobState.UNKNOWN -> "Working…"
+    }
+
+    companion object {
+        private const val REMOTE_CANCEL_TIMEOUT_MS = 4_000L
     }
 }

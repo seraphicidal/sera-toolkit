@@ -8,6 +8,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -431,6 +432,7 @@ class AndroidMediaExecutor(
             pb.environment().putAll(env)
 
             val process = pb.start()
+            runCatching { process.outputStream.close() }
 
             try {
                 withImmediateCancelHook(
@@ -478,32 +480,38 @@ class AndroidMediaExecutor(
                         stdoutBuilder.toString()
                     }
 
-                    val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(1_000L)
-                    while (true) {
-                        if (isCancelled()) {
-                            process.destroyForcibly()
-                            throw seraError(SeraErrorCode.CANCELLED)
+                    try {
+                        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1_000L))
+                        while (true) {
+                            if (isCancelled()) {
+                                process.destroyForcibly()
+                                throw seraError(SeraErrorCode.CANCELLED)
+                            }
+                            if (!isActive) {
+                                process.destroyForcibly()
+                                throw CancellationException("Process cancelled")
+                            }
+                            if (process.waitFor(100L, TimeUnit.MILLISECONDS)) {
+                                break
+                            }
+                            if (System.nanoTime() - deadlineNs >= 0L) {
+                                process.destroyForcibly()
+                                throw seraError(SeraErrorCode.TIMEOUT, detail = "${binary.name} timed out after ${timeoutMs}ms")
+                            }
                         }
-                        if (!isActive) {
-                            process.destroyForcibly()
-                            throw CancellationException("Process cancelled")
-                        }
-                        if (process.waitFor(100L, TimeUnit.MILLISECONDS)) {
-                            break
-                        }
-                        if (System.currentTimeMillis() > deadline) {
-                            process.destroyForcibly()
-                            throw seraError(SeraErrorCode.TIMEOUT, detail = "${binary.name} timed out after ${timeoutMs}ms")
-                        }
-                    }
 
-                    val stdout = withTimeoutOrNull(2_000L) { stdoutJob.await() }.orEmpty()
-                    val stderr = withTimeoutOrNull(2_000L) { stderrJob.await() }.orEmpty()
-                    CommandOutput(
-                        exitCode = process.exitValue(),
-                        stdout = stdout,
-                        stderrTail = stderr,
-                    )
+                        val stdout = withTimeoutOrNull(2_000L) { stdoutJob.await() }.orEmpty()
+                        val stderr = withTimeoutOrNull(2_000L) { stderrJob.await() }.orEmpty()
+                        CommandOutput(
+                            exitCode = process.exitValue(),
+                            stdout = stdout,
+                            stderrTail = stderr,
+                        )
+                    } finally {
+                        if (process.isAlive) process.destroyForcibly()
+                        stdoutJob.cancel()
+                        stderrJob.cancel()
+                    }
                 }
             } finally {
                 if (process.isAlive) process.destroyForcibly()
@@ -512,33 +520,32 @@ class AndroidMediaExecutor(
     }
 }
 
-internal fun destroyYtdlpProcessReliably(
+internal suspend fun destroyYtdlpProcessReliably(
     ytdlp: YoutubeDL,
     processId: String,
     finished: AtomicBoolean,
 ) {
-    for (attempt in 0 until 20) {
-        val destroyed = runCatching { ytdlp.destroyProcessById(processId) }.getOrDefault(false)
-        if (destroyed || finished.get()) return
-        try {
-            Thread.sleep(25L)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            return
+    withContext(NonCancellable + Dispatchers.IO) {
+        for (attempt in 0 until 20) {
+            val destroyed = runCatching { ytdlp.destroyProcessById(processId) }.getOrDefault(false)
+            if (destroyed || finished.get()) return@withContext
+            delay(25L)
         }
     }
 }
 
 internal suspend fun <T> withImmediateCancelHook(
-    onCancel: () -> Unit,
+    onCancel: suspend () -> Unit,
     isCancelled: (() -> Boolean)? = null,
     block: suspend CoroutineScope.() -> T,
 ): T {
     val completed = AtomicBoolean(false)
     val triggered = AtomicBoolean(false)
-    val triggerCancel = {
+    val triggerCancel: suspend () -> Unit = {
         if (triggered.compareAndSet(false, true)) {
-            runCatching { onCancel() }
+            withContext(NonCancellable) {
+                runCatching { onCancel() }
+            }
         }
     }
     return coroutineScope {

@@ -35,6 +35,10 @@ private data class CachedToolVersion(
     val expiresAtMs: Long,
 )
 
+internal class ToolSwapDrainTimeoutException(
+    timeoutMs: Long,
+) : IllegalStateException("Active extraction tasks did not drain within ${timeoutMs}ms")
+
 internal class ToolSwapDrainGate {
     private val lock = Any()
     private val activeTaskIds = LinkedHashSet<String>()
@@ -108,27 +112,36 @@ internal class ToolSwapDrainGate {
         toComplete.forEach { it.complete(Unit) }
     }
 
-    suspend fun <T> withDrainedTasks(block: suspend () -> T): T {
+    suspend fun <T> withDrainedTasks(
+        timeoutMs: Long = DEFAULT_DRAIN_TIMEOUT_MS,
+        block: suspend () -> T,
+    ): T {
         synchronized(lock) {
             drainRequests += 1
         }
         stateChangeListener?.invoke()
         try {
-            while (true) {
-                val waiter = synchronized(lock) {
-                    if (activeTaskIds.isEmpty() && inFlightClaims == 0) {
-                        null
-                    } else {
-                        CompletableDeferred<Unit>().also { idleWaiters.add(it) }
-                    }
-                } ?: break
-                try {
-                    waiter.await()
-                } finally {
-                    synchronized(lock) {
-                        idleWaiters.remove(waiter)
+            val drained = withTimeoutOrNull(timeoutMs) {
+                while (true) {
+                    val waiter = synchronized(lock) {
+                        if (activeTaskIds.isEmpty() && inFlightClaims == 0) {
+                            null
+                        } else {
+                            CompletableDeferred<Unit>().also { idleWaiters.add(it) }
+                        }
+                    } ?: break
+                    try {
+                        waiter.await()
+                    } finally {
+                        synchronized(lock) {
+                            idleWaiters.remove(waiter)
+                        }
                     }
                 }
+                true
+            } ?: false
+            if (!drained) {
+                throw ToolSwapDrainTimeoutException(timeoutMs)
             }
             return block()
         } finally {
@@ -149,6 +162,7 @@ internal class ToolSwapDrainGate {
     }
 
     companion object {
+        const val DEFAULT_DRAIN_TIMEOUT_MS = 60_000L
         val shared = ToolSwapDrainGate()
     }
 }
@@ -348,24 +362,34 @@ class SeraToolsManager internal constructor(
     ): ToolUpdateResult = updateMutex.withLock {
         ensureReady()
         val currentVersion = readYtdlpVersion()
-        val result = archiveUpdater.updateFromManifest(
-            manifest = manifest,
-            targetBinaryFile = ytdlpBinaryFile,
-            versionMarkerFile = ytdlpVersionMarkerFile,
-            currentInstalledVersion = currentVersion,
-            authToken = authToken,
-            apiBaseUrl = apiBaseUrl,
-            force = false,
-            withSwapGate = { performSwap ->
-                drainGate.withDrainedTasks {
-                    ytdlpVersionMutex.withLock {
-                        performSwap()
-                        invalidateYtdlpCache()
-                        resetEjsCache()
+        val result = try {
+            archiveUpdater.updateFromManifest(
+                manifest = manifest,
+                targetBinaryFile = ytdlpBinaryFile,
+                versionMarkerFile = ytdlpVersionMarkerFile,
+                currentInstalledVersion = currentVersion,
+                authToken = authToken,
+                apiBaseUrl = apiBaseUrl,
+                force = false,
+                withSwapGate = { performSwap ->
+                    drainGate.withDrainedTasks {
+                        ytdlpVersionMutex.withLock {
+                            performSwap()
+                            invalidateYtdlpCache()
+                            resetEjsCache()
+                        }
                     }
-                }
-            },
-        )
+                },
+            )
+        } catch (_: ToolSwapDrainTimeoutException) {
+            ToolUpdateResult(
+                updated = false,
+                previousVersion = currentVersion,
+                currentVersion = currentVersion,
+                sha256Verified = true,
+                message = "Deferred yt-dlp ${manifest.version} swap: waiting for active tasks to finish",
+            )
+        }
         if (result.updated) {
             readYtdlpVersion()
         }
@@ -381,25 +405,35 @@ class SeraToolsManager internal constructor(
         val currentVersion = readYtdlpVersion()
         var swappedAndReset = false
         val result = if (manifest != null) {
-            archiveUpdater.updateFromManifest(
-                manifest = manifest,
-                targetBinaryFile = ytdlpBinaryFile,
-                versionMarkerFile = ytdlpVersionMarkerFile,
-                currentInstalledVersion = currentVersion,
-                authToken = authToken,
-                apiBaseUrl = apiBaseUrl,
-                force = true,
-                withSwapGate = { performSwap ->
-                    drainGate.withDrainedTasks {
-                        ytdlpVersionMutex.withLock {
-                            performSwap()
-                            invalidateYtdlpCache()
-                            resetEjsCache()
-                            swappedAndReset = true
+            try {
+                archiveUpdater.updateFromManifest(
+                    manifest = manifest,
+                    targetBinaryFile = ytdlpBinaryFile,
+                    versionMarkerFile = ytdlpVersionMarkerFile,
+                    currentInstalledVersion = currentVersion,
+                    authToken = authToken,
+                    apiBaseUrl = apiBaseUrl,
+                    force = true,
+                    withSwapGate = { performSwap ->
+                        drainGate.withDrainedTasks {
+                            ytdlpVersionMutex.withLock {
+                                performSwap()
+                                invalidateYtdlpCache()
+                                resetEjsCache()
+                                swappedAndReset = true
+                            }
                         }
-                    }
-                },
-            )
+                    },
+                )
+            } catch (_: ToolSwapDrainTimeoutException) {
+                ToolUpdateResult(
+                    updated = false,
+                    previousVersion = currentVersion,
+                    currentVersion = currentVersion,
+                    sha256Verified = true,
+                    message = "Deferred yt-dlp ${manifest.version} swap: waiting for active tasks to finish",
+                )
+            }
         } else {
             ToolUpdateResult(
                 updated = false,
@@ -410,11 +444,14 @@ class SeraToolsManager internal constructor(
             )
         }
         if (!swappedAndReset) {
-            drainGate.withDrainedTasks {
-                ytdlpVersionMutex.withLock {
-                    resetEjsCache()
-                    invalidateYtdlpCache()
+            try {
+                drainGate.withDrainedTasks {
+                    ytdlpVersionMutex.withLock {
+                        resetEjsCache()
+                        invalidateYtdlpCache()
+                    }
                 }
+            } catch (_: ToolSwapDrainTimeoutException) {
             }
         }
         val refreshed = readYtdlpVersion()
@@ -529,6 +566,7 @@ class SeraToolsManager internal constructor(
                 pb.environment().putAll(buildNativeProcessEnv())
                 pb.redirectErrorStream(true)
                 val started = pb.start()
+                runCatching { started.outputStream.close() }
                 procRef.set(started)
                 withImmediateCancelHook(
                     onCancel = {
@@ -540,22 +578,25 @@ class SeraToolsManager internal constructor(
                             BufferedReader(InputStreamReader(started.inputStream, Charsets.UTF_8)).use { it.readText() }
                         }.getOrNull()
                     }
-                    val finished = withTimeoutOrNull(10_000L) {
-                        while (!started.waitFor(100, TimeUnit.MILLISECONDS)) {
-                            if (!isActive) {
-                                started.destroyForcibly()
-                                throw CancellationException("Version command cancelled")
+                    try {
+                        val finished = withTimeoutOrNull(10_000L) {
+                            while (!started.waitFor(100, TimeUnit.MILLISECONDS)) {
+                                if (!isActive) {
+                                    started.destroyForcibly()
+                                    throw CancellationException("Version command cancelled")
+                                }
                             }
+                            true
+                        } ?: false
+                        if (!finished) {
+                            started.destroyForcibly()
+                            return@withImmediateCancelHook null
                         }
-                        true
-                    } ?: false
-                    if (!finished) {
-                        started.destroyForcibly()
+                        val text = withTimeoutOrNull(2_000L) { readerDeferred.await() }
+                        if (started.exitValue() == 0) text else null
+                    } finally {
                         readerDeferred.cancel()
-                        return@withImmediateCancelHook null
                     }
-                    val text = withTimeoutOrNull(2_000L) { readerDeferred.await() }
-                    if (started.exitValue() == 0) text else null
                 }
             } catch (cancelled: CancellationException) {
                 runCatching { procRef.get()?.destroyForcibly() }

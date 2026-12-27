@@ -1,6 +1,11 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { downloadDirect } from '../extract/direct-download.js';
 import { createSafeDispatcher, safeFetch } from './http.js';
 
 let server: Server;
@@ -11,18 +16,21 @@ const seen: {
   cookie?: string;
   authorization?: string;
   xApiKey?: string;
+  acceptEncoding?: string;
 }[] = [];
 
 beforeAll(async () => {
   server = createServer((request: IncomingMessage, response) => {
     const path = request.url ?? '/';
     const xApiKeyHeader = request.headers['x-api-key'];
+    const acceptEncodingHeader = request.headers['accept-encoding'];
     seen.push({
       path,
       host: request.headers.host ?? '',
       ...(request.headers.cookie ? { cookie: request.headers.cookie } : {}),
       ...(request.headers.authorization ? { authorization: request.headers.authorization } : {}),
       ...(typeof xApiKeyHeader === 'string' ? { xApiKey: xApiKeyHeader } : {}),
+      ...(typeof acceptEncodingHeader === 'string' ? { acceptEncoding: acceptEncodingHeader } : {}),
     });
     if (path === '/check') {
       if (!request.headers.cookie?.includes('mid=')) {
@@ -53,6 +61,46 @@ beforeAll(async () => {
         'set-cookie': ['evil=1; Path=/'],
       });
       response.end();
+      return;
+    }
+    if (path === '/gzip') {
+      const payload = gzipSync(Buffer.from('hello gzip world'));
+      response.writeHead(200, {
+        'content-type': 'text/plain',
+        'content-encoding': 'gzip',
+        'content-length': String(payload.length),
+      });
+      response.end(payload);
+      return;
+    }
+    if (path === '/deflate') {
+      const payload = deflateSync(Buffer.from('hello deflate world'));
+      response.writeHead(200, {
+        'content-type': 'text/plain',
+        'content-encoding': 'deflate',
+        'content-length': String(payload.length),
+      });
+      response.end(payload);
+      return;
+    }
+    if (path === '/br') {
+      const payload = brotliCompressSync(Buffer.from('hello brotli world'));
+      response.writeHead(200, {
+        'content-type': 'text/plain',
+        'content-encoding': 'br',
+        'content-length': String(payload.length),
+      });
+      response.end(payload);
+      return;
+    }
+    if (path === '/gzip-bomb') {
+      const payload = gzipSync(Buffer.alloc(32 * 1024, 0x41));
+      response.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-encoding': 'gzip',
+        'content-length': String(payload.length),
+      });
+      response.end(payload);
       return;
     }
     response.writeHead(200);
@@ -150,6 +198,69 @@ describe('keepCookies', () => {
       ).rejects.toMatchObject({ code: 'BLOCKED_ADDRESS' });
     } finally {
       await strictDispatcher.close();
+    }
+  });
+});
+
+describe('content-encoding decompression and size caps', () => {
+  it('requests gzip, deflate, br and transparently decompresses responses in safeFetch', async () => {
+    seen.length = 0;
+    const gzipRes = await safeFetch(new URL(`http://127.0.0.1:${String(port)}/gzip`), {
+      dispatcher,
+    });
+    expect(gzipRes.body.toString('utf8')).toBe('hello gzip world');
+    expect(seen.at(-1)?.acceptEncoding).toBe('gzip, deflate, br');
+
+    const deflateRes = await safeFetch(new URL(`http://127.0.0.1:${String(port)}/deflate`), {
+      dispatcher,
+    });
+    expect(deflateRes.body.toString('utf8')).toBe('hello deflate world');
+
+    const brRes = await safeFetch(new URL(`http://127.0.0.1:${String(port)}/br`), {
+      dispatcher,
+    });
+    expect(brRes.body.toString('utf8')).toBe('hello brotli world');
+  });
+
+  it('enforces maxBytes on decompressed output in safeFetch', async () => {
+    await expect(
+      safeFetch(new URL(`http://127.0.0.1:${String(port)}/gzip-bomb`), {
+        dispatcher,
+        maxBytes: 1024,
+      }),
+    ).rejects.toMatchObject({ code: 'TOO_LARGE' });
+  });
+
+  it('requests identity in downloadDirect and still decompresses and caps compressed origin payloads', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sera-http-enc-'));
+    try {
+      seen.length = 0;
+      const dest = join(dir, 'file.txt');
+      const result = await downloadDirect({
+        url: `http://127.0.0.1:${String(port)}/gzip`,
+        destination: dest,
+        dispatcher,
+        maxBytes: 1024,
+        timeoutMs: 5_000,
+        allowPrivateAddresses: true,
+      });
+      expect(seen.at(-1)?.acceptEncoding).toBe('identity');
+      expect(result.bytes).toBe(Buffer.byteLength('hello gzip world'));
+      expect(await readFile(dest, 'utf8')).toBe('hello gzip world');
+
+      const bombDest = join(dir, 'bomb.bin');
+      await expect(
+        downloadDirect({
+          url: `http://127.0.0.1:${String(port)}/gzip-bomb`,
+          destination: bombDest,
+          dispatcher,
+          maxBytes: 1024,
+          timeoutMs: 5_000,
+          allowPrivateAddresses: true,
+        }),
+      ).rejects.toMatchObject({ code: 'TOO_LARGE' });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

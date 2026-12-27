@@ -8,6 +8,7 @@ import {
   kindLabel,
   optionForItem,
   qualityLabels,
+  recommendedLabel,
   resolveSelection,
   selectItemRange,
   selectItemsUpToMax,
@@ -100,6 +101,13 @@ describe('kindLabel', () => {
     expect(kindLabel(info([withThumbnail, imageItem]), 'image')).toBe('Image');
   });
 
+  it('scopes Thumbnail vs Image labeling to selectedIds in mixed collections', () => {
+    const mixed = info([withThumbnail, imageItem]);
+    expect(kindLabel(mixed, 'image', new Set(['i2']))).toBe('Thumbnail');
+    expect(kindLabel(mixed, 'image', new Set(['i1']))).toBe('Image');
+    expect(kindLabel(mixed, 'image', new Set(['i2', 'i1']))).toBe('Image');
+  });
+
   it('leaves the other kinds as they are', () => {
     expect(kindLabel(info([withThumbnail]), 'video')).toBe('Video');
     expect(kindLabel(info([withThumbnail]), 'gif')).toBe('GIF');
@@ -164,6 +172,30 @@ describe('qualityLabels', () => {
       '1080p',
       '720p',
     ]);
+  });
+});
+
+describe('recommendedLabel', () => {
+  it('picks the recommended option label for a kind within selected items', () => {
+    const first = item('v1', 1, 'video', [
+      option({ id: 'a4k', kind: 'video', label: '4K' }),
+      option({ id: 'a1080', kind: 'video', label: '1080p', recommended: true }),
+    ]);
+    const second = item('v2', 2, 'video', [
+      option({ id: 'b720', kind: 'video', label: '720p', recommended: true }),
+    ]);
+    const collection = info([first, second]);
+    expect(recommendedLabel(collection, 'video')).toBe('1080p');
+    expect(recommendedLabel(collection, 'video', new Set(['v2']))).toBe('720p');
+  });
+
+  it('falls back to the first matching label when none is recommended and returns undefined when absent', () => {
+    const unmarked = item('u1', 1, 'video', [
+      option({ id: 'u720', kind: 'video', label: '720p' }),
+      option({ id: 'u480', kind: 'video', label: '480p' }),
+    ]);
+    expect(recommendedLabel(info([unmarked]), 'video')).toBe('720p');
+    expect(recommendedLabel(info([unmarked]), 'audio')).toBeUndefined();
   });
 });
 
@@ -250,6 +282,7 @@ describe('playlist filtering and bulk selection helpers', () => {
   it('selects items up to maxItems cap', () => {
     expect([...selectItemsUpToMax(playlistItems, 2)]).toEqual(['p1', 'p2']);
     expect([...selectItemsUpToMax(playlistItems)]).toEqual(['p1', 'p2', 'p3', 'p4']);
+    expect([...selectItemsUpToMax(playlistItems, 3, new Set(['p4']))]).toEqual(['p4', 'p1', 'p2']);
   });
 
   it('selects an inclusive index range in either direction', () => {

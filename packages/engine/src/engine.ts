@@ -132,7 +132,7 @@ export class SeraEngine {
     const extractionNodes = new ExtractionNodeRegistry(
       logger,
       undefined,
-      undefined,
+      config.jobTimeoutSeconds * 1000,
       undefined,
       undefined,
       config.extractionNodes.primaryGraceMs,

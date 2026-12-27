@@ -80,6 +80,7 @@ export interface JobSpec {
   readonly imported?: ImportedJob;
   readonly resolvedMedia?: ResolvedMedia;
   readonly rawInfoJson?: string;
+  readonly rawInfoUrl?: string;
   readonly resolvedAt?: number;
   readonly requester?: TaskRequester;
 }
@@ -192,6 +193,7 @@ export class JobRunner {
       );
       let files: readonly { name: string; mimeType: string; path: string }[] = [];
       const remoteTaskIds = new Set<string>();
+      const remoteDispatchIds = new Set<string>();
       const jobItems = matched.map(({ item }) => ({
         index: item.index,
         ...(item.sourceId ? { sourceId: item.sourceId } : {}),
@@ -230,6 +232,9 @@ export class JobRunner {
                 },
                 onTaskId: (taskId) => {
                   remoteTaskIds.add(taskId);
+                },
+                onDispatchId: (dispatchId) => {
+                  remoteDispatchIds.add(dispatchId);
                 },
                 onProgress: (progress) =>
                   report({
@@ -306,6 +311,9 @@ export class JobRunner {
         for (const directory of uploads) {
           await rm(directory, { recursive: true, force: true }).catch(() => undefined);
         }
+        for (const dispatchId of remoteDispatchIds) {
+          await this.deps.remote.acknowledgeDispatch?.(dispatchId).catch(() => undefined);
+        }
       }
 
       logger.info(
@@ -348,7 +356,16 @@ export class JobRunner {
       const itemProgressCap = willPackageZip ? 90 : 99;
 
       let sharedInfoJsonPath: string | undefined;
+      let sharedInfoJsonUrl: string | undefined = spec.rawInfoUrl;
       if (isResolvedFresh && spec.rawInfoJson) {
+        if (sharedInfoJsonUrl === undefined) {
+          try {
+            const parsed = JSON.parse(spec.rawInfoJson) as { webpage_url?: unknown };
+            if (typeof parsed.webpage_url === 'string' && parsed.webpage_url.trim()) {
+              sharedInfoJsonUrl = parsed.webpage_url.trim();
+            }
+          } catch {}
+        }
         sharedInfoJsonPath = join(workspace.scratchDir, 'info.json');
         await writeFile(sharedInfoJsonPath, spec.rawInfoJson, 'utf8');
       }
@@ -427,6 +444,7 @@ export class JobRunner {
           fileProgress,
           budget,
           ...(sharedInfoJsonPath ? { loadInfoJsonPath: sharedInfoJsonPath } : {}),
+          ...(sharedInfoJsonUrl !== undefined ? { rawInfoUrl: sharedInfoJsonUrl } : {}),
           ...(spec.imported ? { imported: true } : {}),
           ...(spec.trim ? { trim: spec.trim } : {}),
           ...(spec.subtitles?.format === 'embed' ? { embedSubtitles: spec.subtitles } : {}),
@@ -608,6 +626,7 @@ export class JobRunner {
     fileProgress: (fraction: number, extra?: Partial<JobProgress>) => JobProgress;
     budget?: SharedByteBudget;
     loadInfoJsonPath?: string;
+    rawInfoUrl?: string;
     imported?: boolean;
     trim?: TrimRange;
     embedSubtitles?: JobSubtitles;
@@ -649,6 +668,7 @@ export class JobRunner {
     fileProgress: (fraction: number, extra?: Partial<JobProgress>) => JobProgress;
     budget?: SharedByteBudget;
     loadInfoJsonPath?: string;
+    rawInfoUrl?: string;
     imported?: boolean;
     trim?: TrimRange;
     embedSubtitles?: JobSubtitles;
@@ -752,6 +772,17 @@ export class JobRunner {
       : config.proxyFor(args.resolved.provider);
 
     const usePlaylistItem = shouldUsePlaylistItem(args.resolved, item, fetchPlan.target);
+    const effectiveLoadInfoJsonPath =
+      loadInfoJsonPath &&
+      canUseRawInfoJson(
+        args.rawInfoUrl,
+        target,
+        args.resolved.url,
+        fetchPlan.target,
+        usePlaylistItem,
+      )
+        ? loadInfoJsonPath
+        : undefined;
     const effectiveExtractorArgs = localExtractorArgs(
       args.resolved.provider,
       fetchPlan.extractorArgs,
@@ -831,9 +862,9 @@ export class JobRunner {
       sections?: { start: number; end?: number; forceKeyframes: boolean },
       downloadSignal = signal,
     ) => {
-      if (loadInfoJsonPath) {
+      if (effectiveLoadInfoJsonPath) {
         try {
-          await runDownload(loadInfoJsonPath, sections, downloadSignal, formatSelector);
+          await runDownload(effectiveLoadInfoJsonPath, sections, downloadSignal, formatSelector);
           return;
         } catch (error) {
           if (downloadSignal?.aborted) throw error;
@@ -994,6 +1025,7 @@ export class JobRunner {
           dispatcher: this.deps.resolver.dispatcher,
           maxBytes: 10 * 1024 * 1024,
           timeoutMs: 30_000,
+          allowPrivateAddresses: config.allowPrivateAddresses,
           allowUrl: (url: URL) =>
             !this.deps.resolver.isBlocked(url) &&
             !hostMatchesAny(url.hostname, config.blockedHosts),
@@ -1729,6 +1761,19 @@ const NON_FALLBACK_TRIM_CODES = new Set([
   'AGE_RESTRICTED',
   'GEO_RESTRICTED',
 ]);
+
+function canUseRawInfoJson(
+  rawInfoUrl: string | undefined,
+  target: string,
+  resolvedUrl: string,
+  fetchTarget: string | undefined,
+  usePlaylistItem: boolean,
+): boolean {
+  if (rawInfoUrl !== undefined) {
+    return rawInfoUrl === target || (usePlaylistItem && rawInfoUrl === resolvedUrl);
+  }
+  return !fetchTarget || fetchTarget === resolvedUrl;
+}
 
 function shouldUsePlaylistItem(
   resolved: ResolvedMedia,

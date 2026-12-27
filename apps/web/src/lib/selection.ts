@@ -16,8 +16,17 @@ export function availableKinds(
   return order.filter((kind) => present.has(kind));
 }
 
-export function kindLabel(info: MediaInfo, kind: SelectableKind): string {
-  if (kind === 'image' && !info.items.some((item) => item.kind === 'image')) return 'Thumbnail';
+export function kindLabel(
+  info: MediaInfo,
+  kind: SelectableKind,
+  selectedIds?: ReadonlySet<string>,
+): string {
+  if (kind === 'image') {
+    const items = selectedIds?.size
+      ? info.items.filter((item) => selectedIds.has(item.id))
+      : info.items;
+    if (!items.some((item) => item.kind === 'image')) return 'Thumbnail';
+  }
   return KIND_LABELS[kind];
 }
 
@@ -65,6 +74,22 @@ export function qualityLabels(
     }
   }
   return labels;
+}
+
+export function recommendedLabel(
+  info: MediaInfo,
+  kind: SelectableKind,
+  selectedIds?: ReadonlySet<string>,
+): string | undefined {
+  let fallback: string | undefined;
+  for (const item of info.items) {
+    if (selectedIds?.size && !selectedIds.has(item.id)) continue;
+    for (const option of optionsOfKind(item, kind)) {
+      if (option.recommended) return option.label;
+      fallback ??= option.label;
+    }
+  }
+  return fallback;
 }
 
 export interface ResolvedSelection {

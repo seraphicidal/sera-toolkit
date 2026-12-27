@@ -2,7 +2,11 @@ package dev.sera.node.service
 
 import dev.sera.node.SeraNodeApplication
 import dev.sera.node.OrphanWorkReaper
+import dev.sera.node.data.FatalAuthException
+import dev.sera.node.data.SeraNodeApiClient
 import dev.sera.node.extractor.ToolSwapDrainGate
+import dev.sera.node.extractor.ToolSwapDrainTimeoutException
+import dev.sera.node.model.ClaimRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -13,8 +17,13 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -344,5 +353,95 @@ class NodeServiceLifecycleAndDrainTest {
         assertFalse(gate.isDrainRequested())
         assertTrue(gate.tryBeginClaim())
         gate.endClaim()
+    }
+
+    @Test
+    fun toolSwapDrainGateTimesOutDecrementsDrainRequestsAndAbortsSwap() = runTest {
+        val gate = ToolSwapDrainGate()
+        gate.onTaskStarted("stuck-task")
+        val swapInvoked = AtomicBoolean(false)
+
+        var timedOut = false
+        try {
+            gate.withDrainedTasks(timeoutMs = 50L) {
+                swapInvoked.set(true)
+            }
+        } catch (_: ToolSwapDrainTimeoutException) {
+            timedOut = true
+        }
+
+        assertTrue(timedOut)
+        assertFalse(swapInvoked.get())
+        assertFalse(gate.isDrainRequested())
+        assertTrue(gate.tryBeginClaim())
+        gate.endClaim()
+        gate.onTaskFinished("stuck-task")
+    }
+
+    @Test
+    fun resumableUploadOffsetAtFileSizeFinalizesCleanlyAndIntentionalClaimCancelClassifiesCorrectly() = runTest {
+        assertEquals(20L, NodeServicePolicy.resolveResumeUploadOffset(exists = true, sizeBytes = 20L, fileSize = 20L))
+        assertEquals(10L, NodeServicePolicy.resolveResumeUploadOffset(exists = true, sizeBytes = 10L, fileSize = 20L))
+        assertEquals(0L, NodeServicePolicy.resolveResumeUploadOffset(exists = false, sizeBytes = 20L, fileSize = 20L))
+        assertEquals(0L, NodeServicePolicy.resolveResumeUploadOffset(exists = true, sizeBytes = 0L, fileSize = 20L))
+        assertEquals(0L, NodeServicePolicy.resolveResumeUploadOffset(exists = true, sizeBytes = 21L, fileSize = 20L))
+
+        assertTrue(NodeServicePolicy.isIntentionalClaimCancel(true, IOException("Canceled")))
+        assertFalse(NodeServicePolicy.isIntentionalClaimCancel(false, IOException("Socket reset")))
+        assertFalse(NodeServicePolicy.isIntentionalClaimCancel(true, FatalAuthException(401)))
+
+        val server = MockWebServer()
+        val tempDir = Files.createTempDirectory("sera-resume-finalize-test").toFile()
+        server.start()
+        try {
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val client = SeraNodeApiClient(OkHttpClient())
+            val file = File(tempDir, "clip.mp4").apply { writeBytes("0123456789abcdefghij".toByteArray()) }
+
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"accepted":true,"sizeBytes":20,"complete":true}"""))
+            val finalized = client.uploadFile(
+                baseUrl = baseUrl,
+                token = "tok_123",
+                taskId = "0123456789abcdef",
+                file = file,
+                fileName = "clip.mp4",
+                mimeType = "video/mp4",
+                offsetBytes = file.length(),
+            )
+            assertTrue(finalized.accepted)
+            val finalizeReq = server.takeRequest()
+            assertEquals("/internal/extraction/0123456789abcdef/file?name=clip.mp4&mime=video%2Fmp4&offset=20", finalizeReq.path)
+            assertNull(finalizeReq.getHeader("Content-Range"))
+            assertEquals(0L, finalizeReq.bodySize)
+
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            val intentionalFlag = AtomicBoolean(false)
+            var caughtError: Throwable? = null
+            try {
+                client.claim(
+                    baseUrl = baseUrl,
+                    token = "tok_123",
+                    requestPayload = ClaimRequest(
+                        nodeId = "pixel-1",
+                        providers = listOf("youtube"),
+                        capacity = 2,
+                        features = listOf("trim"),
+                    ),
+                    onActiveCall = { call ->
+                        if (call != null) {
+                            intentionalFlag.set(true)
+                            call.cancel()
+                        }
+                    },
+                )
+            } catch (error: Throwable) {
+                caughtError = error
+            }
+            assertTrue(caughtError != null)
+            assertTrue(NodeServicePolicy.isIntentionalClaimCancel(intentionalFlag.getAndSet(false), caughtError!!))
+        } finally {
+            server.shutdown()
+            tempDir.deleteRecursively()
+        }
     }
 }

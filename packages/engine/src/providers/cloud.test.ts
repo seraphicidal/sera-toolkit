@@ -60,6 +60,45 @@ describe('cloud storage providers', () => {
     });
   });
 
+  it('parses filename from Google Drive Content-Disposition headers and blocks executables', async () => {
+    const provider = new GoogleDriveProvider();
+    const url = new URL('https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view');
+    const context: ProviderContext = {
+      config,
+      logger: silentLogger(),
+      probe: () => Promise.reject(new Error('not used')),
+      fetchText: () => Promise.reject(new Error('not used')),
+      head: (target) =>
+        Promise.resolve({
+          status: 200,
+          contentType: 'application/octet-stream',
+          contentLength: 102_400,
+          contentDisposition:
+            'attachment; filename="Quarterly Report.pdf"; filename*=UTF-8\'\'Quarterly%20Report%202026.pdf',
+          url: target.toString(),
+        }),
+    };
+
+    const media = await provider.resolve(url, context);
+    expect(media.title).toBe('Quarterly Report 2026');
+    expect(media.items[0]?.container).toBe('pdf');
+
+    const blockedContext: ProviderContext = {
+      ...context,
+      head: (target) =>
+        Promise.resolve({
+          status: 200,
+          contentType: 'application/octet-stream',
+          contentLength: 102_400,
+          contentDisposition: 'attachment; filename="payload.exe"',
+          url: target.toString(),
+        }),
+    };
+    await expect(provider.resolve(url, blockedContext)).rejects.toMatchObject({
+      code: 'UNSUPPORTED_SOURCE',
+    });
+  });
+
   it('normalizes Dropbox links with dl=1 and resolves direct downloads', async () => {
     const provider = new DropboxProvider();
     const url = new URL('https://www.dropbox.com/s/abc123xyz/archive.zip?dl=0');

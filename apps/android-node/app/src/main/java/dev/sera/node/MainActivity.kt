@@ -62,7 +62,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import dev.sera.node.ui.ActivityScreen
 import dev.sera.node.ui.DashboardScreen
 import dev.sera.node.ui.LogsScreen
@@ -336,6 +339,7 @@ private fun DashboardTab(
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
     val ipLabels by viewModel.ipLabels.collectAsStateWithLifecycle()
+    val secretStorageState by viewModel.secretStorageState.collectAsStateWithLifecycle()
 
     DashboardScreen(
         settings = settings,
@@ -344,6 +348,7 @@ private fun DashboardTab(
         updateState = updateState,
         permissions = permissions,
         ipLabels = ipLabels,
+        secretStorageState = secretStorageState,
         onStartNode = viewModel::startNode,
         onStopNode = viewModel::stopNode,
         onPauseNode = viewModel::pauseNode,
@@ -369,12 +374,21 @@ private fun TrackerTab(
     val entries by viewModel.activityEntries.collectAsStateWithLifecycle()
     val ipLabels by viewModel.ipLabels.collectAsStateWithLifecycle()
     val syncState by viewModel.activitySyncState.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
 
-    LaunchedEffect(settings.isConfigured, settings.apiBaseUrl, settings.nodeToken) {
-        if (!settings.isConfigured) return@LaunchedEffect
-        while (true) {
-            viewModel.refreshActivity(showErrorSnackbar = false)
-            delay(8_000L)
+    LaunchedEffect(
+        lifecycleOwner,
+        settings.isConfigured,
+        settings.apiBaseUrl,
+        settings.nodeToken,
+        syncState.serverSupported,
+    ) {
+        if (!settings.isConfigured || !syncState.serverSupported) return@LaunchedEffect
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                viewModel.refreshActivity(showErrorSnackbar = false)
+                delay(8_000L)
+            }
         }
     }
 
@@ -412,10 +426,12 @@ private fun SettingsTab(
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val connectionTestState by viewModel.connectionTestState.collectAsStateWithLifecycle()
+    val secretStorageState by viewModel.secretStorageState.collectAsStateWithLifecycle()
 
     SettingsScreen(
         settings = settings,
         connectionTestState = connectionTestState,
+        secretStorageState = secretStorageState,
         onTestConnection = viewModel::testConnection,
         onResetConnectionTest = viewModel::resetConnectionTest,
         onThemeChange = viewModel::setThemePreference,

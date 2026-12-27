@@ -13,10 +13,12 @@ export const metadata: Metadata = {
 };
 
 function formatGigabytes(bytes: number): string {
-  const gb = bytes / 1024 ** 3;
-  return gb >= 1
-    ? `${gb % 1 === 0 ? gb : gb.toFixed(1)} GB`
-    : `${Math.round(bytes / 1024 ** 2)} MB`;
+  const mb = bytes / 1024 ** 2;
+  if (Math.round(mb) >= 1024) {
+    const gb = Math.round((bytes / 1024 ** 3) * 10) / 10;
+    return `${gb % 1 === 0 ? gb : gb.toFixed(1)} GB`;
+  }
+  return `${Math.round(mb)} MB`;
 }
 
 function formatNodeAvailability(nodeAvailability: NodeAvailability): string {

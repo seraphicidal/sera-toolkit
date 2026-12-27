@@ -3,6 +3,7 @@ import { createJob, getJob, getServiceInfo, type ApiError } from './api';
 
 describe('web api client', () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -90,10 +91,68 @@ describe('web api client', () => {
 
     const controller = new AbortController();
     await createJob({ infoId: 'info1', optionIds: ['opt1'] }, controller.signal);
-    expect((fetchMock.mock.calls[0]?.[1] as RequestInit).signal).toBe(controller.signal);
+    expect((fetchMock.mock.calls[0]?.[1] as RequestInit).signal).toBeInstanceOf(AbortSignal);
 
     const info = await getServiceInfo(controller.signal);
     expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/info');
     expect(info.limits.maxItemsPerJob).toBe(50);
+  });
+
+  it('propagates parent abort to createJob without converting it into TIMEOUT', async () => {
+    let seenSignal: AbortSignal | null | undefined;
+    const fetchMock = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+      seenSignal = init?.signal;
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+          { once: true },
+        );
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const controller = new AbortController();
+    const pending = createJob({ infoId: 'info1', optionIds: ['opt1'] }, controller.signal);
+    controller.abort();
+
+    expect(seenSignal?.aborted).toBe(true);
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('converts request timeouts in createJob and getServiceInfo into ApiError TIMEOUT', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () =>
+            reject(
+              init.signal?.reason instanceof Error
+                ? init.signal.reason
+                : Object.assign(new Error('Aborted'), { name: 'AbortError' }),
+            ),
+          { once: true },
+        );
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const jobPromise = createJob({ infoId: 'info1', optionIds: ['opt1'] });
+    const infoPromise = getServiceInfo();
+    const jobExpectation = expect(jobPromise).rejects.toMatchObject({
+      name: 'ApiError',
+      code: 'TIMEOUT',
+      retryable: true,
+    } satisfies Partial<ApiError>);
+    const infoExpectation = expect(infoPromise).rejects.toMatchObject({
+      name: 'ApiError',
+      code: 'TIMEOUT',
+      retryable: true,
+    } satisfies Partial<ApiError>);
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    await jobExpectation;
+    await infoExpectation;
   });
 });

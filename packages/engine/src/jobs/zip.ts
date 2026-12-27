@@ -53,6 +53,15 @@ export async function createZip(request: CreateZipRequest): Promise<{ sizeBytes:
   const output = createWriteStream(request.destination);
   const finished = once(output, 'close');
   finished.catch(() => undefined);
+  output.on('error', () => undefined);
+  const waitOutputClosed = (): Promise<void> =>
+    new Promise<void>((resolve) => {
+      if (output.closed) {
+        resolve();
+        return;
+      }
+      output.once('close', resolve);
+    });
 
   let writtenBytes = 0;
   let lastProgressAt = 0;
@@ -136,7 +145,7 @@ export async function createZip(request: CreateZipRequest): Promise<{ sizeBytes:
     }
     meter.destroy();
     output.destroy();
-    await finished.catch(() => undefined);
+    await waitOutputClosed();
     await rm(request.destination, { force: true }).catch(() => undefined);
     if (streamFailure instanceof SeraError) throw streamFailure;
     if (request.signal?.aborted) throw seraError('CANCELLED', { cause: error });

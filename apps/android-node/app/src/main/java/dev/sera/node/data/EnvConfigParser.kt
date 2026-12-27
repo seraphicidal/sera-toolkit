@@ -1,6 +1,7 @@
 package dev.sera.node.data
 
 import dev.sera.node.model.NodeRole
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 data class ParsedEnvConfig(
     val apiBaseUrl: String? = null,
@@ -24,6 +25,8 @@ data class ParsedEnvConfig(
 )
 
 object EnvConfigParser {
+    private val INTERNAL_API_HOSTS = setOf("127.0.0.1", "localhost", "api", "::1")
+
     fun parse(rawText: String): ParsedEnvConfig {
         val values = linkedMapOf<String, String>()
         for (rawLine in rawText.lineSequence()) {
@@ -46,11 +49,9 @@ object EnvConfigParser {
 
         val rawApiUrl = values["SERA_API_URL"]?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
         val rawDomain = values["SERA_DOMAIN"]?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
-        val isInternalApiUrl = rawApiUrl != null && (
-            rawApiUrl.equals("http://127.0.0.1:4000", ignoreCase = true) ||
-                rawApiUrl.equals("http://localhost:4000", ignoreCase = true) ||
-                rawApiUrl.equals("http://api:4000", ignoreCase = true)
-            )
+        val parsedRawApiUrl = rawApiUrl?.let { NodeSettings.normalizeBaseUrl(it).toHttpUrlOrNull() }
+        val isInternalApiUrl = parsedRawApiUrl != null &&
+            parsedRawApiUrl.host.lowercase() in INTERNAL_API_HOSTS
         val apiBaseUrl = when {
             rawDomain != null && (rawApiUrl == null || isInternalApiUrl) ->
                 NodeSettings.normalizeBaseUrl(rawDomain).also { imported += "Server URL" }
@@ -76,7 +77,7 @@ object EnvConfigParser {
             .orEmpty()
 
         val matchedPair = if (explicitNodeId != null) {
-            multiTokens.firstOrNull { it.first == explicitNodeId } ?: multiTokens.firstOrNull()
+            multiTokens.firstOrNull { it.first == explicitNodeId }
         } else {
             multiTokens.firstOrNull()
         }
@@ -169,20 +170,49 @@ object EnvConfigParser {
     }
 
     private fun unquoteValue(raw: String): String {
-        if (raw.length >= 2 && ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith('\'') && raw.endsWith('\'')))) {
-            val inner = raw.substring(1, raw.length - 1)
-            return if (raw.startsWith('"')) {
-                inner
-                    .replace("\\n", "\n")
-                    .replace("\\\"", "\"")
-                    .replace("\\\\", "\\")
-            } else {
-                inner
+        if (raw.isEmpty()) return ""
+        val first = raw[0]
+        if (first == '"') {
+            val sb = StringBuilder(raw.length)
+            var i = 1
+            while (i < raw.length) {
+                val c = raw[i]
+                if (c == '\\' && i + 1 < raw.length) {
+                    when (val next = raw[i + 1]) {
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        '"' -> sb.append('"')
+                        '\\' -> sb.append('\\')
+                        else -> sb.append('\\').append(next)
+                    }
+                    i += 2
+                } else if (c == '"') {
+                    val trailing = raw.substring(i + 1).trim()
+                    if (trailing.isEmpty() || trailing.startsWith("#")) {
+                        return sb.toString()
+                    }
+                    break
+                } else {
+                    sb.append(c)
+                    i += 1
+                }
+            }
+        } else if (first == '\'') {
+            val closeIdx = raw.indexOf('\'', startIndex = 1)
+            if (closeIdx >= 1) {
+                val trailing = raw.substring(closeIdx + 1).trim()
+                if (trailing.isEmpty() || trailing.startsWith("#")) {
+                    return raw.substring(1, closeIdx)
+                }
             }
         }
-        val inlineCommentIdx = raw.indexOf(" #")
-        val cleaned = if (inlineCommentIdx >= 0) raw.substring(0, inlineCommentIdx) else raw
-        return cleaned.trim()
+        for (i in raw.indices) {
+            if (raw[i] == '#' && (i == 0 || raw[i - 1].isWhitespace())) {
+                return raw.substring(0, i).trim()
+            }
+        }
+        return raw.trim()
     }
 
     private fun parseBool(raw: String?): Boolean? {

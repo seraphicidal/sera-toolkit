@@ -7,6 +7,7 @@ import dev.sera.node.model.TaskActivityEntry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -41,11 +42,17 @@ class TaskActivityStore(
     private val lock = Any()
     private val ioLock = Any()
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val writeChannel = Channel<Unit>(Channel.CONFLATED)
     private val entriesFile = File(storageDir, "task_activity_history.json")
     private val labelsFile = File(storageDir, "task_ip_labels.json")
 
     private val entriesMap = LinkedHashMap<String, TaskActivityEntry>()
     private val labelsMap = LinkedHashMap<String, String>()
+    private val mutatedLabelKeys = HashSet<String>()
+    private var entriesClearedBeforeLoad = false
+    private var diskLoadCompleted = false
+    private var entriesDirty = false
+    private var labelsDirty = false
 
     private val _entries = MutableStateFlow<List<TaskActivityEntry>>(emptyList())
     val entries: StateFlow<List<TaskActivityEntry>> = _entries.asStateFlow()
@@ -57,7 +64,16 @@ class TaskActivityStore(
     val syncState: StateFlow<ActivitySyncState> = _syncState.asStateFlow()
 
     init {
-        loadFromDisk()
+        if (persistAsync) {
+            ioScope.launch {
+                loadFromDisk()
+                for (signal in writeChannel) {
+                    flushPendingWrites()
+                }
+            }
+        } else {
+            loadFromDisk()
+        }
     }
 
     fun recordLocalStarted(task: RemoteTask, nodeId: String, nowMs: Long = System.currentTimeMillis()) {
@@ -124,28 +140,35 @@ class TaskActivityStore(
         val ip = rawIp.trim()
         if (ip.isEmpty()) return
         val cleanLabel = rawLabel?.trim()?.take(64).orEmpty()
-        val snapshot = synchronized(lock) {
+        synchronized(lock) {
+            if (!diskLoadCompleted) {
+                mutatedLabelKeys.add(ip)
+            }
             if (cleanLabel.isEmpty()) {
                 labelsMap.remove(ip)
             } else {
                 labelsMap[ip] = cleanLabel
             }
-            LinkedHashMap(labelsMap)
+            _ipLabels.value = LinkedHashMap(labelsMap)
+            labelsDirty = true
         }
-        _ipLabels.value = snapshot
-        scheduleWriteLabels(snapshot)
+        requestPersist()
     }
 
     fun clearAll() {
         synchronized(lock) {
+            if (!diskLoadCompleted) {
+                entriesClearedBeforeLoad = true
+            }
             entriesMap.clear()
+            _entries.value = emptyList()
+            entriesDirty = true
         }
-        _entries.value = emptyList()
-        scheduleWriteEntries(emptyList())
+        requestPersist()
     }
 
     private fun upsertEntries(incomingList: List<TaskActivityEntry>) {
-        val snapshot = synchronized(lock) {
+        synchronized(lock) {
             for (incoming in incomingList) {
                 val existing = entriesMap[incoming.id]
                 val merged = if (existing == null) incoming else mergeEntries(existing, incoming)
@@ -158,89 +181,110 @@ class TaskActivityStore(
             for (item in ordered) {
                 entriesMap[item.id] = item
             }
-            ordered
+            _entries.value = ordered
+            entriesDirty = true
         }
-        _entries.value = snapshot
-        scheduleWriteEntries(snapshot)
+        requestPersist()
     }
 
     private fun loadFromDisk() {
-        runCatching {
+        val loadedEntries = runCatching {
             if (entriesFile.isFile) {
-                val raw = entriesFile.readText()
-                val loaded = SeraJson.decodeFromString<List<TaskActivityEntry>>(raw)
-                val ordered = loaded
-                    .sortedWith(compareByDescending<TaskActivityEntry> { it.createdAt }.thenByDescending { it.updatedAt })
-                    .take(maxEntries)
-                synchronized(lock) {
-                    entriesMap.clear()
-                    for (item in ordered) {
-                        entriesMap[item.id] = item
-                    }
-                }
-                _entries.value = ordered
+                SeraJson.decodeFromString<List<TaskActivityEntry>>(entriesFile.readText())
+            } else {
+                null
             }
-        }
-        runCatching {
+        }.getOrNull()
+        val loadedLabels = runCatching {
             if (labelsFile.isFile) {
-                val raw = labelsFile.readText()
-                val loaded = SeraJson.decodeFromString<Map<String, String>>(raw)
+                val decoded = SeraJson.decodeFromString<Map<String, String>>(labelsFile.readText())
                 val clean = LinkedHashMap<String, String>()
-                for ((k, v) in loaded) {
+                for ((k, v) in decoded) {
                     val key = k.trim()
                     val value = v.trim().take(64)
                     if (key.isNotEmpty() && value.isNotEmpty()) {
                         clean[key] = value
                     }
                 }
-                synchronized(lock) {
-                    labelsMap.clear()
-                    labelsMap.putAll(clean)
-                }
-                _ipLabels.value = LinkedHashMap(clean)
+                clean
+            } else {
+                null
             }
+        }.getOrNull()
+
+        synchronized(lock) {
+            if (!entriesClearedBeforeLoad && loadedEntries != null) {
+                for (diskItem in loadedEntries) {
+                    val existing = entriesMap[diskItem.id]
+                    val merged = if (existing == null) diskItem else mergeEntries(diskItem, existing)
+                    entriesMap[merged.id] = merged
+                }
+                val ordered = entriesMap.values
+                    .sortedWith(compareByDescending<TaskActivityEntry> { it.createdAt }.thenByDescending { it.updatedAt })
+                    .take(maxEntries)
+                entriesMap.clear()
+                for (item in ordered) {
+                    entriesMap[item.id] = item
+                }
+                _entries.value = ordered
+            }
+            if (loadedLabels != null) {
+                for ((k, v) in loadedLabels) {
+                    if (k !in mutatedLabelKeys && k !in labelsMap) {
+                        labelsMap[k] = v
+                    }
+                }
+                _ipLabels.value = LinkedHashMap(labelsMap)
+            }
+            entriesClearedBeforeLoad = false
+            mutatedLabelKeys.clear()
+            diskLoadCompleted = true
         }
     }
 
-    private fun scheduleWriteEntries(snapshot: List<TaskActivityEntry>) {
-        val writeBlock = {
-            synchronized(ioLock) {
-                runCatching {
-                    storageDir.mkdirs()
-                    val temp = File(storageDir, "${entriesFile.name}.tmp")
-                    temp.writeText(SeraJson.encodeToString(snapshot))
-                    if (!temp.renameTo(entriesFile)) {
-                        entriesFile.writeText(temp.readText())
-                        temp.delete()
-                    }
-                }
-            }
-        }
+    private fun requestPersist() {
         if (persistAsync) {
-            ioScope.launch { writeBlock() }
+            writeChannel.trySend(Unit)
         } else {
-            writeBlock()
+            flushPendingWrites()
         }
     }
 
-    private fun scheduleWriteLabels(snapshot: Map<String, String>) {
-        val writeBlock = {
-            synchronized(ioLock) {
-                runCatching {
-                    storageDir.mkdirs()
-                    val temp = File(storageDir, "${labelsFile.name}.tmp")
-                    temp.writeText(SeraJson.encodeToString(snapshot))
-                    if (!temp.renameTo(labelsFile)) {
-                        labelsFile.writeText(temp.readText())
-                        temp.delete()
-                    }
+    private fun flushPendingWrites() {
+        val (entriesSnapshot, labelsSnapshot) = synchronized(lock) {
+            val nextEntries = if (entriesDirty) {
+                entriesDirty = false
+                _entries.value
+            } else {
+                null
+            }
+            val nextLabels = if (labelsDirty) {
+                labelsDirty = false
+                _ipLabels.value
+            } else {
+                null
+            }
+            nextEntries to nextLabels
+        }
+        if (entriesSnapshot != null) {
+            writeJsonAtomically(entriesFile, SeraJson.encodeToString(entriesSnapshot))
+        }
+        if (labelsSnapshot != null) {
+            writeJsonAtomically(labelsFile, SeraJson.encodeToString(labelsSnapshot))
+        }
+    }
+
+    private fun writeJsonAtomically(target: File, encoded: String) {
+        synchronized(ioLock) {
+            runCatching {
+                storageDir.mkdirs()
+                val temp = File(storageDir, "${target.name}.tmp")
+                temp.writeText(encoded)
+                if (!temp.renameTo(target)) {
+                    target.writeText(encoded)
+                    temp.delete()
                 }
             }
-        }
-        if (persistAsync) {
-            ioScope.launch { writeBlock() }
-        } else {
-            writeBlock()
         }
     }
 

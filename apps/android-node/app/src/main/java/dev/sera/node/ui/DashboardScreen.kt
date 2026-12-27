@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -73,6 +74,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dev.sera.node.BuildConfig
 import dev.sera.node.data.NodeSettings
 import dev.sera.node.data.TaskActivityStore
@@ -107,6 +111,7 @@ fun DashboardScreen(
     updateState: UpdateState,
     permissions: SystemPermissionState,
     ipLabels: Map<String, String> = emptyMap(),
+    secretStorageState: SecretStorageRePairState = SecretStorageRePairState(),
     onStartNode: () -> Unit,
     onStopNode: () -> Unit,
     onPauseNode: () -> Unit,
@@ -120,18 +125,22 @@ fun DashboardScreen(
     onInstallPendingUpdate: () -> Unit,
 ) {
     val palette = LocalSeraPalette.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scrollState = rememberScrollState()
     val effectiveTransport = remember(networkState, snapshot.transport) {
         if (networkState.isConnected) networkState.transport else snapshot.transport
     }
 
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(snapshot.isServiceRunning, snapshot.startedAtMs, snapshot.lastPollSuccessAtMs) {
-        while (snapshot.isServiceRunning || snapshot.lastPollSuccessAtMs != null) {
-            nowMs = System.currentTimeMillis()
-            val startedAt = snapshot.startedAtMs
-            val interval = if (startedAt != null && nowMs - startedAt < 60_000L) 1_000L else 15_000L
-            delay(interval)
+    LaunchedEffect(lifecycleOwner, snapshot.isServiceRunning, snapshot.startedAtMs, snapshot.lastPollSuccessAtMs) {
+        if (!snapshot.isServiceRunning && snapshot.lastPollSuccessAtMs == null) return@LaunchedEffect
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (snapshot.isServiceRunning || snapshot.lastPollSuccessAtMs != null) {
+                nowMs = System.currentTimeMillis()
+                val startedAt = snapshot.startedAtMs
+                val interval = if (startedAt != null && nowMs - startedAt < 60_000L) 1_000L else 15_000L
+                delay(interval)
+            }
         }
     }
 
@@ -142,6 +151,14 @@ fun DashboardScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        val degradedSecretStorage = secretStorageState.storageState as? SecretStorageState.Degraded
+        if (degradedSecretStorage != null) {
+            SecretStorageWarningBannerCard(
+                message = degradedSecretStorage.message,
+                onOpenSettings = onOpenSettings,
+            )
+        }
+
         if (updateState.pendingConfirmIntent != null) {
             StagedUpdateBannerCard(
                 versionName = updateState.availableAppUpdate?.versionName,
@@ -182,6 +199,63 @@ fun DashboardScreen(
             onCheckAllUpdates = onCheckAllUpdates,
             onForceRefreshTools = onForceRefreshTools,
         )
+    }
+}
+
+@Composable
+private fun SecretStorageWarningBannerCard(
+    message: String,
+    onOpenSettings: () -> Unit,
+) {
+    val palette = LocalSeraPalette.current
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = palette.warningWash),
+        border = BorderStroke(1.dp, palette.warning.copy(alpha = 0.4f)),
+        modifier = Modifier.semantics(mergeDescendants = true) {
+            liveRegion = LiveRegionMode.Polite
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Warning,
+                    contentDescription = "Credential storage warning",
+                    tint = palette.warning,
+                    modifier = Modifier.size(22.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Credential Storage Degraded",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = palette.ink,
+                    )
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.inkMuted,
+                    )
+                }
+            }
+            OutlinedButton(
+                onClick = onOpenSettings,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+            ) {
+                Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(text = "Open Settings")
+            }
+        }
     }
 }
 

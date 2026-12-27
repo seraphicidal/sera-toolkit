@@ -12,8 +12,8 @@ export function bookmarkletSource(seraOrigin: string): string {
   return `(function(){
   var SERA=${origin};
   if(!/(?:^|\\.)instagram\\.com$/i.test(location.hostname)){alert('Open an Instagram post on instagram.com first.');return;}
-  var m=location.pathname.match(/^\\/(?:[^/]+\\/)?((?:p|reel|reels|tv))\\/([A-Za-z0-9_-]+)/);
-  if(!m){alert('Open a single Instagram post, reel or video first.');return;}
+  var m=location.pathname.match(/^\\/(?:[^/]+\\/)?((?:p|reel|reels|tv))\\/(?!(?:audio|videos|tags)(?:\\/|$))([A-Za-z0-9_-]+)/);
+  if(!m||/^(?:audio|videos|tags)$/i.test(m[2])){alert('Open a single Instagram post, reel or video first.');return;}
   var kind=m[1];
   var fullCode=m[2];
   var code=fullCode.slice(0,11);
@@ -29,7 +29,7 @@ export function bookmarkletSource(seraOrigin: string): string {
     if(img)out.image_versions2={candidates:[img]};
     var vid=pick(widest(n.video_versions));
     if(vid)out.video_versions=[vid];
-    if(n.carousel_media)out.carousel_media=n.carousel_media.map(keep);
+    if(Array.isArray(n.carousel_media))out.carousel_media=n.carousel_media.map(keep).filter(Boolean);
     if(n.user)out.user={username:n.user.username,full_name:n.user.full_name};
     if(n.caption)out.caption={text:clip(n.caption.text,300)};
     return out;

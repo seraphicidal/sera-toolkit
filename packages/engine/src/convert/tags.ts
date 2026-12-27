@@ -20,8 +20,8 @@ export interface TagAudioRequest extends FfmpegOptions {
   readonly scratchDir: string;
 }
 
-function escapeMetadata(value: string): string {
-  return value.replace(/[=;#\\\r\n]/g, (character) => `\\${character}`);
+export function escapeMetadata(value: string): string {
+  return value.replace(/\r\n?/g, '\n').replace(/[=;#\\\n]/g, (character) => `\\${character}`);
 }
 
 export function pictureBlock(jpeg: Buffer, width: number, height: number): string {
@@ -122,6 +122,7 @@ export async function tagAudio(request: TagAudioRequest): Promise<void> {
     'copy',
     ...(picture ? ['-disposition:v', 'attached_pic', '-metadata:s:v', 'title=Cover'] : []),
     ...(extension === 'mp3' ? ['-id3v2_version', '3'] : []),
+    ...(extension === 'm4a' ? ['-movflags', '+faststart'] : []),
     request.output,
   ];
 

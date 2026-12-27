@@ -29,9 +29,17 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resumeWithException
+
+private data class DownloadOriginTag(
+    val scheme: String,
+    val host: String,
+    val port: Int,
+)
 
 object Sha256Verifier {
     fun normalizeExpected(raw: String): String {
@@ -121,6 +129,31 @@ class AppSelfUpdater(
     private val maxApkBytes: Long = MAX_APK_BYTES,
 ) {
     private val downloadClient: OkHttpClient = baseHttpClient.newBuilder()
+        .followRedirects(true)
+        .followSslRedirects(false)
+        .addInterceptor { chain ->
+            val req = chain.request()
+            val origin = DownloadOriginTag(req.url.scheme, req.url.host, req.url.port)
+            chain.proceed(req.newBuilder().tag(DownloadOriginTag::class.java, origin).build())
+        }
+        .addNetworkInterceptor { chain ->
+            val req = chain.request()
+            val origin = req.tag(DownloadOriginTag::class.java)
+            val cleaned = if (
+                origin != null &&
+                req.header("Authorization") != null &&
+                (
+                    !req.url.scheme.equals(origin.scheme, ignoreCase = true) ||
+                        !req.url.host.equals(origin.host, ignoreCase = true) ||
+                        req.url.port != origin.port
+                    )
+            ) {
+                req.newBuilder().removeHeader("Authorization").build()
+            } else {
+                req
+            }
+            chain.proceed(cleaned)
+        }
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.MINUTES)
         .writeTimeout(60, TimeUnit.SECONDS)
@@ -203,28 +236,28 @@ class AppSelfUpdater(
                 val call = downloadClient.newCall(reqBuilder.build())
                 activeCall = call
                 val response = awaitCall(call)
-                val verified = withImmediateCancelHook(onCancel = { call.cancel() }) {
-                    withContext(Dispatchers.IO) {
-                        response.use { res ->
-                            if (!res.isSuccessful) {
-                                lastError = "HTTP ${res.code} downloading ${target.url}"
+                val verified = try {
+                    withImmediateCancelHook(onCancel = { call.cancel() }) {
+                        withContext(Dispatchers.IO) {
+                            if (!response.isSuccessful) {
+                                lastError = "HTTP ${response.code} downloading ${target.url}"
                                 logStore.warn("UPDATER", lastError)
-                                return@use null
+                                return@withContext null
                             }
-                            val body = res.body ?: run {
+                            val body = response.body ?: run {
                                 lastError = "Empty APK response body"
-                                return@use null
+                                return@withContext null
                             }
                             val declaredBytes = maxOf(
                                 body.contentLength(),
-                                res.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L,
+                                response.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L,
                             )
                             if (declaredBytes > maxApkBytes) {
                                 call.cancel()
                                 partFile.delete()
                                 lastError = "APK payload exceeds maximum size ($declaredBytes > $maxApkBytes bytes)"
                                 logStore.error("UPDATER", lastError)
-                                return@use null
+                                return@withContext null
                             }
                             val totalBytes = declaredBytes.takeIf { it > 0L }
                             var downloaded = 0L
@@ -255,7 +288,7 @@ class AppSelfUpdater(
                                 partFile.delete()
                                 lastError = "SHA-256 mismatch for APK (expected $expectedSha, got $actualSha)"
                                 logStore.error("UPDATER", lastError)
-                                return@use null
+                                return@withContext null
                             }
 
                             if (finalFile.exists()) finalFile.delete()
@@ -273,6 +306,8 @@ class AppSelfUpdater(
                             )
                         }
                     }
+                } finally {
+                    response.close()
                 }
                 if (verified != null) {
                     return@withContext verified
@@ -305,6 +340,10 @@ class AppSelfUpdater(
                 }
 
                 override fun onResponse(call: Call, response: Response) {
+                    if (!cont.isActive) {
+                        response.close()
+                        return
+                    }
                     cont.resume(response) { _, res, _ ->
                         res.close()
                     }
@@ -406,7 +445,15 @@ class AppSelfUpdater(
             if (!path.startsWith("/") || path.startsWith("//") || path.contains('\\')) return false
             if (path.any { it.code < 0x20 || it.code == 0x7F }) return false
             val withoutQuery = path.substringBefore('?').substringBefore('#')
-            return withoutQuery.split('/').none { it == ".." }
+            return withoutQuery.split('/').none { segment ->
+                if (segment == "..") return@none true
+                val decoded = try {
+                    URLDecoder.decode(segment, StandardCharsets.UTF_8.name())
+                } catch (_: IllegalArgumentException) {
+                    return@none true
+                }
+                decoded == ".." || decoded.contains('/') || decoded.contains('\\')
+            }
         }
 
         fun resolveDownloadTargets(

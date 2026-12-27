@@ -6,6 +6,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -34,6 +35,7 @@ import kotlin.math.min
 
 private const val DEFAULT_MAX_REDIRECTS = 5
 private val ALLOWED_PORTS = setOf(80, 443)
+private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
 
 class BlockedAddressIoException(message: String) : IOException(message)
 
@@ -90,12 +92,13 @@ class OkHttpFetcher(
             allowUrl = { true },
             isCancelled = isCancelled,
         )
-        withImmediateCancelHook(
-            onCancel = { opened.call.cancel() },
-            isCancelled = isCancelled,
-        ) {
-            withContext(Dispatchers.IO) {
-                opened.response.use { response ->
+        try {
+            withImmediateCancelHook(
+                onCancel = { opened.call.cancel() },
+                isCancelled = isCancelled,
+            ) {
+                withContext(Dispatchers.IO) {
+                    val response = opened.response
                     if (response.code >= 400) {
                         throw seraError(
                             if (response.code == 404) SeraErrorCode.MEDIA_UNAVAILABLE else SeraErrorCode.NETWORK_ERROR,
@@ -111,6 +114,8 @@ class OkHttpFetcher(
                     )
                 }
             }
+        } finally {
+            opened.response.close()
         }
     }
 
@@ -145,6 +150,48 @@ class OkHttpFetcher(
         }
     }
 
+    override suspend fun probeGet(
+        url: HttpUrl,
+        headers: Map<String, String>,
+        allowPrivateAddresses: Boolean,
+        timeoutMs: Long,
+        userAgent: String,
+        isCancelled: () -> Boolean,
+    ): HttpHeadResponse = withContext(Dispatchers.IO) {
+        val mergedHeaders = LinkedHashMap<String, String>(headers.size + 1)
+        mergedHeaders.putAll(headers)
+        mergedHeaders["Range"] = "bytes=0-0"
+        val opened = openWithRedirects(
+            initialUrl = url,
+            headers = mergedHeaders,
+            keepCookies = false,
+            allowPrivateAddresses = allowPrivateAddresses,
+            timeoutMs = timeoutMs,
+            userAgent = userAgent,
+            allowUrl = { true },
+            isCancelled = isCancelled,
+            method = "GET",
+        )
+        try {
+            val response = opened.response
+            val contentType = response.header("content-type")
+            val contentLength = parseProbeContentLength(
+                status = response.code,
+                contentRangeHeader = response.header("content-range"),
+                contentLengthHeader = response.header("content-length"),
+            )
+            HttpHeadResponse(
+                status = response.code,
+                contentType = contentType,
+                contentLength = contentLength,
+                url = opened.finalUrl.toString(),
+            )
+        } finally {
+            opened.call.cancel()
+            opened.response.close()
+        }
+    }
+
     override suspend fun fetchNoFollow(
         url: HttpUrl,
         maxBytes: Long,
@@ -161,21 +208,23 @@ class OkHttpFetcher(
         for ((k, v) in headers) reqBuilder.header(k, v)
         val call = client.newCall(reqBuilder.build())
         val response = executeCall(call, isCancelled)
-        withImmediateCancelHook(
-            onCancel = { call.cancel() },
-            isCancelled = isCancelled,
-        ) {
-            withContext(Dispatchers.IO) {
-                response.use { resp ->
-                    val bodyText = readBoundedText(resp, maxBytes, isCancelled, truncateOnLimit = true)
+        try {
+            withImmediateCancelHook(
+                onCancel = { call.cancel() },
+                isCancelled = isCancelled,
+            ) {
+                withContext(Dispatchers.IO) {
+                    val bodyText = readBoundedText(response, maxBytes, isCancelled, truncateOnLimit = true)
                     HttpTextResponse(
                         body = bodyText,
                         url = url.toString(),
-                        status = resp.code,
-                        headers = extractHeaders(resp),
+                        status = response.code,
+                        headers = extractHeaders(response),
                     )
                 }
             }
+        } finally {
+            response.close()
         }
     }
 
@@ -197,21 +246,23 @@ class OkHttpFetcher(
         for ((k, v) in headers) reqBuilder.header(k, v)
         val call = client.newCall(reqBuilder.build())
         val response = executeCall(call, isCancelled)
-        withImmediateCancelHook(
-            onCancel = { call.cancel() },
-            isCancelled = isCancelled,
-        ) {
-            withContext(Dispatchers.IO) {
-                response.use { resp ->
-                    val bodyText = readBoundedText(resp, maxBytes, isCancelled)
+        try {
+            withImmediateCancelHook(
+                onCancel = { call.cancel() },
+                isCancelled = isCancelled,
+            ) {
+                withContext(Dispatchers.IO) {
+                    val bodyText = readBoundedText(response, maxBytes, isCancelled)
                     HttpTextResponse(
                         body = bodyText,
                         url = url.toString(),
-                        status = resp.code,
-                        headers = extractHeaders(resp),
+                        status = response.code,
+                        headers = extractHeaders(response),
                     )
                 }
             }
+        } finally {
+            response.close()
         }
     }
 
@@ -278,91 +329,93 @@ class OkHttpFetcher(
                 isCancelled = isCancelled,
             ) {
                 withContext(Dispatchers.IO) {
-                    opened.response.use { response ->
-                        if (response.code >= 400) {
-                            throw seraError(
-                                if (response.code == 404) SeraErrorCode.MEDIA_UNAVAILABLE else SeraErrorCode.NETWORK_ERROR,
-                                detail = "GET ${response.code}",
-                            )
-                        }
-                        val body = response.body
-                            ?: throw seraError(SeraErrorCode.MEDIA_UNAVAILABLE, detail = "server returned an empty body")
-                        val declared = body.contentLength().takeIf { it > 0L }
-                        if (declared != null && declared > maxBytes) {
-                            throw seraError(SeraErrorCode.TOO_LARGE, detail = "content-length $declared > $maxBytes")
-                        }
-
-                        destination.parentFile?.mkdirs()
-                        var received = 0L
-                        val startedAt = System.currentTimeMillis()
-                        var lastReport = 0L
-                        val buffer = ByteArray(64 * 1024)
-
-                        body.byteStream().use { input ->
-                            FileOutputStream(destination).use { output ->
-                                while (true) {
-                                    if (isCancelled() || !currentCoroutineContext().isActive) {
-                                        opened.call.cancel()
-                                        throw seraError(SeraErrorCode.CANCELLED)
-                                    }
-                                    val read = input.read(buffer)
-                                    if (read < 0) break
-                                    received += read
-                                    if (received > maxBytes) {
-                                        opened.call.cancel()
-                                        throw seraError(SeraErrorCode.TOO_LARGE, detail = "body exceeded $maxBytes bytes")
-                                    }
-                                    output.write(buffer, 0, read)
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastReport >= 250L) {
-                                        lastReport = now
-                                        val elapsed = (now - startedAt) / 1000.0
-                                        val speed = if (elapsed > 0.0) received / elapsed else null
-                                        val eta = if (speed != null && speed > 0.0 && declared != null) {
-                                            max(0.0, (declared - received) / speed)
-                                        } else {
-                                            null
-                                        }
-                                        onProgress(
-                                            DirectDownloadProgress(
-                                                bytesDownloaded = received,
-                                                bytesTotal = declared,
-                                                speedBytesPerSecond = speed,
-                                                etaSeconds = eta,
-                                            ),
-                                        )
-                                    }
-                                }
-                                output.flush()
-                            }
-                        }
-
-                        if (received == 0L) {
-                            destination.delete()
-                            throw seraError(SeraErrorCode.MEDIA_UNAVAILABLE, detail = "server returned an empty file")
-                        }
-                        val contentEncoding = response.header("content-encoding")?.trim()
-                        if (declared != null && contentEncoding.isNullOrEmpty() && received < declared) {
-                            destination.delete()
-                            throw seraError(
-                                SeraErrorCode.NETWORK_ERROR,
-                                detail = "incomplete download: received $received of $declared bytes",
-                            )
-                        }
-
-                        onProgress(
-                            DirectDownloadProgress(
-                                bytesDownloaded = received,
-                                bytesTotal = declared,
-                            ),
-                        )
-
-                        DirectDownloadResult(
-                            bytes = received,
-                            contentType = response.header("content-type"),
-                            url = opened.finalUrl.toString(),
+                    val response = opened.response
+                    if (response.code >= 400) {
+                        throw seraError(
+                            if (response.code == 404) SeraErrorCode.MEDIA_UNAVAILABLE else SeraErrorCode.NETWORK_ERROR,
+                            detail = "GET ${response.code}",
                         )
                     }
+                    val body = response.body
+                        ?: throw seraError(SeraErrorCode.MEDIA_UNAVAILABLE, detail = "server returned an empty body")
+                    val declared = body.contentLength().takeIf { it > 0L }
+                    if (declared != null && declared > maxBytes) {
+                        throw seraError(SeraErrorCode.TOO_LARGE, detail = "content-length $declared > $maxBytes")
+                    }
+
+                    destination.parentFile?.mkdirs()
+                    var received = 0L
+                    val startedAtNs = System.nanoTime()
+                    var lastReportNs = startedAtNs
+                    var hasReported = false
+                    val buffer = ByteArray(64 * 1024)
+
+                    body.byteStream().use { input ->
+                        FileOutputStream(destination).use { output ->
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                if (isCancelled()) {
+                                    opened.call.cancel()
+                                    throw seraError(SeraErrorCode.CANCELLED)
+                                }
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                received += read
+                                if (received > maxBytes) {
+                                    opened.call.cancel()
+                                    throw seraError(SeraErrorCode.TOO_LARGE, detail = "body exceeded $maxBytes bytes")
+                                }
+                                output.write(buffer, 0, read)
+                                val nowNs = System.nanoTime()
+                                if (!hasReported || nowNs - lastReportNs >= 250_000_000L) {
+                                    hasReported = true
+                                    lastReportNs = nowNs
+                                    val elapsed = (nowNs - startedAtNs) / 1_000_000_000.0
+                                    val speed = if (elapsed > 0.0) received / elapsed else null
+                                    val eta = if (speed != null && speed > 0.0 && declared != null) {
+                                        max(0.0, (declared - received) / speed)
+                                    } else {
+                                        null
+                                    }
+                                    onProgress(
+                                        DirectDownloadProgress(
+                                            bytesDownloaded = received,
+                                            bytesTotal = declared,
+                                            speedBytesPerSecond = speed,
+                                            etaSeconds = eta,
+                                        ),
+                                    )
+                                }
+                            }
+                            output.flush()
+                        }
+                    }
+
+                    if (received == 0L) {
+                        destination.delete()
+                        throw seraError(SeraErrorCode.MEDIA_UNAVAILABLE, detail = "server returned an empty file")
+                    }
+                    val contentEncoding = response.header("content-encoding")?.trim()
+                    if (declared != null && contentEncoding.isNullOrEmpty() && received < declared) {
+                        destination.delete()
+                        throw seraError(
+                            SeraErrorCode.NETWORK_ERROR,
+                            detail = "incomplete download: received $received of $declared bytes",
+                        )
+                    }
+
+                    onProgress(
+                        DirectDownloadProgress(
+                            bytesDownloaded = received,
+                            bytesTotal = declared,
+                        ),
+                    )
+
+                    DirectDownloadResult(
+                        bytes = received,
+                        contentType = response.header("content-type"),
+                        url = opened.finalUrl.toString(),
+                    )
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -377,6 +430,8 @@ class OkHttpFetcher(
             if (isCancelled()) throw seraError(SeraErrorCode.CANCELLED, cause = error)
             if (error is InterruptedIOException) throw seraError(SeraErrorCode.TIMEOUT, cause = error)
             throw seraError(SeraErrorCode.NETWORK_ERROR, detail = error.message ?: "stream to disk failed", cause = error)
+        } finally {
+            opened.response.close()
         }
     }
 
@@ -404,7 +459,8 @@ class OkHttpFetcher(
         var current = initialUrl
 
         for (hop in 0..DEFAULT_MAX_REDIRECTS) {
-            if (isCancelled() || !currentCoroutineContext().isActive) throw seraError(SeraErrorCode.CANCELLED)
+            currentCoroutineContext().ensureActive()
+            if (isCancelled()) throw seraError(SeraErrorCode.CANCELLED)
             validateDestination(current, allowPrivateAddresses)
             if (hop > 0 && current.port !in ALLOWED_PORTS && current.port != initialUrl.port) {
                 throw seraError(SeraErrorCode.BLOCKED_ADDRESS, detail = "redirect to port ${current.port}")
@@ -447,12 +503,13 @@ class OkHttpFetcher(
             val call = client.newCall(reqBuilder.build())
             val response = executeCall(call, isCancelled)
 
-            if (response.code in 300..399) {
+            if (response.code in REDIRECT_STATUS_CODES) {
                 val location = response.header("location")
                 val setCookies = response.headers("set-cookie")
+                val redirectCode = response.code
                 response.close()
                 if (location.isNullOrBlank()) {
-                    throw seraError(SeraErrorCode.NETWORK_ERROR, detail = "redirect ${response.code} without location")
+                    throw seraError(SeraErrorCode.NETWORK_ERROR, detail = "redirect $redirectCode without location")
                 }
                 if (keepCookies && currentOrigin == initialOrigin) {
                     keepSetCookies(jar, setCookies)
@@ -490,9 +547,11 @@ class OkHttpFetcher(
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    private suspend fun executeCall(call: Call, isCancelled: () -> Boolean): Response =
-        try {
-            if (isCancelled() || !currentCoroutineContext().isActive) {
+    private suspend fun executeCall(call: Call, isCancelled: () -> Boolean): Response {
+        var acquired: Response? = null
+        return try {
+            currentCoroutineContext().ensureActive()
+            if (isCancelled()) {
                 call.cancel()
                 throw seraError(SeraErrorCode.CANCELLED)
             }
@@ -517,24 +576,32 @@ class OkHttpFetcher(
                             }
 
                             override fun onResponse(call: Call, response: Response) {
+                                if (!cont.isActive) {
+                                    response.close()
+                                    return
+                                }
                                 cont.resume(response) { _, res, _ ->
                                     res.close()
                                 }
                             }
                         })
-                    }
+                    }.also { acquired = it }
                 } finally {
                     cancelWatcher.cancel()
                 }
             }
         } catch (cancelled: CancellationException) {
+            acquired?.close()
             call.cancel()
             throw cancelled
         } catch (error: SeraException) {
+            acquired?.close()
             throw error
         } catch (error: BlockedAddressIoException) {
+            acquired?.close()
             throw seraError(SeraErrorCode.BLOCKED_ADDRESS, detail = error.message, cause = error)
         } catch (error: UnknownHostException) {
+            acquired?.close()
             throw seraError(
                 SeraErrorCode.INVALID_URL,
                 message = "We couldn't find that site.",
@@ -543,12 +610,15 @@ class OkHttpFetcher(
                 cause = error,
             )
         } catch (error: InterruptedIOException) {
+            acquired?.close()
             if (isCancelled()) throw seraError(SeraErrorCode.CANCELLED, cause = error)
             throw seraError(SeraErrorCode.TIMEOUT, cause = error)
         } catch (error: IOException) {
+            acquired?.close()
             if (isCancelled()) throw seraError(SeraErrorCode.CANCELLED, cause = error)
             throw seraError(SeraErrorCode.NETWORK_ERROR, detail = error.message, cause = error)
         }
+    }
 
     private suspend fun readBoundedText(
         response: Response,
@@ -567,7 +637,8 @@ class OkHttpFetcher(
         var total = 0L
         body.byteStream().use { stream ->
             while (true) {
-                if (isCancelled() || !currentCoroutineContext().isActive) throw seraError(SeraErrorCode.CANCELLED)
+                currentCoroutineContext().ensureActive()
+                if (isCancelled()) throw seraError(SeraErrorCode.CANCELLED)
                 val read = stream.read(buf)
                 if (read < 0) break
                 val nextTotal = total + read

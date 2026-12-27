@@ -79,6 +79,7 @@ class Ac2CancellableHttpTest {
                     firstChunkWritten.complete(Unit)
                 }
             }
+            override fun seek(offset: Long) {}
             override fun reset() {}
             override fun flush() {}
             override fun close() {}

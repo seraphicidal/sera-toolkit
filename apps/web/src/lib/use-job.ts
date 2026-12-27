@@ -2,13 +2,16 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ErrorCode, Job, JobEvent } from '@sera/contracts/types';
+import { createTimeoutSignal } from './abort';
 import { ApiError, getJob } from './api';
 import { isRunning } from './format';
 
 const STREAM_GRACE_MS = 6_000;
 const POLL_INTERVAL_MS = 1_500;
 const MAX_POLL_INTERVAL_MS = 8_000;
+const POLL_TIMEOUT_MS = 10_000;
 const MAX_CONSECUTIVE_POLL_ERRORS = 12;
+const MAX_STREAM_RECONNECTS = 2;
 
 export interface UseJobResult {
   readonly job: Job | undefined;
@@ -18,7 +21,23 @@ export interface UseJobResult {
 
 export function mergeJobUpdate(previous: Job | undefined, next: Job): Job {
   if (!previous) return next;
+  if (!isRunning(previous.state)) return previous;
   if (!isRunning(next.state)) return next;
+
+  const prevUpdated = Date.parse(previous.updatedAt);
+  const nextUpdated = Date.parse(next.updatedAt);
+  if (Number.isFinite(prevUpdated) && Number.isFinite(nextUpdated) && nextUpdated < prevUpdated) {
+    return previous;
+  }
+
+  if (
+    previous.progress.currentFile !== undefined &&
+    next.progress.currentFile !== undefined &&
+    next.progress.currentFile < previous.progress.currentFile
+  ) {
+    return previous;
+  }
+
   if (
     previous.state !== next.state ||
     previous.progress.currentFile !== next.progress.currentFile
@@ -79,6 +98,7 @@ export function useJob(jobId: string | undefined, initial?: Job): UseJobResult {
     let pollTimer: ReturnType<typeof setTimeout> | undefined;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
     let sawStreamEvent = false;
+    let streamReconnects = 0;
     let consecutiveErrors = 0;
     const controller = new AbortController();
 
@@ -152,7 +172,8 @@ export function useJob(jobId: string | undefined, initial?: Job): UseJobResult {
         waitingVisibility = true;
         return;
       }
-      void getJob(jobId, controller.signal)
+      const timeout = createTimeoutSignal(controller.signal, POLL_TIMEOUT_MS);
+      void getJob(jobId, timeout.signal)
         .then((next) => {
           if (stopped || jobId !== activeId.current) return;
           consecutiveErrors = 0;
@@ -184,6 +205,9 @@ export function useJob(jobId: string | undefined, initial?: Job): UseJobResult {
           }
           pollDelayMs = Math.min(pollDelayMs * 2, MAX_POLL_INTERVAL_MS);
           schedulePoll(pollDelayMs);
+        })
+        .finally(() => {
+          timeout.cleanup();
         });
     };
 
@@ -205,6 +229,7 @@ export function useJob(jobId: string | undefined, initial?: Job): UseJobResult {
       const onMessage = (raw: MessageEvent<string>): void => {
         if (typeof raw.data !== 'string') return;
         sawStreamEvent = true;
+        streamReconnects = 0;
         consecutiveErrors = 0;
         setReconnecting(false);
         let event: Partial<JobEvent>;
@@ -224,8 +249,24 @@ export function useJob(jobId: string | undefined, initial?: Job): UseJobResult {
       for (const type of ['state', 'progress', 'done', 'error'] as const) {
         source.addEventListener(type, onMessage as EventListener);
       }
-      source.onerror = () => {
-        startPolling();
+      source.onopen = () => {
+        if (stopped || polling) return;
+        streamReconnects = 0;
+        setReconnecting(false);
+      };
+      source.onerror = (ev: Event) => {
+        if (stopped || polling) return;
+        if ('data' in ev && typeof ev.data === 'string') return;
+        if (typeof EventSource !== 'undefined' && source?.readyState === EventSource.CLOSED) {
+          startPolling();
+          return;
+        }
+        streamReconnects += 1;
+        if (streamReconnects > MAX_STREAM_RECONNECTS) {
+          startPolling();
+          return;
+        }
+        setReconnecting(true);
       };
 
       graceTimer = setTimeout(() => {

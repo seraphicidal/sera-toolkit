@@ -62,6 +62,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -546,7 +547,7 @@ fun CollectionItemPicker(
 ) {
     if (info.items.size <= 1) return
     val palette = LocalSeraPalette.current
-    var filterQuery by remember(info.id) { mutableStateOf("") }
+    var filterQuery by rememberSaveable(info.id) { mutableStateOf("") }
     val showFilter = info.items.size > 6
     val visibleItems = remember(info.items, filterQuery, showFilter) {
         if (showFilter) SelectionLogic.filterMediaItems(info.items, filterQuery) else info.items
@@ -867,7 +868,7 @@ fun SubtitleOptionsSection(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalSeraPalette.current
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
     val selectedTrack = choices.tracks.firstOrNull { SelectionLogic.trackValue(it) == selectedTrackValue }
     val displayLabel = if (disabledByTrim || selectedTrack == null) {
         stringResource(R.string.picker_subtitles_none)

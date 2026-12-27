@@ -109,6 +109,8 @@
     <string name="downloads_file_progress">File %1$d of %2$d</string>
     <string name="downloads_files_saved">%1$d files</string>
     <string name="download_failed_title">Download failed</string>
+    <string name="downloads_open_file_failed">Could not open file. It may have been moved or no app can handle it.</string>
+    <string name="downloads_share_file_failed">Could not share file. It may have been moved or no app is available.</string>
 
     <string name="settings_server_section">Server</string>
     <string name="settings_server_url_label">Server URL</string>

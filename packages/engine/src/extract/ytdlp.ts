@@ -209,7 +209,7 @@ export async function dumpInfo(
     });
   }
   assertNotDrmProtected(parsed);
-  if (result.stdout.length <= 1024 * 1024) {
+  if (!options.flatPlaylist && result.stdout.length <= 1024 * 1024) {
     return { ...parsed, _rawJson: result.stdout };
   }
   return parsed;

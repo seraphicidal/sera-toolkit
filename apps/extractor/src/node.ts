@@ -545,6 +545,7 @@ export class ExtractionNode {
       ...(subtitles ? { subtitles } : {}),
       resolvedMedia: media,
       ...(cached?.rawInfoJson ? { rawInfoJson: cached.rawInfoJson } : {}),
+      ...(cached?.rawInfoJson && cached.rawInfoUrl ? { rawInfoUrl: cached.rawInfoUrl } : {}),
       resolvedAt: cached?.resolvedAt ?? Date.now(),
     };
 
@@ -740,7 +741,8 @@ export class ExtractionNode {
           `bytes ${String(offset)}-${String(totalSize - 1)}/${String(totalSize)}`;
       }
 
-      const timeoutSignal = AbortSignal.timeout(UPLOAD_TIMEOUT_MS);
+      const uploadTimeoutMs = Math.max(UPLOAD_TIMEOUT_MS, this.config.jobTimeoutSeconds * 1000);
+      const timeoutSignal = AbortSignal.timeout(uploadTimeoutMs);
       const combinedSignal = AbortSignal.any([abort.signal, timeoutSignal]);
       try {
         const response = await fetch(

@@ -16,8 +16,10 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
+import java.net.UnknownServiceException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import javax.net.ssl.SSLException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToInt
@@ -25,6 +27,8 @@ import kotlin.math.roundToInt
 class DownloadExpiredException(message: String) : IOException(message)
 
 class DownloadHttpException(val statusCode: Int, message: String) : IOException(message)
+
+class DiskWriteException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 data class TransferProgress(
     val percent: Int,
@@ -36,6 +40,7 @@ data class TransferProgress(
 
 interface ResumableByteSink : AutoCloseable {
     fun write(buffer: ByteArray, length: Int)
+    fun seek(offset: Long)
     fun reset()
     fun flush()
 }
@@ -46,6 +51,11 @@ class FileChannelSink(private val channel: FileChannel) : ResumableByteSink {
         while (byteBuffer.hasRemaining()) {
             channel.write(byteBuffer)
         }
+    }
+
+    override fun seek(offset: Long) {
+        channel.position(offset)
+        channel.truncate(offset)
     }
 
     override fun reset() {
@@ -67,7 +77,8 @@ class ResumableDownloader(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val sleeper: suspend (Long) -> Unit = { delay(it) },
     private val maxResumeAttempts: Int = DEFAULT_MAX_RESUME_ATTEMPTS,
-    private val nowMillis: () -> Long = { System.currentTimeMillis() },
+    private val maxTotalResumes: Int = DEFAULT_MAX_TOTAL_RESUMES,
+    private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     suspend fun downloadToSink(
         url: String,
@@ -78,10 +89,14 @@ class ResumableDownloader(
         var bytesWritten = 0L
         var knownTotalBytes = expectedSizeBytes?.takeIf { it > 0L } ?: -1L
         var ifRangeValidator: String? = null
-        var resumeAttempts = 0
+        var consecutiveStallAttempts = 0
+        var totalResumes = 0
 
         while (true) {
             currentCoroutineContext().ensureActive()
+            val bytesBeforeAttempt = bytesWritten
+            var retryDelayOverrideMs: Long? = null
+            var lastRetryableStatus: Int? = null
             val requestBuilder = Request.Builder()
                 .url(url)
                 .header("Accept-Encoding", "identity")
@@ -101,16 +116,31 @@ class ResumableDownloader(
                     response.use { res ->
                         when (res.code) {
                             404, 410 -> throw DownloadExpiredException("Download expired on server.")
+                            429, 502, 503, 504 -> {
+                                lastRetryableStatus = res.code
+                                val retryAfterSeconds = SeraApiClient.parseRetryAfterSeconds(res.header("Retry-After"))
+                                retryDelayOverrideMs = retryAfterSeconds?.times(1_000L)?.coerceIn(0L, MAX_RETRY_AFTER_MS)
+                                false
+                            }
                             416 -> {
                                 val rangeTotal = parseTotalFromUnsatisfiableRange(res.header("Content-Range"))
-                                if (rangeTotal != null && bytesWritten >= rangeTotal) {
-                                    knownTotalBytes = rangeTotal
-                                    true
-                                } else if (knownTotalBytes > 0L && bytesWritten >= knownTotalBytes) {
+                                if (rangeTotal != null) {
+                                    if (bytesWritten == rangeTotal) {
+                                        knownTotalBytes = rangeTotal
+                                        true
+                                    } else {
+                                        resetSink(sink)
+                                        bytesWritten = 0L
+                                        knownTotalBytes = rangeTotal.takeIf { it > 0L } ?: -1L
+                                        ifRangeValidator = null
+                                        false
+                                    }
+                                } else if (knownTotalBytes > 0L && bytesWritten == knownTotalBytes) {
                                     true
                                 } else {
-                                    sink.reset()
+                                    resetSink(sink)
                                     bytesWritten = 0L
+                                    knownTotalBytes = -1L
                                     ifRangeValidator = null
                                     false
                                 }
@@ -118,8 +148,9 @@ class ResumableDownloader(
                             206 -> {
                                 val rangeInfo = parseContentRange(res.header("Content-Range"))
                                 if (rangeInfo == null || rangeInfo.start != bytesWritten) {
-                                    sink.reset()
+                                    resetSink(sink)
                                     bytesWritten = 0L
+                                    knownTotalBytes = -1L
                                     ifRangeValidator = null
                                     false
                                 } else {
@@ -142,6 +173,7 @@ class ResumableDownloader(
                                         body = body,
                                         sink = sink,
                                         startOffset = bytesWritten,
+                                        seekBeforeWrite = true,
                                         totalBytes = expectedEnd,
                                         onBytesWritten = { bytesWritten = it },
                                         onProgress = onProgress,
@@ -151,8 +183,9 @@ class ResumableDownloader(
                             }
                             200 -> {
                                 if (bytesWritten > 0L) {
-                                    sink.reset()
+                                    resetSink(sink)
                                     bytesWritten = 0L
+                                    knownTotalBytes = -1L
                                 }
                                 ifRangeValidator = extractValidator(res)
                                 val body = res.body ?: throw IOException("Empty response body.")
@@ -164,6 +197,7 @@ class ResumableDownloader(
                                     body = body,
                                     sink = sink,
                                     startOffset = 0L,
+                                    seekBeforeWrite = false,
                                     totalBytes = knownTotalBytes,
                                     onBytesWritten = { bytesWritten = it },
                                     onProgress = onProgress,
@@ -179,7 +213,13 @@ class ResumableDownloader(
                 }
 
                 if (completed) {
-                    withContext(ioDispatcher) { sink.flush() }
+                    withContext(ioDispatcher) {
+                        try {
+                            sink.flush()
+                        } catch (e: IOException) {
+                            throw DiskWriteException("Failed to flush downloaded file to storage.", e)
+                        }
+                    }
                     val finalTotal = if (knownTotalBytes > 0L) knownTotalBytes else bytesWritten
                     onProgress(
                         TransferProgress(
@@ -191,27 +231,59 @@ class ResumableDownloader(
                     return bytesWritten
                 }
 
-                if (resumeAttempts >= maxResumeAttempts) {
+                val madeProgress = bytesWritten > bytesBeforeAttempt
+                if (madeProgress) {
+                    consecutiveStallAttempts = 0
+                }
+                if ((!madeProgress && consecutiveStallAttempts >= maxResumeAttempts) || totalResumes >= maxTotalResumes) {
+                    val status = lastRetryableStatus
+                    if (status != null) {
+                        throw DownloadHttpException(status, "Download failed (HTTP $status).")
+                    }
                     throw IOException("Download interrupted before completion.")
                 }
-                resumeAttempts += 1
-                sleeper(backoffMillis(resumeAttempts))
+                if (!madeProgress) {
+                    consecutiveStallAttempts += 1
+                }
+                totalResumes += 1
+                sleeper(retryDelayOverrideMs ?: backoffMillis(consecutiveStallAttempts.coerceAtLeast(1)))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: DownloadExpiredException) {
                 throw e
             } catch (e: DownloadHttpException) {
                 throw e
+            } catch (e: DiskWriteException) {
+                throw e
+            } catch (e: SSLException) {
+                throw e
+            } catch (e: UnknownServiceException) {
+                throw e
             } catch (e: IOException) {
                 if (!currentCoroutineContext().isActive) {
                     throw CancellationException("Download cancelled", e)
                 }
-                if (resumeAttempts >= maxResumeAttempts) {
+                val madeProgress = bytesWritten > bytesBeforeAttempt
+                if (madeProgress) {
+                    consecutiveStallAttempts = 0
+                }
+                if ((!madeProgress && consecutiveStallAttempts >= maxResumeAttempts) || totalResumes >= maxTotalResumes) {
                     throw e
                 }
-                resumeAttempts += 1
-                sleeper(backoffMillis(resumeAttempts))
+                if (!madeProgress) {
+                    consecutiveStallAttempts += 1
+                }
+                totalResumes += 1
+                sleeper(backoffMillis(consecutiveStallAttempts.coerceAtLeast(1)))
             }
+        }
+    }
+
+    private suspend fun resetSink(sink: ResumableByteSink) = withContext(ioDispatcher) {
+        try {
+            sink.reset()
+        } catch (e: IOException) {
+            throw DiskWriteException("Failed to reset destination file.", e)
         }
     }
 
@@ -219,13 +291,22 @@ class ResumableDownloader(
         body: okhttp3.ResponseBody,
         sink: ResumableByteSink,
         startOffset: Long,
+        seekBeforeWrite: Boolean,
         totalBytes: Long,
         onBytesWritten: (Long) -> Unit,
         onProgress: suspend (TransferProgress) -> Unit,
     ): Long = withContext(ioDispatcher) {
+        if (seekBeforeWrite) {
+            try {
+                sink.seek(startOffset)
+            } catch (e: IOException) {
+                throw DiskWriteException("Failed to seek destination file.", e)
+            }
+        }
         var bytesWritten = startOffset
-        var lastNotifyAt = 0L
         val sessionStartAt = nowMillis()
+        var lastNotifyAt = sessionStartAt
+        var hasNotified = false
         var sessionBytes = 0L
 
         val input = body.byteStream()
@@ -235,13 +316,18 @@ class ResumableDownloader(
                 currentCoroutineContext().ensureActive()
                 val read = input.read(buffer)
                 if (read == -1) break
-                sink.write(buffer, read)
+                try {
+                    sink.write(buffer, read)
+                } catch (e: IOException) {
+                    throw DiskWriteException("Failed to write downloaded data to storage.", e)
+                }
                 bytesWritten += read
                 onBytesWritten(bytesWritten)
                 sessionBytes += read
 
                 val now = nowMillis()
-                if (now - lastNotifyAt >= PROGRESS_THROTTLE_MS || (totalBytes > 0L && bytesWritten >= totalBytes)) {
+                if (!hasNotified || now - lastNotifyAt >= PROGRESS_THROTTLE_MS || (totalBytes > 0L && bytesWritten >= totalBytes)) {
+                    hasNotified = true
                     lastNotifyAt = now
                     val elapsedSec = ((now - sessionStartAt).coerceAtLeast(1L)) / 1000.0
                     val speed = if (elapsedSec >= 0.25 && sessionBytes > 0L) {
@@ -285,8 +371,10 @@ class ResumableDownloader(
     )
 
     private fun extractValidator(response: Response): String? {
-        return response.header("ETag")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: response.header("Last-Modified")?.trim()?.takeIf { it.isNotEmpty() }
+        val strongEtag = response.header("ETag")?.trim()?.takeIf {
+            it.isNotEmpty() && !it.startsWith("W/", ignoreCase = true)
+        }
+        return strongEtag ?: response.header("Last-Modified")?.trim()?.takeIf { it.isNotEmpty() }
     }
 
     private fun parseContentRange(header: String?): ContentRangeInfo? {
@@ -295,7 +383,9 @@ class ResumableDownloader(
         val start = match.groupValues[1].toLongOrNull() ?: return null
         val end = match.groupValues[2].toLongOrNull() ?: return null
         val totalRaw = match.groupValues[3]
-        val total = if (totalRaw == "*") null else totalRaw.toLongOrNull()
+        val total = if (totalRaw == "*") null else (totalRaw.toLongOrNull() ?: return null)
+        if (end < start) return null
+        if (total != null && end >= total) return null
         return ContentRangeInfo(start, end, total)
     }
 
@@ -313,6 +403,8 @@ class ResumableDownloader(
         private const val BUFFER_SIZE = 64 * 1024
         private const val PROGRESS_THROTTLE_MS = 200L
         private const val DEFAULT_MAX_RESUME_ATTEMPTS = 5
+        private const val DEFAULT_MAX_TOTAL_RESUMES = 40
+        private const val MAX_RETRY_AFTER_MS = 60_000L
         private val CONTENT_RANGE_PATTERN = Regex("^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)$", RegexOption.IGNORE_CASE)
         private val UNSATISFIABLE_RANGE_PATTERN = Regex("^bytes\\s+\\*/(\\d+)$", RegexOption.IGNORE_CASE)
     }

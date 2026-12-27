@@ -8,6 +8,7 @@ import {
   estimateSize,
   fitsInMov,
   fitsInMp4,
+  fitsInWebm,
   nativeContainer,
   splitFormats,
   toUsableFormats,
@@ -426,6 +427,24 @@ describe('fitsInMov', () => {
   });
 });
 
+describe('fitsInWebm', () => {
+  it('accepts VP8, VP9, and AV1 paired with Opus, Vorbis, or no audio', () => {
+    expect(fitsInWebm('vp09.00.40.08', 'opus')).toBe(true);
+    expect(fitsInWebm('vp8', 'vorbis')).toBe(true);
+    expect(fitsInWebm('av01.0.08M.08', 'opus')).toBe(true);
+    expect(fitsInWebm('vp9', 'none')).toBe(true);
+    expect(fitsInWebm('none', 'opus')).toBe(true);
+  });
+
+  it('rejects H.264, HEVC, and AAC codecs that cannot mux into WebM', () => {
+    expect(fitsInWebm('avc1.640028', 'opus')).toBe(false);
+    expect(fitsInWebm('h264', 'vorbis')).toBe(false);
+    expect(fitsInWebm('hvc1.1.6.L120', 'opus')).toBe(false);
+    expect(fitsInWebm('vp09.00.40.08', 'mp4a.40.2')).toBe(false);
+    expect(fitsInWebm(undefined, 'opus')).toBe(false);
+  });
+});
+
 describe('estimateSize', () => {
   it('uses a reported size when there is one', () => {
     const [format] = toUsableFormats([
@@ -478,5 +497,63 @@ describe('buildVideoPlans', () => {
     const plans = buildVideoPlans(formats, 30, {});
     expect(plans).toHaveLength(1);
     expect(plans[0]).toMatchObject({ kind: 'video', container: 'mp4', recommended: true });
+  });
+
+  it('chooses mkv when H.264 video must merge with Opus audio and webm for VP9 with Opus', () => {
+    const h264Opus = toUsableFormats([
+      {
+        format_id: '137',
+        ext: 'mp4',
+        protocol: 'https',
+        vcodec: 'avc1.640028',
+        acodec: 'none',
+        width: 1920,
+        height: 1080,
+        tbr: 4000,
+      },
+      {
+        format_id: '251',
+        ext: 'webm',
+        protocol: 'https',
+        vcodec: 'none',
+        acodec: 'opus',
+        abr: 141,
+      },
+    ]);
+    const mkvPlans = buildVideoPlans(h264Opus, 60, {});
+    expect(mkvPlans).toHaveLength(1);
+    expect(mkvPlans[0]).toMatchObject({
+      kind: 'video',
+      container: 'mkv',
+      fetch: { via: 'ytdlp', selector: '137+251', merge: 'mkv' },
+    });
+
+    const vp9Opus = toUsableFormats([
+      {
+        format_id: '248',
+        ext: 'webm',
+        protocol: 'https',
+        vcodec: 'vp09.00.40.08',
+        acodec: 'none',
+        width: 1920,
+        height: 1080,
+        tbr: 3000,
+      },
+      {
+        format_id: '251',
+        ext: 'webm',
+        protocol: 'https',
+        vcodec: 'none',
+        acodec: 'opus',
+        abr: 141,
+      },
+    ]);
+    const webmPlans = buildVideoPlans(vp9Opus, 60, {});
+    expect(webmPlans).toHaveLength(1);
+    expect(webmPlans[0]).toMatchObject({
+      kind: 'video',
+      container: 'webm',
+      fetch: { via: 'ytdlp', selector: '248+251', merge: 'webm' },
+    });
   });
 });

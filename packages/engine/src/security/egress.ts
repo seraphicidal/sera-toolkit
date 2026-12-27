@@ -262,9 +262,16 @@ export class EgressGuard {
           else refuse(client, 502, 'Bad Gateway');
         });
         client.once('close', onClientClose);
-        upstream.once('close', () => {
+        upstream.once('close', (hadError: boolean) => {
           cleanupClientClose();
-          if (handedOff || index + 1 >= addresses.length) client.destroy();
+          if (established) {
+            if (hadError) client.destroy();
+            else if (!client.destroyed) client.end();
+          } else if (handedOff || index + 1 >= addresses.length) {
+            if (!client.writableEnded) {
+              refuse(client, 502, 'Bad Gateway');
+            }
+          }
         });
       };
       connectNext(0);
@@ -304,7 +311,14 @@ export class EgressGuard {
       established ? client.destroy() : refuse(client, 502, 'Bad Gateway'),
     );
     client.once('close', () => upstream.destroy());
-    upstream.once('close', () => client.destroy());
+    upstream.once('close', (hadError: boolean) => {
+      if (established) {
+        if (hadError) client.destroy();
+        else if (!client.destroyed) client.end();
+      } else {
+        refuse(client, 502, 'Bad Gateway');
+      }
+    });
 
     const pinnedAddress = addresses.find((a) => a.family === 4) ?? addresses[0]!;
     const connectEvent = proxyUrl.protocol === 'https:' ? 'secureConnect' : 'connect';
@@ -516,7 +530,7 @@ function forwardable(headers: IncomingHttpHeaders): Record<string, string | stri
 }
 
 function refuse(client: Duplex, status: number, reason: string): void {
-  if (client.destroyed) return;
+  if (client.destroyed || client.writableEnded) return;
   client.end(
     `HTTP/1.1 ${String(status)} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
   );

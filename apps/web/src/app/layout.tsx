@@ -4,7 +4,8 @@ import Link from 'next/link';
 import { SERA_VERSION } from '@sera/contracts/types';
 import { HeaderHomeLink } from '@/components/header-home-link';
 import { HealthIndicator } from '@/components/health-indicator';
-import { ThemeToggle, themeScript } from '@/components/theme-toggle';
+import { ThemeToggle } from '@/components/theme-toggle';
+import { themeScript } from '@/lib/theme-script';
 import '@/styles/globals.css';
 
 export const metadata: Metadata = {

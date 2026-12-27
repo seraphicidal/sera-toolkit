@@ -12,6 +12,7 @@ import {
   estimateSize,
   fitsInMov,
   fitsInMp4,
+  fitsInWebm,
   IMAGE_EXTENSIONS,
   nativeContainer,
   normalizeContainer,
@@ -130,7 +131,9 @@ export function buildVideoPlans(
     const container: ContainerFormat = audio
       ? fitsInMp4(video.vcodec, audio.acodec)
         ? 'mp4'
-        : 'webm'
+        : fitsInWebm(video.vcodec, audio.acodec)
+          ? 'webm'
+          : 'mkv'
       : nativeContainer(video.vcodec);
 
     const plan = makeVideoPlan({

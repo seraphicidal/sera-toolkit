@@ -36,6 +36,7 @@ export function LegalReportForm({ authoritiesEmail, legalEmail }: LegalReportFor
   const [error, setError] = useState<string | undefined>(undefined);
   const [receipt, setReceipt] = useState<LegalReportResponse | undefined>(undefined);
   const abortRef = useRef<AbortController | undefined>(undefined);
+  const submittingRef = useRef(false);
 
   useEffect(() => {
     return () => {
@@ -48,6 +49,8 @@ export function LegalReportForm({ authoritiesEmail, legalEmail }: LegalReportFor
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (busy) return;
+    if (submittingRef.current) return;
     setError(undefined);
 
     const trimmedUrl = targetUrl.trim();
@@ -81,6 +84,7 @@ export function LegalReportForm({ authoritiesEmail, legalEmail }: LegalReportFor
     const controller = new AbortController();
     abortRef.current = controller;
     const timeout = createTimeoutSignal(controller.signal, REQUEST_TIMEOUT_MS);
+    submittingRef.current = true;
     setBusy(true);
     try {
       const response = await fetch('/api/legal/report', {
@@ -115,9 +119,14 @@ export function LegalReportForm({ authoritiesEmail, legalEmail }: LegalReportFor
       setReceipt(data);
     } catch {
       if (controller.signal.aborted) return;
-      setError('A network error occurred while submitting the report. Please try again.');
+      if (timeout.signal.aborted && !controller.signal.aborted) {
+        setError('The request timed out while submitting the report. Please try again.');
+      } else {
+        setError('A network error occurred while submitting the report. Please try again.');
+      }
     } finally {
       timeout.cleanup();
+      submittingRef.current = false;
       if (!controller.signal.aborted) setBusy(false);
     }
   };

@@ -20,6 +20,7 @@ import {
   type ManifestInspection,
   type ManifestVariant,
 } from '../extract/manifests.js';
+import { fitsInMp4, fitsInWebm } from '../normalize/formats.js';
 import { ensureRecommendations } from '../normalize/plans.js';
 import { isAllowed, parseRobots, type RobotsRules } from '../security/robots.js';
 import {
@@ -793,8 +794,13 @@ export async function buildManifestItem(
       const vLabel = codecLabel(variant.videoCodec);
       const aCodec = variant.audioCodec ?? firstAudioCodec;
       const aLabel = codecLabel(aCodec);
+      const container: ContainerFormat = fitsInMp4(variant.videoCodec, aCodec)
+        ? 'mp4'
+        : fitsInWebm(variant.videoCodec, aCodec)
+          ? 'webm'
+          : 'mkv';
       const detail = [
-        'MP4',
+        container.toUpperCase(),
         vLabel && aLabel ? `${vLabel} + ${aLabel}` : (vLabel ?? aLabel),
         variant.fps && variant.fps >= 50 ? `${Math.round(variant.fps)} fps` : undefined,
         estimatedBytes ? `~${formatBytes(estimatedBytes)}` : streamTag,
@@ -804,7 +810,7 @@ export async function buildManifestItem(
 
       plans.push({
         kind: 'video',
-        container: 'mp4',
+        container,
         label,
         detail,
         ...(variant.width ? { width: variant.width } : {}),
@@ -820,7 +826,7 @@ export async function buildManifestItem(
         fetch: {
           via: 'ytdlp',
           selector,
-          merge: 'mp4',
+          merge: container,
           target: targetUrl,
           useExtractors: 'default',
           ...(safeHeaders ? { headers: safeHeaders } : {}),
@@ -866,7 +872,7 @@ export async function buildManifestItem(
     ...(duration !== undefined ? { duration } : {}),
     ...(inspection.isLive ? { isLive: true } : {}),
     ...(subtitles.length ? { subtitles } : {}),
-    container: audioOnly ? 'mp3' : 'mp4',
+    container: audioOnly ? 'mp3' : (plans[0]?.container ?? 'mp4'),
     plans: ensureRecommendations(plans),
   };
 

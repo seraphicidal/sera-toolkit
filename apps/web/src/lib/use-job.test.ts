@@ -71,4 +71,44 @@ describe('mergeJobUpdate', () => {
     const failed = makeJob({ state: 'failed', progress: { percent: 0 } });
     expect(mergeJobUpdate(prev, failed)).toEqual(failed);
   });
+
+  it('keeps terminal states sticky when subsequent updates arrive', () => {
+    const ready = makeJob({ state: 'ready', progress: { percent: 100 } });
+    const staleRunning = makeJob({
+      state: 'downloading',
+      progress: { percent: 90 },
+      updatedAt: '2026-10-04T10:00:10.000Z',
+    });
+    const lateFailed = makeJob({
+      state: 'failed',
+      progress: { percent: 0 },
+      updatedAt: '2026-10-04T10:00:12.000Z',
+    });
+    expect(mergeJobUpdate(ready, staleRunning)).toBe(ready);
+    expect(mergeJobUpdate(ready, lateFailed)).toBe(ready);
+  });
+
+  it('ignores stale running updates with an earlier updatedAt timestamp', () => {
+    const prev = makeJob({
+      progress: { percent: 60 },
+      updatedAt: '2026-10-04T10:00:10.000Z',
+    });
+    const stale = makeJob({
+      progress: { percent: 75 },
+      updatedAt: '2026-10-04T10:00:05.000Z',
+    });
+    expect(mergeJobUpdate(prev, stale)).toBe(prev);
+  });
+
+  it('ignores running updates whose currentFile index moves backwards', () => {
+    const prev = makeJob({
+      progress: { percent: 20, currentFile: 2, totalFiles: 3 },
+      updatedAt: '2026-10-04T10:00:10.000Z',
+    });
+    const regressed = makeJob({
+      progress: { percent: 95, currentFile: 1, totalFiles: 3 },
+      updatedAt: '2026-10-04T10:00:11.000Z',
+    });
+    expect(mergeJobUpdate(prev, regressed)).toBe(prev);
+  });
 });

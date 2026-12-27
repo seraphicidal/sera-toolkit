@@ -147,6 +147,7 @@ internal data class EditableSettingsSnapshot(
 fun SettingsScreen(
     settings: NodeSettings,
     connectionTestState: ConnectionTestUiState,
+    secretStorageState: SecretStorageRePairState = SecretStorageRePairState(),
     onTestConnection: (apiBaseUrl: String, nodeToken: String, nodeId: String) -> Unit,
     onResetConnectionTest: () -> Unit,
     onThemeChange: (ThemePreference) -> Unit,
@@ -310,10 +311,12 @@ fun SettingsScreen(
     }
     val nodeTokenError = remember(nodeToken) {
         val trimmed = nodeToken.trim()
-        if (trimmed.any { it.isWhitespace() || it.isISOControl() }) {
-            "Token cannot contain spaces or line breaks"
-        } else {
-            null
+        when {
+            trimmed.any { it.isWhitespace() || it.isISOControl() } ->
+                "Token cannot contain spaces or line breaks"
+            trimmed.any { it.code !in 0x21..0x7E } ->
+                "Token must contain only printable ASCII characters"
+            else -> null
         }
     }
     val nodeIdError = remember(nodeId) {
@@ -321,9 +324,12 @@ fun SettingsScreen(
     }
     val potProviderUrlError = remember(youtubePotProviderUrl) {
         val trimmed = youtubePotProviderUrl.trim()
+        val normalized = NodeSettings.normalizePotProviderUrl(trimmed)
         when {
             trimmed.isEmpty() -> null
             trimmed.any { it.isWhitespace() || it.isISOControl() } -> "PO Token URL cannot contain spaces"
+            trimmed.contains(';') -> "PO Token URL cannot contain semicolons"
+            normalized.length > 160 -> "PO Token URL must be 160 characters or fewer"
             !isValidHttpUrl(trimmed) -> "Enter a valid http:// or https:// URL"
             else -> null
         }
@@ -387,6 +393,11 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            val degradedSecretStorage = secretStorageState.storageState as? SecretStorageState.Degraded
+            if (degradedSecretStorage != null) {
+                InlineWarningCallout(degradedSecretStorage.message)
+            }
+
             OutlinedButton(
                 onClick = { showImportDialog = true },
                 modifier = Modifier

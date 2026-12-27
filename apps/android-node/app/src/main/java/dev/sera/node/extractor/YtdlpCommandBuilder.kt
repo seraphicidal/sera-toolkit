@@ -56,6 +56,8 @@ private val ALLOWED_VALUE_EXTRA_FLAGS: Map<String, (String) -> Boolean> = mapOf(
     "--extractor-retries" to { v -> Regex("^\\d{1,2}$").matches(v) },
     "--socket-timeout" to { v -> Regex("^\\d{1,3}$").matches(v) },
     "--concurrent-fragments" to { v -> Regex("^(?:[1-9]|1[0-6])$").matches(v) },
+    "-N" to { v -> Regex("^(?:[1-9]|1[0-6])$").matches(v) },
+    "--buffer-size" to { v -> Regex("^\\d{1,6}[KMG]?$", RegexOption.IGNORE_CASE).matches(v) },
     "--throttled-rate" to { v -> Regex("^\\d{1,6}[KMG]?$").matches(v) },
     "--geo-bypass-country" to { v -> Regex("^[A-Z]{2}$", RegexOption.IGNORE_CASE).matches(v) },
     "--compat-options" to { v -> Regex("^[a-z0-9_,-]{1,64}$", RegexOption.IGNORE_CASE).matches(v) },
@@ -171,6 +173,14 @@ object YtdlpCommandBuilder {
             args.remove("--no-playlist")
             args.addAll(listOf("--yes-playlist", "--playlist-items", options.playlistItem.toString()))
         }
+        val safeExtra = filterSafeExtraArgs(options.extraArgs)
+        val hasConcurrentFragmentsOverride = safeExtra.any {
+            val flag = it.substringBefore('=')
+            flag == "--concurrent-fragments" || flag == "-N"
+        }
+        val hasBufferSizeOverride = safeExtra.any {
+            it.substringBefore('=') == "--buffer-size"
+        }
         args.addAll(
             listOf(
                 "--newline",
@@ -179,10 +189,16 @@ object YtdlpCommandBuilder {
                 YTDLP_DOWNLOAD_TEMPLATE,
                 "--progress-template",
                 YTDLP_POSTPROCESS_TEMPLATE,
-                "--concurrent-fragments",
-                "4",
-                "--buffer-size",
-                "64K",
+            ),
+        )
+        if (!hasConcurrentFragmentsOverride) {
+            args.addAll(listOf("--concurrent-fragments", "4"))
+        }
+        if (!hasBufferSizeOverride) {
+            args.addAll(listOf("--buffer-size", "64K"))
+        }
+        args.addAll(
+            listOf(
                 "--paths",
                 "temp:${options.workdir.absolutePath}",
                 "--paths",
@@ -192,7 +208,7 @@ object YtdlpCommandBuilder {
                 "--format",
                 confineToHttp(options.format),
                 "--downloader-args",
-                "ffmpeg_i:-protocol_whitelist http,https,tls,tcp,httpproxy",
+                "ffmpeg_i:-protocol_whitelist http,https,tls,tcp,httpproxy,crypto",
                 "--no-overwrites",
                 "--no-post-overwrites",
             ),

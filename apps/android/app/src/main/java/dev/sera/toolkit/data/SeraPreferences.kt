@@ -205,8 +205,20 @@ class SeraPreferences(private val context: Context) {
     suspend fun updateDownloadTasks(transform: (List<DownloadTaskRecord>) -> List<DownloadTaskRecord>) {
         context.seraDataStore.edit { prefs ->
             val current = decodeTasks(prefs[Keys.DOWNLOAD_TASKS])
-            val updated = transform(current).take(MAX_TRACKED_TASKS)
+            val updated = capDownloadTasks(transform(current))
             prefs[Keys.DOWNLOAD_TASKS] = json.encodeToString(updated)
+        }
+    }
+
+    suspend fun completeTaskWithHistory(taskId: String, entry: HistoryEntry) {
+        context.seraDataStore.edit { prefs ->
+            val currentHistory = decodeHistory(prefs[Keys.HISTORY])
+            val nextHistory = HistoryModel.addEntry(currentHistory, entry)
+            prefs[Keys.HISTORY] = json.encodeToString(nextHistory)
+
+            val currentTasks = decodeTasks(prefs[Keys.DOWNLOAD_TASKS])
+            val nextTasks = capDownloadTasks(currentTasks.filterNot { it.id == taskId })
+            prefs[Keys.DOWNLOAD_TASKS] = json.encodeToString(nextTasks)
         }
     }
 
@@ -231,6 +243,28 @@ class SeraPreferences(private val context: Context) {
     }
 
     companion object {
-        private const val MAX_TRACKED_TASKS = 100
+        internal const val MAX_TRACKED_TASKS = 100
+
+        internal fun capDownloadTasks(
+            tasks: List<DownloadTaskRecord>,
+            maxTracked: Int = MAX_TRACKED_TASKS,
+        ): List<DownloadTaskRecord> {
+            if (tasks.size <= maxTracked) return tasks
+            val activeCount = tasks.count {
+                it.status == DownloadTaskStatus.RUNNING || it.status == DownloadTaskStatus.QUEUED
+            }
+            var remainingTerminalBudget = (maxTracked - activeCount).coerceAtLeast(0)
+            return tasks.filter { task ->
+                val isActive = task.status == DownloadTaskStatus.RUNNING || task.status == DownloadTaskStatus.QUEUED
+                if (isActive) {
+                    true
+                } else if (remainingTerminalBudget > 0) {
+                    remainingTerminalBudget -= 1
+                    true
+                } else {
+                    false
+                }
+            }
+        }
     }
 }

@@ -69,6 +69,47 @@ object NodeServicePolicy {
         return min(multiplied, maxMs)
     }
 
+    fun computeClaimRetryBackoffMs(
+        consecutiveErrors: Int,
+        retryAfterSeconds: Long? = null,
+        baseMs: Long = BASE_ERROR_BACKOFF_MS,
+        maxMs: Long = MAX_ERROR_BACKOFF_MS,
+    ): Long {
+        if (retryAfterSeconds != null && retryAfterSeconds > 0L) {
+            return (retryAfterSeconds * 1_000L).coerceIn(1_000L, maxMs)
+        }
+        return computeRetryBackoffMs(consecutiveErrors, baseMs, maxMs)
+    }
+
+    fun resolveResumeUploadOffset(
+        exists: Boolean,
+        sizeBytes: Long,
+        fileSize: Long,
+    ): Long = if (exists && sizeBytes in 1L..fileSize) sizeBytes else 0L
+
+    fun isIntentionalClaimCancel(
+        cancelledIntentionally: Boolean,
+        error: Throwable,
+    ): Boolean = cancelledIntentionally &&
+        error is IOException &&
+        error !is FatalAuthException &&
+        error !is ApiStatusException &&
+        error !is TaskCancelledException &&
+        error !is NonRetryableUploadException &&
+        error !is UploadOffsetMismatchException
+
+    fun isRetryableFinalizeFailure(error: Throwable): Boolean {
+        return when (error) {
+            is CancellationException -> false
+            is TaskCancelledException -> false
+            is FatalAuthException -> false
+            is NonRetryableUploadException -> false
+            is ApiStatusException -> error.statusCode >= 500 || error.statusCode == 429
+            is IOException -> true
+            else -> false
+        }
+    }
+
     fun isRetryableUploadFailure(error: Throwable): Boolean {
         return when (error) {
             is CancellationException -> false

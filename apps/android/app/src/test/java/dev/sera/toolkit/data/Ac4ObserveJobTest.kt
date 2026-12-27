@@ -14,6 +14,7 @@ import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -233,5 +234,58 @@ class Ac4ObserveJobTest {
         assertTrue(emitted.isNotEmpty())
         assertEquals(JobState.FAILED, emitted.last().state)
         assertEquals(ErrorCodes.TIMEOUT, emitted.last().error?.code)
+    }
+
+    @Test(timeout = 10_000)
+    fun observeJobApplyMonotonicUpdatesFreshSpeedEtaAndResetsAcrossPhaseAndFileTransitions() = runBlocking {
+        val ev1 = """{"id":"0123456789abcdef","state":"downloading","step":"Downloading file 1","progress":{"percent":70,"speedBytesPerSecond":5000,"etaSeconds":10,"currentFile":1,"totalFiles":2},"provider":"youtube","createdAt":"2026-12-27T00:00:00Z","updatedAt":"2026-12-27T00:00:01Z"}"""
+        val ev2 = """{"id":"0123456789abcdef","state":"downloading","step":"Downloading file 1","progress":{"percent":55,"speedBytesPerSecond":8000,"etaSeconds":6,"currentFile":1,"totalFiles":2},"provider":"youtube","createdAt":"2026-12-27T00:00:00Z","updatedAt":"2026-12-27T00:00:02Z"}"""
+        val ev3 = """{"id":"0123456789abcdef","state":"downloading","step":"Downloading file 2","progress":{"percent":15,"speedBytesPerSecond":3000,"etaSeconds":20,"currentFile":2,"totalFiles":2},"provider":"youtube","createdAt":"2026-12-27T00:00:00Z","updatedAt":"2026-12-27T00:00:03Z"}"""
+        val ev4 = """{"id":"0123456789abcdef","state":"merging","step":"Merging streams","progress":{"percent":10,"currentFile":2,"totalFiles":2},"provider":"youtube","createdAt":"2026-12-27T00:00:00Z","updatedAt":"2026-12-27T00:00:04Z"}"""
+        val ev5 = """{"id":"0123456789abcdef","state":"ready","step":"Ready","progress":{"percent":100},"provider":"youtube","createdAt":"2026-12-27T00:00:00Z","updatedAt":"2026-12-27T00:00:05Z","result":{"downloadPath":"/api/jobs/0123456789abcdef/download","filename":"sample.mp4","sizeBytes":1024,"mimeType":"video/mp4","isArchive":false,"expiresAt":"2026-12-27T00:30:00Z"}}"""
+        val ssePayload = buildString {
+            append("event: state\ndata: {\"type\":\"state\",\"job\":$ev1}\n\n")
+            append("event: progress\ndata: {\"type\":\"progress\",\"job\":$ev2}\n\n")
+            append("event: progress\ndata: {\"type\":\"progress\",\"job\":$ev3}\n\n")
+            append("event: state\ndata: {\"type\":\"state\",\"job\":$ev4}\n\n")
+            append("event: done\ndata: {\"type\":\"done\",\"job\":$ev5}\n\n")
+        }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "text/event-stream; charset=utf-8")
+                .setBody(ssePayload),
+        )
+
+        val client = SeraApiClient(sleeper = {}, streamGraceMs = 500L, pollIntervalMs = 10L)
+        val emitted = withTimeout(3_000L) {
+            client.observeJob(baseUrl, "0123456789abcdef").toList()
+        }
+
+        assertEquals(5, emitted.size)
+
+        assertEquals(JobState.DOWNLOADING, emitted[0].state)
+        assertEquals(70.0, emitted[0].progress.percent, 0.001)
+        assertEquals(5000.0, emitted[0].progress.speedBytesPerSecond!!, 0.001)
+        assertEquals(10.0, emitted[0].progress.etaSeconds!!, 0.001)
+
+        assertEquals(JobState.DOWNLOADING, emitted[1].state)
+        assertEquals(70.0, emitted[1].progress.percent, 0.001)
+        assertEquals(8000.0, emitted[1].progress.speedBytesPerSecond!!, 0.001)
+        assertEquals(6.0, emitted[1].progress.etaSeconds!!, 0.001)
+
+        assertEquals(JobState.DOWNLOADING, emitted[2].state)
+        assertEquals(2, emitted[2].progress.currentFile)
+        assertEquals(15.0, emitted[2].progress.percent, 0.001)
+        assertEquals(3000.0, emitted[2].progress.speedBytesPerSecond!!, 0.001)
+        assertEquals(20.0, emitted[2].progress.etaSeconds!!, 0.001)
+
+        assertEquals(JobState.MERGING, emitted[3].state)
+        assertEquals(10.0, emitted[3].progress.percent, 0.001)
+        assertNull(emitted[3].progress.speedBytesPerSecond)
+        assertNull(emitted[3].progress.etaSeconds)
+
+        assertEquals(JobState.READY, emitted[4].state)
+        assertEquals(100.0, emitted[4].progress.percent, 0.001)
     }
 }

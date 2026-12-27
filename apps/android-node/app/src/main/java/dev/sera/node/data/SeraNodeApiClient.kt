@@ -1,5 +1,7 @@
 package dev.sera.node.data
 
+import android.os.Build
+import dev.sera.node.extractor.runCatchingCancellable
 import dev.sera.node.model.AcceptedResponse
 import dev.sera.node.model.AndroidAppUpdateInfo
 import dev.sera.node.model.ClaimRequest
@@ -196,52 +198,49 @@ class SeraNodeApiClient(
             .build()
         val startedNs = System.nanoTime()
         return try {
-            val response = awaitCall(testClient.newCall(request))
-            withContext(Dispatchers.IO) {
-                response.use { res ->
-                    val latencyMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
-                    when (res.code) {
-                        401 -> ConnectionTestResult.AuthRejected(
-                            statusCode = 401,
-                            message = "Authentication rejected (HTTP 401). Verify your Node Token.",
-                        )
-                        403 -> ConnectionTestResult.AuthRejected(
-                            statusCode = 403,
-                            message = "Access forbidden (HTTP 403). Verify Node Token and Node ID match SERA_EXTRACTION_NODE_TOKENS.",
-                        )
-                        404 -> ConnectionTestResult.Failure(
-                            "Endpoint not found (HTTP 404). Check that Server URL points to your SERA API.",
-                        )
-                        502, 503, 504 -> ConnectionTestResult.Failure(
-                            "Server unavailable behind proxy (HTTP ${res.code}). Check that SERA API is running.",
-                        )
-                        in 200..299 -> {
-                            val cleanExpectedId = expectedNodeId?.trim()?.takeIf { it.isNotEmpty() }
-                            val serverNodeId = res.header("X-Sera-Node-Id")?.trim()?.takeIf { it.isNotEmpty() }
-                            if (
-                                cleanExpectedId != null &&
-                                serverNodeId != null &&
-                                !serverNodeId.equals("legacy", ignoreCase = true) &&
-                                serverNodeId != cleanExpectedId
-                            ) {
-                                return@use ConnectionTestResult.AuthRejected(
-                                    statusCode = 403,
-                                    message = "Node ID \"$cleanExpectedId\" does not match token identity \"$serverNodeId\".",
-                                )
-                            }
-                            val raw = res.body?.string().orEmpty()
-                            val manifest = runCatching {
-                                SeraJson.decodeFromString<NodeUpdateManifest>(raw)
-                            }.getOrNull()
-                            ConnectionTestResult.Success(
-                                latencyMs = latencyMs,
-                                message = "Connected (${latencyMs} ms)",
-                                manifestHash = manifest?.manifestHash?.takeIf { it.isNotBlank() }
-                                    ?: res.header("X-Sera-Manifest-Hash")?.trim()?.takeIf { it.isNotEmpty() },
+            executeCall(testClient.newCall(request)) { res ->
+                val latencyMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
+                when (res.code) {
+                    401 -> ConnectionTestResult.AuthRejected(
+                        statusCode = 401,
+                        message = "Authentication rejected (HTTP 401). Verify your Node Token.",
+                    )
+                    403 -> ConnectionTestResult.AuthRejected(
+                        statusCode = 403,
+                        message = "Access forbidden (HTTP 403). Verify Node Token and Node ID match SERA_EXTRACTION_NODE_TOKENS.",
+                    )
+                    404 -> ConnectionTestResult.Failure(
+                        "Endpoint not found (HTTP 404). Check that Server URL points to your SERA API.",
+                    )
+                    502, 503, 504 -> ConnectionTestResult.Failure(
+                        "Server unavailable behind proxy (HTTP ${res.code}). Check that SERA API is running.",
+                    )
+                    in 200..299 -> {
+                        val cleanExpectedId = expectedNodeId?.trim()?.takeIf { it.isNotEmpty() }
+                        val serverNodeId = res.header("X-Sera-Node-Id")?.trim()?.takeIf { it.isNotEmpty() }
+                        if (
+                            cleanExpectedId != null &&
+                            serverNodeId != null &&
+                            !serverNodeId.equals("legacy", ignoreCase = true) &&
+                            serverNodeId != cleanExpectedId
+                        ) {
+                            return@executeCall ConnectionTestResult.AuthRejected(
+                                statusCode = 403,
+                                message = "Node ID \"$cleanExpectedId\" does not match token identity \"$serverNodeId\".",
                             )
                         }
-                        else -> ConnectionTestResult.Failure("Server returned HTTP ${res.code}")
+                        val raw = res.body?.string().orEmpty()
+                        val manifest = runCatching {
+                            SeraJson.decodeFromString<NodeUpdateManifest>(raw)
+                        }.getOrNull()
+                        ConnectionTestResult.Success(
+                            latencyMs = latencyMs,
+                            message = "Connected (${latencyMs} ms)",
+                            manifestHash = manifest?.manifestHash?.takeIf { it.isNotBlank() }
+                                ?: res.header("X-Sera-Manifest-Hash")?.trim()?.takeIf { it.isNotEmpty() },
+                        )
                     }
+                    else -> ConnectionTestResult.Failure("Server returned HTTP ${res.code}")
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -269,25 +268,22 @@ class SeraNodeApiClient(
         val call = claimClient.newCall(request)
         onActiveCall(call)
         return try {
-            val response = awaitCall(call)
-            withContext(Dispatchers.IO) {
-                response.use { res ->
-                    val elapsedMs = System.currentTimeMillis() - startedAt
-                    val manifestHash = res.header("X-Sera-Manifest-Hash")?.trim()?.ifEmpty { null }
-                    when (res.code) {
-                        204 -> ClaimOutcome.NoTask(elapsedMs, manifestHash)
-                        401, 403 -> throw FatalAuthException(res.code)
-                        in 200..299 -> {
-                            val raw = res.body?.string().orEmpty()
-                            val task = SeraJson.decodeFromString<RemoteTask>(raw)
-                            ClaimOutcome.Task(task, manifestHash)
-                        }
-                        else -> throw ApiStatusException(
+            executeCall(call) { res ->
+                val elapsedMs = System.currentTimeMillis() - startedAt
+                val manifestHash = res.header("X-Sera-Manifest-Hash")?.trim()?.ifEmpty { null }
+                when (res.code) {
+                    204 -> ClaimOutcome.NoTask(elapsedMs, manifestHash)
+                    401, 403 -> throw FatalAuthException(res.code)
+                    in 200..299 -> {
+                        val raw = res.body?.string().orEmpty()
+                        val task = SeraJson.decodeFromString<RemoteTask>(raw)
+                        ClaimOutcome.Task(task, manifestHash)
+                    }
+                    else -> throw ApiStatusException(
                         statusCode = res.code,
                         bodyText = res.body?.string().orEmpty().take(500),
                         retryAfterSeconds = res.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it > 0L },
                     )
-                    }
                 }
             }
         } finally {
@@ -308,11 +304,8 @@ class SeraNodeApiClient(
             .post(body)
             .build()
 
-        runCatching {
-            val response = awaitCall(testClient.newCall(request))
-            withContext(Dispatchers.IO) {
-                response.use { }
-            }
+        runCatchingCancellable {
+            executeCall(testClient.newCall(request)) { }
         }
     }
 
@@ -331,22 +324,19 @@ class SeraNodeApiClient(
             .post(body)
             .build()
 
-        val response = awaitCall(apiClient.newCall(request))
-        return withContext(Dispatchers.IO) {
-            response.use { res ->
-                when (res.code) {
-                    401, 403 -> throw FatalAuthException(res.code)
-                    in 200..299 -> {
-                        val raw = res.body?.string().orEmpty()
-                        if (raw.isBlank()) ProgressResponse(false)
-                        else SeraJson.decodeFromString<ProgressResponse>(raw)
-                    }
-                    else -> throw ApiStatusException(
-                        statusCode = res.code,
-                        bodyText = res.body?.string().orEmpty().take(500),
-                        retryAfterSeconds = res.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it > 0L },
-                    )
+        return executeCall(apiClient.newCall(request)) { res ->
+            when (res.code) {
+                401, 403 -> throw FatalAuthException(res.code)
+                in 200..299 -> {
+                    val raw = res.body?.string().orEmpty()
+                    if (raw.isBlank()) ProgressResponse(false)
+                    else SeraJson.decodeFromString<ProgressResponse>(raw)
                 }
+                else -> throw ApiStatusException(
+                    statusCode = res.code,
+                    bodyText = res.body?.string().orEmpty().take(500),
+                    retryAfterSeconds = res.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it > 0L },
+                )
             }
         }
     }
@@ -366,26 +356,23 @@ class SeraNodeApiClient(
             .post(body)
             .build()
 
-        val response = awaitCall(apiClient.newCall(request))
-        return withContext(Dispatchers.IO) {
-            response.use { res ->
-                when (res.code) {
-                    401, 403 -> throw FatalAuthException(res.code)
-                    in 200..299 -> {
-                        val raw = res.body?.string().orEmpty()
-                        val parsed = if (raw.isBlank()) AcceptedResponse(true)
-                        else SeraJson.decodeFromString<AcceptedResponse>(raw)
-                        if (!parsed.accepted) {
-                            throw ApiStatusException(res.code, "server rejected resolved payload")
-                        }
-                        parsed
+        return executeCall(apiClient.newCall(request)) { res ->
+            when (res.code) {
+                401, 403 -> throw FatalAuthException(res.code)
+                in 200..299 -> {
+                    val raw = res.body?.string().orEmpty()
+                    val parsed = if (raw.isBlank()) AcceptedResponse(true)
+                    else SeraJson.decodeFromString<AcceptedResponse>(raw)
+                    if (!parsed.accepted) {
+                        throw ApiStatusException(res.code, "server rejected resolved payload")
                     }
-                    else -> throw ApiStatusException(
-                        statusCode = res.code,
-                        bodyText = res.body?.string().orEmpty().take(500),
-                        retryAfterSeconds = res.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it > 0L },
-                    )
+                    parsed
                 }
+                else -> throw ApiStatusException(
+                    statusCode = res.code,
+                    bodyText = res.body?.string().orEmpty().take(500),
+                    retryAfterSeconds = res.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it > 0L },
+                )
             }
         }
     }
@@ -410,18 +397,15 @@ class SeraNodeApiClient(
             .get()
             .build()
 
-        val response = awaitCall(apiClient.newCall(request))
-        return withContext(Dispatchers.IO) {
-            response.use { res ->
-                when (res.code) {
-                    401, 403 -> throw FatalAuthException(res.code)
-                    in 200..299 -> {
-                        val raw = res.body?.string().orEmpty()
-                        if (raw.isBlank()) FileUploadStatusResponse()
-                        else SeraJson.decodeFromString<FileUploadStatusResponse>(raw)
-                    }
-                    else -> throw ApiStatusException(res.code, res.body?.string().orEmpty().take(300))
+        return executeCall(apiClient.newCall(request)) { res ->
+            when (res.code) {
+                401, 403 -> throw FatalAuthException(res.code)
+                in 200..299 -> {
+                    val raw = res.body?.string().orEmpty()
+                    if (raw.isBlank()) FileUploadStatusResponse()
+                    else SeraJson.decodeFromString<FileUploadStatusResponse>(raw)
                 }
+                else -> throw ApiStatusException(res.code, res.body?.string().orEmpty().take(300))
             }
         }
     }
@@ -457,6 +441,8 @@ class SeraNodeApiClient(
 
             override fun contentLength(): Long = remainingBytes
 
+            override fun isOneShot(): Boolean = true
+
             override fun writeTo(sink: BufferedSink) {
                 FileInputStream(file).use { input ->
                     var toSkip = safeOffset
@@ -488,48 +474,45 @@ class SeraNodeApiClient(
         }
         val request = reqBuilder.post(streamingBody).build()
 
-        val response = awaitCall(uploadClient.newCall(request))
-        return withContext(Dispatchers.IO) {
-            response.use { res ->
-                when (res.code) {
-                    409 -> {
-                        val raw = res.body?.string().orEmpty()
-                        val parsed = runCatching {
-                            if (raw.isBlank()) null else SeraJson.decodeFromString<AcceptedResponse>(raw)
-                        }.getOrNull()
-                        if (parsed?.superseded == true && parsed.cancelled != true) {
-                            throw ApiStatusException(409, "upload superseded for $fileName")
-                        }
-                        throw TaskCancelledException()
+        return executeCall(uploadClient.newCall(request)) { res ->
+            when (res.code) {
+                409 -> {
+                    val raw = res.body?.string().orEmpty()
+                    val parsed = runCatching {
+                        if (raw.isBlank()) null else SeraJson.decodeFromString<AcceptedResponse>(raw)
+                    }.getOrNull()
+                    if (parsed?.superseded == true && parsed.cancelled != true) {
+                        throw ApiStatusException(409, "upload superseded for $fileName")
                     }
-                    401, 403 -> throw FatalAuthException(res.code)
-                    416 -> {
-                        val serverReceived = res.header("X-Sera-Received-Bytes")?.toLongOrNull() ?: 0L
-                        throw UploadOffsetMismatchException(serverReceived)
-                    }
-                    400, 404, 413, 415 -> throw NonRetryableUploadException(
-                        res.code,
-                        "Upload of $fileName rejected (${res.code}): ${res.body?.string().orEmpty().take(300)}",
-                    )
-                    in 200..299 -> {
-                        val raw = res.body?.string().orEmpty()
-                        val parsed = if (raw.isBlank()) AcceptedResponse(true, totalSize)
-                        else SeraJson.decodeFromString<AcceptedResponse>(raw)
-                        if (parsed.cancelled == true) throw TaskCancelledException()
-                        if (!parsed.accepted) {
-                            throw ApiStatusException(res.code, "server did not accept uploaded file $fileName")
-                        }
-                        if (parsed.complete == false) {
-                            throw UploadOffsetMismatchException(parsed.sizeBytes ?: 0L)
-                        }
-                        parsed
-                    }
-                    else -> throw ApiStatusException(
-                        statusCode = res.code,
-                        bodyText = res.body?.string().orEmpty().take(500),
-                        retryAfterSeconds = res.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it > 0L },
-                    )
+                    throw TaskCancelledException()
                 }
+                401, 403 -> throw FatalAuthException(res.code)
+                416 -> {
+                    val serverReceived = res.header("X-Sera-Received-Bytes")?.toLongOrNull() ?: 0L
+                    throw UploadOffsetMismatchException(serverReceived)
+                }
+                400, 404, 413, 415 -> throw NonRetryableUploadException(
+                    res.code,
+                    "Upload of $fileName rejected (${res.code}): ${res.body?.string().orEmpty().take(300)}",
+                )
+                in 200..299 -> {
+                    val raw = res.body?.string().orEmpty()
+                    val parsed = if (raw.isBlank()) AcceptedResponse(true, totalSize)
+                    else SeraJson.decodeFromString<AcceptedResponse>(raw)
+                    if (parsed.cancelled == true) throw TaskCancelledException()
+                    if (!parsed.accepted) {
+                        throw ApiStatusException(res.code, "server did not accept uploaded file $fileName")
+                    }
+                    if (parsed.complete == false) {
+                        throw UploadOffsetMismatchException(parsed.sizeBytes ?: 0L)
+                    }
+                    parsed
+                }
+                else -> throw ApiStatusException(
+                    statusCode = res.code,
+                    bodyText = res.body?.string().orEmpty().take(500),
+                    retryAfterSeconds = res.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it > 0L },
+                )
             }
         }
     }
@@ -548,26 +531,23 @@ class SeraNodeApiClient(
             .post(body)
             .build()
 
-        val response = awaitCall(apiClient.newCall(request))
-        return withContext(Dispatchers.IO) {
-            response.use { res ->
-                when (res.code) {
-                    401, 403 -> throw FatalAuthException(res.code)
-                    in 200..299 -> {
-                        val raw = res.body?.string().orEmpty()
-                        val parsed = if (raw.isBlank()) AcceptedResponse(true)
-                        else SeraJson.decodeFromString<AcceptedResponse>(raw)
-                        if (!parsed.accepted) {
-                            throw ApiStatusException(res.code, "server did not accept completion")
-                        }
-                        parsed
+        return executeCall(apiClient.newCall(request)) { res ->
+            when (res.code) {
+                401, 403 -> throw FatalAuthException(res.code)
+                in 200..299 -> {
+                    val raw = res.body?.string().orEmpty()
+                    val parsed = if (raw.isBlank()) AcceptedResponse(true)
+                    else SeraJson.decodeFromString<AcceptedResponse>(raw)
+                    if (!parsed.accepted) {
+                        throw ApiStatusException(res.code, "server did not accept completion")
                     }
-                    else -> throw ApiStatusException(
-                        statusCode = res.code,
-                        bodyText = res.body?.string().orEmpty().take(500),
-                        retryAfterSeconds = res.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it > 0L },
-                    )
+                    parsed
                 }
+                else -> throw ApiStatusException(
+                    statusCode = res.code,
+                    bodyText = res.body?.string().orEmpty().take(500),
+                    retryAfterSeconds = res.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it > 0L },
+                )
             }
         }
     }
@@ -587,13 +567,10 @@ class SeraNodeApiClient(
             .post(body)
             .build()
 
-        val response = awaitCall(apiClient.newCall(request))
-        withContext(Dispatchers.IO) {
-            response.use { res ->
-                if (res.code == 401 || res.code == 403) throw FatalAuthException(res.code)
-                if (!res.isSuccessful) {
-                    throw ApiStatusException(res.code, res.body?.string().orEmpty().take(300))
-                }
+        executeCall(apiClient.newCall(request)) { res ->
+            if (res.code == 401 || res.code == 403) throw FatalAuthException(res.code)
+            if (!res.isSuccessful) {
+                throw ApiStatusException(res.code, res.body?.string().orEmpty().take(300))
             }
         }
     }
@@ -616,26 +593,23 @@ class SeraNodeApiClient(
             .get()
             .build()
 
-        val response = awaitCall(apiClient.newCall(request))
-        return withContext(Dispatchers.IO) {
-            response.use { res ->
-                when (res.code) {
-                    401, 403 -> throw FatalAuthException(res.code)
-                    404 -> throw ActivityEndpointUnavailableException()
-                    in 200..299 -> {
-                        val raw = res.body?.string().orEmpty()
-                        if (raw.isBlank()) {
-                            emptyList()
-                        } else {
-                            SeraJson.decodeFromString<TaskActivityResponse>(raw).entries
-                        }
+        return executeCall(apiClient.newCall(request)) { res ->
+            when (res.code) {
+                401, 403 -> throw FatalAuthException(res.code)
+                404 -> throw ActivityEndpointUnavailableException()
+                in 200..299 -> {
+                    val raw = res.body?.string().orEmpty()
+                    if (raw.isBlank()) {
+                        emptyList()
+                    } else {
+                        SeraJson.decodeFromString<TaskActivityResponse>(raw).entries
                     }
-                    else -> throw ApiStatusException(
-                        statusCode = res.code,
-                        bodyText = res.body?.string().orEmpty().take(500),
-                        retryAfterSeconds = res.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it > 0L },
-                    )
                 }
+                else -> throw ApiStatusException(
+                    statusCode = res.code,
+                    bodyText = res.body?.string().orEmpty().take(500),
+                    retryAfterSeconds = res.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it > 0L },
+                )
             }
         }
     }
@@ -651,19 +625,16 @@ class SeraNodeApiClient(
             .delete()
             .build()
 
-        val response = awaitCall(apiClient.newCall(request))
-        return withContext(Dispatchers.IO) {
-            response.use { res ->
-                when (res.code) {
-                    401, 403 -> throw FatalAuthException(res.code)
-                    404 -> false
-                    in 200..299 -> true
-                    else -> throw ApiStatusException(
-                        statusCode = res.code,
-                        bodyText = res.body?.string().orEmpty().take(500),
-                        retryAfterSeconds = res.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it > 0L },
-                    )
-                }
+        return executeCall(apiClient.newCall(request)) { res ->
+            when (res.code) {
+                401, 403 -> throw FatalAuthException(res.code)
+                404 -> false
+                in 200..299 -> true
+                else -> throw ApiStatusException(
+                    statusCode = res.code,
+                    bodyText = res.body?.string().orEmpty().take(500),
+                    retryAfterSeconds = res.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it > 0L },
+                )
             }
         }
     }
@@ -679,21 +650,18 @@ class SeraNodeApiClient(
             .get()
             .build()
 
-        val response = awaitCall(apiClient.newCall(request))
-        return withContext(Dispatchers.IO) {
-            response.use { res ->
-                when (res.code) {
-                    401, 403 -> throw FatalAuthException(res.code)
-                    in 200..299 -> {
-                        val raw = res.body?.string().orEmpty()
-                        SeraJson.decodeFromString<NodeUpdateManifest>(raw)
-                    }
-                    else -> throw ApiStatusException(
-                        statusCode = res.code,
-                        bodyText = res.body?.string().orEmpty().take(500),
-                        retryAfterSeconds = res.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it > 0L },
-                    )
+        return executeCall(apiClient.newCall(request)) { res ->
+            when (res.code) {
+                401, 403 -> throw FatalAuthException(res.code)
+                in 200..299 -> {
+                    val raw = res.body?.string().orEmpty()
+                    SeraJson.decodeFromString<NodeUpdateManifest>(raw)
                 }
+                else -> throw ApiStatusException(
+                    statusCode = res.code,
+                    bodyText = res.body?.string().orEmpty().take(500),
+                    retryAfterSeconds = res.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it > 0L },
+                )
             }
         }
     }
@@ -702,7 +670,7 @@ class SeraNodeApiClient(
         val cleanRepo = sanitizeGithubRepo(repo) ?: return null
 
         val latestUrl = "${githubApiBaseUrl.trimEnd('/')}/repos/$cleanRepo/releases/latest"
-        val latestResponse = awaitCall(
+        val latestRelease = executeCall(
             apiClient.newCall(
                 Request.Builder()
                     .url(latestUrl)
@@ -710,20 +678,17 @@ class SeraNodeApiClient(
                     .get()
                     .build(),
             ),
-        )
-        val latestRelease = withContext(Dispatchers.IO) {
-            latestResponse.use { res ->
-                if (!res.isSuccessful) return@use null
-                val raw = res.body?.string().orEmpty()
-                runCatching { SeraJson.decodeFromString<GithubReleaseResponse>(raw) }.getOrNull()
-            }
+        ) { res ->
+            if (!res.isSuccessful) return@executeCall null
+            val raw = res.body?.string().orEmpty()
+            runCatching { SeraJson.decodeFromString<GithubReleaseResponse>(raw) }.getOrNull()
         }
         if (latestRelease != null && !latestRelease.draft && !latestRelease.prerelease) {
             extractAndroidUpdateFromRelease(latestRelease)?.let { return it }
         }
 
         val listUrl = "${githubApiBaseUrl.trimEnd('/')}/repos/$cleanRepo/releases?per_page=50"
-        val listResponse = awaitCall(
+        val releases = executeCall(
             apiClient.newCall(
                 Request.Builder()
                     .url(listUrl)
@@ -731,13 +696,10 @@ class SeraNodeApiClient(
                     .get()
                     .build(),
             ),
-        )
-        val releases = withContext(Dispatchers.IO) {
-            listResponse.use { res ->
-                if (!res.isSuccessful) return@use emptyList()
-                val raw = res.body?.string().orEmpty()
-                runCatching { SeraJson.decodeFromString<List<GithubReleaseResponse>>(raw) }.getOrDefault(emptyList())
-            }
+        ) { res ->
+            if (!res.isSuccessful) return@executeCall emptyList()
+            val raw = res.body?.string().orEmpty()
+            runCatching { SeraJson.decodeFromString<List<GithubReleaseResponse>>(raw) }.getOrDefault(emptyList())
         }
         for (release in releases) {
             if (release.draft || release.prerelease) continue
@@ -751,30 +713,47 @@ class SeraNodeApiClient(
         return lower.endsWith(".apk") && (lower.contains("sera-node") || lower.contains("android-node"))
     }
 
+    private fun supportsArm64Abi(): Boolean = runCatching {
+        Build.SUPPORTED_ABIS?.any { it.equals("arm64-v8a", ignoreCase = true) } == true
+    }.getOrDefault(false)
+
+    private fun selectBestApkAsset(
+        assets: List<GithubAsset>,
+        preferArm64: Boolean,
+        requireNodePrefix: Boolean,
+    ): GithubAsset? {
+        val candidates = assets.filter {
+            if (requireNodePrefix) isAndroidNodeApkName(it.name) else it.name.endsWith(".apk", ignoreCase = true)
+        }
+        if (candidates.isEmpty()) return null
+        return if (preferArm64) {
+            candidates.firstOrNull { it.name.contains("arm64", ignoreCase = true) }
+                ?: candidates.firstOrNull()
+        } else {
+            candidates.firstOrNull { it.name.contains("universal", ignoreCase = true) }
+                ?: candidates.firstOrNull { !it.name.contains("arm64", ignoreCase = true) }
+                ?: candidates.firstOrNull()
+        }
+    }
+
     private suspend fun extractAndroidUpdateFromRelease(release: GithubReleaseResponse): AndroidAppUpdateInfo? {
+        val preferArm64 = supportsArm64Abi()
         val manifestAsset = release.assets.firstOrNull {
             it.name.equals("android-node-manifest.json", ignoreCase = true)
         }
         if (manifestAsset != null && isTrustedGithubUrl(manifestAsset.browser_download_url)) {
-            val assetResponse = awaitCall(
+            val parsed = executeCall(
                 apiClient.newCall(Request.Builder().url(manifestAsset.browser_download_url).get().build()),
-            )
-            val parsed = withContext(Dispatchers.IO) {
-                assetResponse.use { res ->
-                    if (!res.isSuccessful) return@use null
-                    val raw = res.body?.string().orEmpty()
-                    runCatching { SeraJson.decodeFromString<GithubAndroidManifestAsset>(raw) }.getOrNull()
-                }
+            ) { res ->
+                if (!res.isSuccessful) return@executeCall null
+                val raw = res.body?.string().orEmpty()
+                runCatching { SeraJson.decodeFromString<GithubAndroidManifestAsset>(raw) }.getOrNull()
             }
             if (parsed != null && parsed.versionCode > 0 && SHA256_REGEX.matches(parsed.sha256.trim())) {
                 val apkAsset = (parsed.assetName?.let { target ->
                     release.assets.firstOrNull { it.name == target }
-                }) ?: release.assets.firstOrNull {
-                    isAndroidNodeApkName(it.name) && it.name.contains("arm64", ignoreCase = true)
-                } ?: release.assets.firstOrNull { isAndroidNodeApkName(it.name) }
-                    ?: release.assets.firstOrNull {
-                        it.name.endsWith(".apk", ignoreCase = true) && it.name.contains("arm64", ignoreCase = true)
-                    } ?: release.assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
+                }) ?: selectBestApkAsset(release.assets, preferArm64 = preferArm64, requireNodePrefix = true)
+                    ?: selectBestApkAsset(release.assets, preferArm64 = preferArm64, requireNodePrefix = false)
                 val resolvedApkUrl = parsed.apkUrl?.takeIf { it.isNotBlank() } ?: apkAsset?.browser_download_url
                 if (!resolvedApkUrl.isNullOrBlank() && isTrustedGithubUrl(resolvedApkUrl)) {
                     return AndroidAppUpdateInfo(
@@ -790,9 +769,11 @@ class SeraNodeApiClient(
             }
         }
 
-        val apkAsset = release.assets.firstOrNull {
-            isAndroidNodeApkName(it.name) && it.name.contains("arm64", ignoreCase = true)
-        } ?: release.assets.firstOrNull { isAndroidNodeApkName(it.name) } ?: return null
+        val apkAsset = selectBestApkAsset(
+            release.assets,
+            preferArm64 = preferArm64,
+            requireNodePrefix = true,
+        ) ?: return null
         if (!isTrustedGithubUrl(apkAsset.browser_download_url)) return null
 
         val checksumAsset = release.assets.firstOrNull {
@@ -823,13 +804,10 @@ class SeraNodeApiClient(
     suspend fun fetchGithubYtdlpManifest(repo: String): YtdlpUpdateInfo? {
         val cleanRepo = sanitizeGithubRepo(repo) ?: return null
         val url = "${githubRawBaseUrl.trimEnd('/')}/$cleanRepo/main/scripts/tools.manifest.json"
-        val response = awaitCall(apiClient.newCall(Request.Builder().url(url).get().build()))
-        val parsed = withContext(Dispatchers.IO) {
-            response.use { res ->
-                if (!res.isSuccessful) return@use null
-                val raw = res.body?.string().orEmpty()
-                runCatching { SeraJson.decodeFromString<ToolsManifestJson>(raw) }.getOrNull()
-            }
+        val parsed = executeCall(apiClient.newCall(Request.Builder().url(url).get().build())) { res ->
+            if (!res.isSuccessful) return@executeCall null
+            val raw = res.body?.string().orEmpty()
+            runCatching { SeraJson.decodeFromString<ToolsManifestJson>(raw) }.getOrNull()
         }?.ytdlp ?: return null
 
         val parsedRepo = sanitizeGithubRepo(parsed.repo) ?: return null
@@ -878,13 +856,24 @@ class SeraNodeApiClient(
     }
 
     private suspend fun fetchSha256ForAsset(checksumUrl: String, assetName: String): String? {
-        val response = awaitCall(apiClient.newCall(Request.Builder().url(checksumUrl).get().build()))
-        val body = withContext(Dispatchers.IO) {
-            response.use { res ->
-                if (!res.isSuccessful) null else res.body?.string()
-            }
+        val body = executeCall(apiClient.newCall(Request.Builder().url(checksumUrl).get().build())) { res ->
+            if (!res.isSuccessful) null else res.body?.string()
         } ?: return null
         return parseChecksumLine(body, assetName)
+    }
+
+    private suspend inline fun <T> executeCall(
+        call: Call,
+        crossinline block: suspend (Response) -> T,
+    ): T {
+        val response = awaitCall(call)
+        return try {
+            withContext(Dispatchers.IO) {
+                block(response)
+            }
+        } finally {
+            response.close()
+        }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -901,6 +890,10 @@ class SeraNodeApiClient(
                 }
 
                 override fun onResponse(call: Call, response: Response) {
+                    if (!cont.isActive) {
+                        response.close()
+                        return
+                    }
                     cont.resume(response) { _, res, _ ->
                         res.close()
                     }
@@ -920,6 +913,10 @@ class SeraNodeApiClient(
         private val VALID_GITHUB_SEGMENT = Regex("^[A-Za-z0-9._+-]{1,64}$")
         private val VALID_GITHUB_ASSET = Regex("^[A-Za-z0-9._-]{1,128}$")
         private val SHA256_REGEX = Regex("^[a-fA-F0-9]{64}$")
+        private val LOWER_SHA256_REGEX = Regex("^[a-f0-9]{64}$")
+        private val WHITESPACE_REGEX = Regex("\\s+")
+        private val TAG_BUILD_SUFFIX_REGEX = Regex("\\+(\\d+)$")
+        private val TAG_EXPLICIT_BUILD_REGEX = Regex("^(?:build|code)[-_]?(\\d+)$", RegexOption.IGNORE_CASE)
 
         private fun requireValidTaskId(taskId: String): String {
             val cleaned = taskId.trim()
@@ -1000,14 +997,20 @@ class SeraNodeApiClient(
         }
 
         fun parseChecksumLine(checksumText: String, assetName: String): String? {
-            for (line in checksumText.lineSequence()) {
-                val trimmed = line.trim()
-                if (trimmed.isEmpty()) continue
-                val parts = trimmed.split(Regex("\\s+"), limit = 2)
+            val nonBlankLines = checksumText.lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toList()
+            val singleLine = nonBlankLines.size == 1
+            for (trimmed in nonBlankLines) {
+                val parts = trimmed.split(WHITESPACE_REGEX, limit = 2)
                 if (parts.isEmpty()) continue
                 val hash = parts[0].lowercase()
-                if (!Regex("^[a-f0-9]{64}$").matches(hash)) continue
-                if (parts.size == 1) return hash
+                if (!LOWER_SHA256_REGEX.matches(hash)) continue
+                if (parts.size == 1) {
+                    if (singleLine) return hash
+                    continue
+                }
                 val target = parts[1].removePrefix("*").trim()
                 if (target == assetName || target.endsWith("/$assetName")) {
                     return hash
@@ -1018,9 +1021,9 @@ class SeraNodeApiClient(
 
         fun parseVersionCodeFromTag(tag: String): Int? {
             val trimmed = tag.trim()
-            val buildSuffix = Regex("\\+(\\d+)$").find(trimmed)?.groupValues?.get(1)?.toIntOrNull()
+            val buildSuffix = TAG_BUILD_SUFFIX_REGEX.find(trimmed)?.groupValues?.get(1)?.toIntOrNull()
             if (buildSuffix != null && buildSuffix > 0) return buildSuffix
-            val explicitBuild = Regex("^(?:build|code)[-_]?(\\d+)$", RegexOption.IGNORE_CASE)
+            val explicitBuild = TAG_EXPLICIT_BUILD_REGEX
                 .matchEntire(trimmed)
                 ?.groupValues?.get(1)?.toIntOrNull()
             if (explicitBuild != null && explicitBuild > 0) return explicitBuild

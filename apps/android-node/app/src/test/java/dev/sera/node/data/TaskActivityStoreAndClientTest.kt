@@ -235,4 +235,68 @@ class TaskActivityStoreAndClientTest {
         server.enqueue(MockResponse().setResponseCode(404))
         assertFalse(client.clearServerActivity(baseUrl, "tok_secret"))
     }
+
+    @Test
+    fun asyncLoadMergesDiskAndInMemoryUpdatesAndCoalescesWrites() = kotlinx.coroutines.runBlocking {
+        val seed = TaskActivityStore(storageDir = tempDir, maxEntries = 10, persistAsync = false)
+        seed.mergeRemoteEntries(
+            listOf(
+                TaskActivityEntry(
+                    id = "disk_1",
+                    kind = "resolve",
+                    status = TaskActivityStore.STATUS_SUCCEEDED,
+                    provider = "youtube",
+                    ip = "9.9.9.9",
+                    createdAt = 1_000L,
+                    updatedAt = 1_100L,
+                ),
+            ),
+        )
+        seed.setIpLabel("9.9.9.9", "Office")
+
+        val asyncStore = TaskActivityStore(storageDir = tempDir, maxEntries = 10, persistAsync = true)
+        asyncStore.mergeRemoteEntries(
+            listOf(
+                TaskActivityEntry(
+                    id = "mem_2",
+                    kind = "job",
+                    status = TaskActivityStore.STATUS_RUNNING,
+                    provider = "twitter",
+                    ip = "4.4.4.4",
+                    createdAt = 2_000L,
+                    updatedAt = 2_100L,
+                ),
+            ),
+        )
+        asyncStore.setIpLabel("4.4.4.4", "Home")
+
+        var merged = false
+        repeat(60) {
+            if (
+                asyncStore.entries.value.map { it.id }.toSet() == setOf("disk_1", "mem_2") &&
+                asyncStore.ipLabels.value["9.9.9.9"] == "Office" &&
+                asyncStore.ipLabels.value["4.4.4.4"] == "Home"
+            ) {
+                merged = true
+                return@repeat
+            }
+            kotlinx.coroutines.delay(25L)
+        }
+        assertTrue(merged)
+
+        var persisted = false
+        repeat(60) {
+            val reloaded = TaskActivityStore(storageDir = tempDir, maxEntries = 10, persistAsync = false)
+            if (
+                reloaded.entries.value.map { it.id }.toSet() == setOf("disk_1", "mem_2") &&
+                reloaded.ipLabels.value["9.9.9.9"] == "Office" &&
+                reloaded.ipLabels.value["4.4.4.4"] == "Home"
+            ) {
+                persisted = true
+                return@repeat
+            }
+            kotlinx.coroutines.delay(25L)
+        }
+        assertTrue(persisted)
+    }
 }

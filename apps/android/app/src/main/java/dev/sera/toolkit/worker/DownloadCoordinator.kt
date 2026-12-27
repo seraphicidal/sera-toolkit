@@ -6,6 +6,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
+import androidx.work.workDataOf
 import dev.sera.toolkit.data.DownloadTaskRecord
 import dev.sera.toolkit.data.DownloadTaskStatus
 import dev.sera.toolkit.data.SeraApiClient
@@ -19,6 +20,7 @@ import dev.sera.toolkit.model.SubtitleRequest
 import dev.sera.toolkit.model.TrimRequest
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -28,6 +30,7 @@ internal interface DownloadTaskStore {
     suspend fun currentDownloadTasks(): List<DownloadTaskRecord>
     suspend fun updateDownloadTasks(transform: (List<DownloadTaskRecord>) -> List<DownloadTaskRecord>)
     suspend fun addHistoryEntry(entry: HistoryEntry)
+    suspend fun completeTaskWithHistory(taskId: String, entry: HistoryEntry)
 }
 
 internal class PreferencesDownloadTaskStore(
@@ -44,6 +47,9 @@ internal class PreferencesDownloadTaskStore(
     ) = preferences.updateDownloadTasks(transform)
 
     override suspend fun addHistoryEntry(entry: HistoryEntry) = preferences.addHistoryEntry(entry)
+
+    override suspend fun completeTaskWithHistory(taskId: String, entry: HistoryEntry) =
+        preferences.completeTaskWithHistory(taskId, entry)
 }
 
 class DownloadCoordinator internal constructor(
@@ -79,6 +85,10 @@ class DownloadCoordinator internal constructor(
 
     internal fun isTaskActive(taskId: String): Boolean {
         return taskId in activeTaskIds
+    }
+
+    internal fun hasActiveTasks(): Boolean {
+        return activeTaskIds.isNotEmpty() || runningJobs.isNotEmpty()
     }
 
     internal fun registerRunningTask(taskId: String, job: Job): Boolean {
@@ -193,7 +203,9 @@ class DownloadCoordinator internal constructor(
         if (activeJob != null) {
             activeJob.cancel()
         } else if (remoteJobId != null && serverUrl != null) {
-            apiClient.cancelJob(serverUrl, remoteJobId)
+            withTimeoutOrNull(REMOTE_CANCEL_TIMEOUT_MS) {
+                apiClient.cancelJob(serverUrl, remoteJobId)
+            }
         }
 
         if (activeJob == null && taskId !in activeTaskIds) {
@@ -264,13 +276,17 @@ class DownloadCoordinator internal constructor(
 
     companion object {
         const val UNIQUE_WORK_NAME = "sera_download_queue"
+        const val EXTRA_CONSTRAINED_UNMETERED = "extra_constrained_unmetered"
+        private const val REMOTE_CANCEL_TIMEOUT_MS = 4_000L
 
         private fun enqueueWorkManager(context: Context, wifiOnly: Boolean, replaceIfIdle: Boolean) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
                 .build()
+            val inputData = workDataOf(EXTRA_CONSTRAINED_UNMETERED to wifiOnly)
             val request = OneTimeWorkRequestBuilder<DownloadWorker>()
                 .setConstraints(constraints)
+                .setInputData(inputData)
                 .build()
             val policy = if (replaceIfIdle) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.APPEND_OR_REPLACE
             WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_WORK_NAME, policy, request)

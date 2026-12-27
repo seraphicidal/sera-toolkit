@@ -9,6 +9,7 @@ import {
   kindLabel,
   optionsOfKind,
   qualityLabels,
+  recommendedLabel,
   resolveSelection,
   type SelectableKind,
 } from '@/lib/selection';
@@ -43,7 +44,7 @@ export const FormatPicker = memo(function FormatPicker({
   );
   const kinds = useMemo(() => availableKinds(info, effectiveIds), [info, effectiveIds]);
   const labels = useMemo(() => qualityLabels(info, kind, effectiveIds), [info, kind, effectiveIds]);
-  const activeLabel = label ?? labels[0];
+  const activeLabel = label ?? recommendedLabel(info, kind, effectiveIds) ?? labels[0];
 
   const matchingOptions: DownloadOption[] = useMemo(
     () =>
@@ -121,7 +122,7 @@ export const FormatPicker = memo(function FormatPicker({
                     size={16}
                     className={cx('shrink-0', kinds.length > 2 && 'max-[399px]:hidden')}
                   />
-                  <span className="truncate">{kindLabel(info, candidate)}</span>
+                  <span className="truncate">{kindLabel(info, candidate, effectiveIds)}</span>
                 </button>
               );
             })}

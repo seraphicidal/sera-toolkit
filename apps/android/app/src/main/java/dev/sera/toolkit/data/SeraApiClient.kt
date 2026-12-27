@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -36,6 +37,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.ResponseBody
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
@@ -63,7 +65,7 @@ class SeraApiClient(
     private val maxRateLimitRetries: Int = DEFAULT_RATE_LIMIT_RETRIES,
     private val maxConsecutivePollFailures: Int = DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES,
     private val maxObserveDurationMs: Long = DEFAULT_MAX_OBSERVE_DURATION_MS,
-    private val nowMillis: () -> Long = { System.currentTimeMillis() },
+    private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     private val sseClient: OkHttpClient by lazy {
         httpClient.newBuilder()
@@ -115,7 +117,9 @@ class SeraApiClient(
             val created = createdRef.get()
             if (created != null) {
                 withContext(NonCancellable) {
-                    cancelJob(baseUrl, created.id)
+                    withTimeoutOrNull(REMOTE_CANCEL_TIMEOUT_MS) {
+                        cancelJob(baseUrl, created.id)
+                    }
                 }
             }
             throw e
@@ -187,8 +191,14 @@ class SeraApiClient(
 
         fun applyMonotonic(next: Job): Job {
             return latestJob.updateAndGet { prev ->
-                if (prev != null && prev.progress.percent > next.progress.percent && !next.state.isTerminal) {
-                    next.copy(progress = prev.progress)
+                if (
+                    prev != null &&
+                    !next.state.isTerminal &&
+                    prev.state == next.state &&
+                    prev.progress.currentFile == next.progress.currentFile &&
+                    prev.progress.percent > next.progress.percent
+                ) {
+                    next.copy(progress = next.progress.copy(percent = prev.progress.percent))
                 } else {
                     next
                 }
@@ -414,7 +424,7 @@ class SeraApiClient(
                 withCallCancellation(call) {
                     call.awaitResponse().use { res ->
                         withContext(ioDispatcher) {
-                            val rawBody = res.body?.string().orEmpty()
+                            val rawBody = readBoundedUtf8Body(res.body)
                             val retryAfter = parseRetryAfterSeconds(res.header("Retry-After"))
                             if (!res.isSuccessful) {
                                 val parsedError = try {
@@ -424,6 +434,8 @@ class SeraApiClient(
                                 }
                                 val fallbackCode = when (res.code) {
                                     404 -> ErrorCodes.NOT_FOUND
+                                    410 -> ErrorCodes.EXPIRED
+                                    408, 504 -> ErrorCodes.TIMEOUT
                                     429 -> ErrorCodes.RATE_LIMITED
                                     403 -> ErrorCodes.FORBIDDEN
                                     413 -> ErrorCodes.TOO_LARGE
@@ -433,10 +445,11 @@ class SeraApiClient(
                                     code = fallbackCode,
                                     message = when (res.code) {
                                         429 -> "Too many requests. Try again in a moment."
-                                        404 -> "That download has expired."
+                                        404, 410 -> "That download has expired."
+                                        408, 504 -> "The request timed out. Try again in a moment."
                                         else -> "Something went wrong on our side (HTTP ${res.code})."
                                     },
-                                    retryable = res.code >= 500 || res.code == 429,
+                                    retryable = res.code >= 500 || res.code == 429 || res.code == 408,
                                 )
                                 HttpJsonOutcome.Error(
                                     SeraApiException(
@@ -468,6 +481,8 @@ class SeraApiClient(
                 }
             } catch (e: CancellationException) {
                 throw e
+            } catch (_: ResponseBodyTooLargeException) {
+                throw SeraApiException(RESPONSE_TOO_LARGE_FAILURE)
             } catch (e: IOException) {
                 currentCoroutineContext().ensureActive()
                 if (e.message?.contains("CLEARTEXT", ignoreCase = true) == true) {
@@ -509,6 +524,7 @@ class SeraApiClient(
         private const val DEFAULT_RETRY_AFTER_SECONDS = 2L
         private const val MAX_AUTO_RETRY_AFTER_SECONDS = 60L
         private const val MAX_RETRY_AFTER_MS = 60_000L
+        private const val REMOTE_CANCEL_TIMEOUT_MS = 4_000L
         private val JOB_ID_PATTERN = Regex("^[A-Za-z0-9_-]{1,64}$")
         private val SCHEME_PREFIX_PATTERN = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
         private val HOST_LABEL_PATTERN = Regex("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
@@ -540,6 +556,12 @@ class SeraApiClient(
             message = "The download took too long to finish on the server.",
             hint = "Try again in a moment.",
             retryable = true,
+        )
+
+        private val RESPONSE_TOO_LARGE_FAILURE = JobError(
+            code = ErrorCodes.INTERNAL,
+            message = "Received an unexpectedly large response from the server.",
+            retryable = false,
         )
 
         fun parseRetryAfterSeconds(
@@ -661,4 +683,33 @@ class SeraApiClient(
             return "$resolvedBase$path"
         }
     }
+}
+
+internal const val MAX_JSON_BODY_BYTES = 4L * 1024L * 1024L
+
+internal class ResponseBodyTooLargeException(message: String) : IOException(message)
+
+internal fun readBoundedUtf8Body(
+    body: ResponseBody?,
+    maxBytes: Long = MAX_JSON_BODY_BYTES,
+): String {
+    if (body == null) return ""
+    val contentLength = body.contentLength()
+    if (contentLength > maxBytes) {
+        throw ResponseBodyTooLargeException("Response body exceeds maximum allowed size ($maxBytes bytes).")
+    }
+    val source = body.source()
+    val buffer = okio.Buffer()
+    var totalRead = 0L
+    while (true) {
+        val toRead = (maxBytes - totalRead + 1L).coerceAtMost(8_192L)
+        val read = source.read(buffer, toRead)
+        if (read == -1L) break
+        totalRead += read
+        if (totalRead > maxBytes) {
+            throw ResponseBodyTooLargeException("Response body exceeds maximum allowed size ($maxBytes bytes).")
+        }
+    }
+    val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+    return buffer.readString(charset)
 }

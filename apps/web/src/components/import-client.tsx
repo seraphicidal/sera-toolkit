@@ -8,13 +8,10 @@ import { useRouter } from 'next/navigation';
 import { ApiError, importMedia } from '@/lib/api';
 import { readImportFragment } from '@/lib/import-handshake';
 import { BookmarkletLink } from './bookmarklet-link';
-import type { ErrorAction } from './error-panel';
+import { ErrorPanel, type ErrorAction } from './error-panel';
 import { SpinnerIcon } from './icons';
 
 const Downloader = dynamic(() => import('./downloader').then((mod) => mod.Downloader), {
-  ssr: false,
-});
-const ErrorPanel = dynamic(() => import('./error-panel').then((mod) => mod.ErrorPanel), {
   ssr: false,
 });
 
@@ -77,6 +74,49 @@ export function ImportClient() {
       });
   }, []);
 
+  const handleFragment = useCallback(
+    (hadImportHash: boolean, fragmentResult: ReturnType<typeof readImportFragment>) => {
+      if (fragmentResult) {
+        if (fragmentResult.ok) {
+          runImport(fragmentResult.request);
+        } else {
+          setInfo(undefined);
+          setSavedRequest(undefined);
+          setError(
+            fragmentResult.reason === 'too-large'
+              ? {
+                  code: 'TOO_LARGE',
+                  message: 'That import link is too large to open.',
+                  hint: 'Open the post on Instagram and send it again.',
+                  retryable: false,
+                }
+              : {
+                  code: 'BLOCKED_ADDRESS',
+                  message: 'That link points at media somewhere other than Instagram.',
+                  hint: 'Open the post on Instagram and send it from there.',
+                  retryable: false,
+                },
+          );
+          setPhase('error');
+        }
+        return;
+      }
+
+      if (hadImportHash) {
+        setInfo(undefined);
+        setSavedRequest(undefined);
+        setError({
+          code: 'INVALID_URL',
+          message: 'That import link was malformed or incomplete.',
+          hint: 'Open the post on Instagram and run the SERA bookmarklet again.',
+          retryable: false,
+        });
+        setPhase('error');
+      }
+    },
+    [runImport],
+  );
+
   useEffect(() => {
     if (!fragment.current.read) {
       const hadImportHash = /[#&](?:v|p)=/.test(window.location.hash);
@@ -87,44 +127,22 @@ export function ImportClient() {
       };
     }
 
-    const fragmentResult = fragment.current.value;
-    if (fragmentResult) {
-      if (fragmentResult.ok) {
-        runImport(fragmentResult.request);
-      } else {
-        setError(
-          fragmentResult.reason === 'too-large'
-            ? {
-                code: 'TOO_LARGE',
-                message: 'That import link is too large to open.',
-                hint: 'Open the post on Instagram and send it again.',
-                retryable: false,
-              }
-            : {
-                code: 'BLOCKED_ADDRESS',
-                message: 'That link points at media somewhere other than Instagram.',
-                hint: 'Open the post on Instagram and send it from there.',
-                retryable: false,
-              },
-        );
-        setPhase('error');
-      }
-      return () => abortRef.current?.abort();
-    }
+    handleFragment(fragment.current.hadImportHash, fragment.current.value);
 
-    if (fragment.current.hadImportHash) {
-      setError({
-        code: 'INVALID_URL',
-        message: 'That import link was malformed or incomplete.',
-        hint: 'Open the post on Instagram and run the SERA bookmarklet again.',
-        retryable: false,
-      });
-      setPhase('error');
-      return () => abortRef.current?.abort();
-    }
+    const onHashChange = (): void => {
+      const hadImportHash = /[#&](?:v|p)=/.test(window.location.hash);
+      if (!hadImportHash) return;
+      const nextValue = readImportFragment(window);
+      fragment.current = { read: true, hadImportHash, value: nextValue };
+      handleFragment(hadImportHash, nextValue);
+    };
 
-    return () => abortRef.current?.abort();
-  }, [runImport]);
+    window.addEventListener('hashchange', onHashChange);
+    return () => {
+      window.removeEventListener('hashchange', onHashChange);
+      abortRef.current?.abort();
+    };
+  }, [handleFragment]);
 
   if (phase === 'ready' && info) {
     return (
@@ -135,6 +153,7 @@ export function ImportClient() {
         <Downloader
           initialInfo={info}
           onResetImport={() => {
+            fragment.current = { read: true, hadImportHash: false, value: undefined };
             setInfo(undefined);
             setSavedRequest(undefined);
             setError(undefined);

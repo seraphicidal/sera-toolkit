@@ -14,7 +14,13 @@ class SeraApplication : Application(), ImageLoaderFactory {
     val apiClient: SeraApiClient by lazy { SeraApiClient() }
     val downloadManager: DeviceDownloadManager by lazy { DeviceDownloadManager(this, apiClient.httpClient) }
     val downloadCoordinator: DownloadCoordinator by lazy { DownloadCoordinator(this, preferences, apiClient) }
-    val updateChecker: GitHubUpdateChecker by lazy { GitHubUpdateChecker(apiClient.httpClient) }
+    val updateChecker: GitHubUpdateChecker by lazy {
+        val githubClient = apiClient.httpClient.newBuilder()
+            .followRedirects(true)
+            .followSslRedirects(false)
+            .build()
+        GitHubUpdateChecker(githubClient)
+    }
 
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)

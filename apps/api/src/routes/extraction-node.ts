@@ -164,6 +164,7 @@ function sanitizeUploadedFilename(requested: string): string {
 
 interface Dispatched {
   state: 'pending' | 'done' | 'failed';
+  nodeTaskId?: string;
   progress?: RemoteProgress;
   claimedBy?: string;
   media?: unknown;
@@ -217,6 +218,7 @@ export function registerExtractionNodeRoutes(
 
   const dispatched = new Map<string, Dispatched>();
   const DISPATCH_KEEP_MS = 60_000;
+  const DISPATCH_FILES_KEEP_MS = 5 * 60_000;
   const TASK_UPLOAD_IDLE_MS = 15 * 60_000;
   const taskUploads = new Map<string, TaskUploadState>();
   const resolvedDataDir = resolve(config.dataDir);
@@ -246,9 +248,10 @@ export function registerExtractionNodeRoutes(
     await removeRemoteDir(join(config.dataDir, `remote-${taskId}`));
   };
 
-  const cleanupDispatched = (entry: Dispatched): void => {
+  const cleanupDispatched = async (entry: Dispatched): Promise<void> => {
+    const tasks: Promise<void>[] = [];
     for (const nodeTaskId of entry.nodeTaskIds) {
-      void cleanupTaskUpload(nodeTaskId);
+      tasks.push(cleanupTaskUpload(nodeTaskId));
     }
     if (entry.files) {
       const dirs = new Set<string>();
@@ -256,9 +259,10 @@ export function registerExtractionNodeRoutes(
         if (file.path) dirs.add(dirname(file.path));
       }
       for (const dir of dirs) {
-        void removeRemoteDir(dir);
+        tasks.push(removeRemoteDir(dir));
       }
     }
+    await Promise.allSettled(tasks);
   };
 
   const unsubscribeTaskCleanup = extractionNodes.onTaskCleanup((nodeTaskId) => {
@@ -268,9 +272,11 @@ export function registerExtractionNodeRoutes(
   const sweep = setInterval(() => {
     const now = Date.now();
     for (const [id, entry] of dispatched) {
-      if (entry.settledAt && now - entry.settledAt > DISPATCH_KEEP_MS) {
+      const keepMs =
+        entry.state === 'done' && entry.files?.length ? DISPATCH_FILES_KEEP_MS : DISPATCH_KEEP_MS;
+      if (entry.settledAt && now - entry.settledAt > keepMs) {
         dispatched.delete(id);
-        cleanupDispatched(entry);
+        void cleanupDispatched(entry);
       }
     }
     for (const [id, upload] of taskUploads) {
@@ -1064,6 +1070,7 @@ export function registerExtractionNodeRoutes(
           notify();
         },
         onTaskId: (nodeTaskId: string) => {
+          entry.nodeTaskId = nodeTaskId;
           entry.nodeTaskIds.add(nodeTaskId);
         },
         signal: entry.controller.signal,
@@ -1097,7 +1104,10 @@ export function registerExtractionNodeRoutes(
         },
       );
 
-      return reply.send({ taskId });
+      return reply.send({
+        taskId,
+        ...(entry.nodeTaskId ? { nodeTaskId: entry.nodeTaskId } : {}),
+      });
     });
 
     app.get<{ Params: { taskId: string } }>(
@@ -1169,12 +1179,28 @@ export function registerExtractionNodeRoutes(
 
         return reply.send({
           state: entry.state,
+          ...(entry.nodeTaskId ? { nodeTaskId: entry.nodeTaskId } : {}),
           ...(entry.progress ? { progress: entry.progress } : {}),
           ...(entry.claimedBy ? { claimedBy: entry.claimedBy } : {}),
           ...(entry.media ? { media: entry.media } : {}),
           ...(entry.files ? { files: entry.files } : {}),
           ...(entry.error ? { error: entry.error } : {}),
         });
+      },
+    );
+
+    app.post<{ Params: { taskId: string } }>(
+      '/internal/extraction/dispatch/:taskId/ack',
+      workerRateLimit,
+      async (request, reply) => {
+        if (!authenticateWorker(request, reply)) return reply;
+        const entry = dispatched.get(request.params.taskId);
+        if (!entry || entry.state === 'pending') {
+          return reply.send({ acknowledged: false });
+        }
+        dispatched.delete(request.params.taskId);
+        await cleanupDispatched(entry);
+        return reply.send({ acknowledged: true });
       },
     );
 
@@ -1189,7 +1215,7 @@ export function registerExtractionNodeRoutes(
           for (const listener of entry.listeners) listener();
           if (entry.state !== 'pending') {
             dispatched.delete(request.params.taskId);
-            cleanupDispatched(entry);
+            void cleanupDispatched(entry);
           }
         }
         return reply.send({ cancelled: entry !== undefined });

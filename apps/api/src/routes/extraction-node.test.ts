@@ -440,6 +440,86 @@ describe('the dispatch route a standalone worker uses', () => {
       step: 'Extracting',
     });
   });
+
+  it('returns nodeTaskId in dispatch status and cleans up remote dir on POST /dispatch/:taskId/ack', async () => {
+    const dispatched = await app.inject({
+      method: 'POST',
+      url: '/internal/extraction/dispatch',
+      headers: auth,
+      payload: {
+        kind: 'job',
+        url: 'https://www.youtube.com/watch?v=acktest',
+        providerId: 'youtube',
+        planKeys: ['video/mp4/1080p'],
+      },
+    });
+    expect(dispatched.statusCode).toBe(200);
+    const { taskId } = dispatched.json<{ taskId: string }>();
+
+    const claimed = await app.inject({
+      method: 'POST',
+      url: '/internal/extraction/claim',
+      headers: auth,
+      payload: {
+        nodeId: 'test-node-ack',
+        providers: ['youtube'],
+        capacity: 1,
+        features: ['trim', 'subtitles'],
+      },
+    });
+    expect(claimed.statusCode).toBe(200);
+    const nodeTask = claimed.json<{ id: string }>();
+
+    const upload = await app.inject({
+      method: 'POST',
+      url: `/internal/extraction/${nodeTask.id}/file?name=ack.mp4&mime=video%2Fmp4`,
+      headers: { ...auth, 'content-type': 'application/octet-stream' },
+      payload: Buffer.from('ack-payload'),
+    });
+    expect(upload.statusCode).toBe(200);
+
+    const completed = await app.inject({
+      method: 'POST',
+      url: `/internal/extraction/${nodeTask.id}/complete`,
+      headers: auth,
+      payload: {},
+    });
+    expect(completed.statusCode).toBe(200);
+
+    const status = await app.inject({
+      method: 'GET',
+      url: `/internal/extraction/dispatch/${taskId}`,
+      headers: auth,
+    });
+    expect(status.statusCode).toBe(200);
+    const body = status.json<{ state: string; nodeTaskId?: string; files?: { path: string }[] }>();
+    expect(body.state).toBe('done');
+    expect(body.nodeTaskId).toBe(nodeTask.id);
+    const remoteDir = join(dataDir, `remote-${nodeTask.id}`);
+    expect(existsSync(remoteDir)).toBe(true);
+
+    const unauthAck = await app.inject({
+      method: 'POST',
+      url: `/internal/extraction/dispatch/${taskId}/ack`,
+    });
+    expect(unauthAck.statusCode).toBe(401);
+
+    const ack = await app.inject({
+      method: 'POST',
+      url: `/internal/extraction/dispatch/${taskId}/ack`,
+      headers: auth,
+    });
+    expect(ack.statusCode).toBe(200);
+    expect(ack.json()).toEqual({ acknowledged: true });
+    expect(existsSync(remoteDir)).toBe(false);
+
+    const afterAck = await app.inject({
+      method: 'GET',
+      url: `/internal/extraction/dispatch/${taskId}`,
+      headers: auth,
+    });
+    expect(afterAck.statusCode).toBe(404);
+  });
 });
 
 describe('multi-node authentication and isolation', () => {

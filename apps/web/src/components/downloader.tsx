@@ -18,6 +18,7 @@ import {
   availableKinds,
   initialKind,
   qualityLabels,
+  recommendedLabel,
   resolveSelection,
   selectItemsUpToMax,
   type SelectableKind,
@@ -30,8 +31,10 @@ import {
   type SubtitleChoices,
 } from '@/lib/subtitles';
 import { endPlaceholder, summarizeTrim, type TrimSummary } from '@/lib/trim';
+import { ErrorPanel, type ErrorAction } from './error-panel';
+import { FormatPicker } from './format-picker';
 import { DownloadIcon } from './icons';
-import type { ErrorAction } from './error-panel';
+import { MediaPreview } from './media-preview';
 import { RecentDownloads } from './recent-downloads';
 import { MAX_BATCH_URLS, UrlForm } from './url-form';
 
@@ -39,16 +42,7 @@ const ActiveJobPanel = dynamic(
   () => import('./active-job-panel').then((mod) => mod.ActiveJobPanel),
   { ssr: false },
 );
-const ErrorPanel = dynamic(() => import('./error-panel').then((mod) => mod.ErrorPanel), {
-  ssr: false,
-});
-const FormatPicker = dynamic(() => import('./format-picker').then((mod) => mod.FormatPicker), {
-  ssr: false,
-});
 const ItemPicker = dynamic(() => import('./item-picker').then((mod) => mod.ItemPicker), {
-  ssr: false,
-});
-const MediaPreview = dynamic(() => import('./media-preview').then((mod) => mod.MediaPreview), {
   ssr: false,
 });
 
@@ -92,7 +86,7 @@ function seedFrom(
   const available = availableKinds(info, selectedIds);
   const preferred = getPreferredKind();
   const kind = preferred && available.includes(preferred) ? preferred : initialKind(info);
-  return { kind, selectedIds, label: qualityLabels(info, kind, selectedIds)[0] };
+  return { kind, selectedIds, label: recommendedLabel(info, kind, selectedIds) };
 }
 
 export function Downloader({
@@ -289,7 +283,7 @@ export function Downloader({
         setInfo(resolved);
         setKind(startingKind);
         setSelectedIds(everyItem);
-        setLabel(qualityLabels(resolved, startingKind, everyItem)[0]);
+        setLabel(recommendedLabel(resolved, startingKind, everyItem));
         setPhase('ready');
         if (activeBatchIdx !== undefined) updateBatchStatus(activeBatchIdx, 'ready');
       } catch (caught) {
@@ -317,14 +311,39 @@ export function Downloader({
       const shared = urlFromFragment(window.location.hash);
       sharedUrlRef.current = { read: true, url: shared };
       if (shared) {
-        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+        try {
+          window.history.replaceState(null, '', window.location.pathname + window.location.search);
+        } catch {}
       }
     }
     const shared = sharedUrlRef.current.url;
-    if (!shared) return;
-    setUrl(shared);
-    void analyze(shared);
+    if (shared) {
+      setUrl(shared);
+      void analyze(shared);
+    }
+
+    const onHashChange = (): void => {
+      const nextShared = urlFromFragment(window.location.hash);
+      if (!nextShared) return;
+      try {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      } catch {}
+      sharedUrlRef.current = { read: true, url: nextShared };
+      const currentJobId = activeJobIdRef.current;
+      const currentPhase = activePhaseRef.current;
+      if (currentJobId && (currentPhase === 'running' || currentPhase === 'submitting')) {
+        void cancelJob(currentJobId);
+      }
+      setBatchQueue([]);
+      setBatchIndex(0);
+      setBatchStatuses([]);
+      setUrl(nextShared);
+      void analyze(nextShared);
+    };
+
+    window.addEventListener('hashchange', onHashChange);
     return () => {
+      window.removeEventListener('hashchange', onHashChange);
       analyzeAbort.current?.abort();
     };
   }, [importMode, analyze]);
@@ -355,7 +374,12 @@ export function Downloader({
     () => (info ? qualityLabels(info, pickerKind, selectedIds) : []),
     [info, pickerKind, selectedIds],
   );
-  const effectiveLabel = label && activeLabels.includes(label) ? label : activeLabels[0];
+  const effectiveLabel =
+    label && activeLabels.includes(label)
+      ? label
+      : info
+        ? recommendedLabel(info, pickerKind, selectedIds)
+        : activeLabels[0];
 
   const handleToggleItem = useCallback((itemId: string) => {
     setSelectedIds((current) => {
@@ -402,6 +426,13 @@ export function Downloader({
   const singleOption = singleItem?.options.find((option) => option.id === selection?.optionIds[0]);
   const subtitles = subtitleChoices(singleItem, singleOption);
   const effectiveKind = singleOption?.kind ?? pickerKind;
+
+  useEffect(() => {
+    if (effectiveKind !== 'video' && effectiveKind !== 'audio') {
+      setTrimStart('');
+      setTrimEnd('');
+    }
+  }, [effectiveKind]);
 
   const canTrim = Boolean(singleItem && (effectiveKind === 'video' || effectiveKind === 'audio'));
   const rawTrim: TrimSummary = useMemo(
@@ -555,6 +586,7 @@ export function Downloader({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.isComposing) return;
       if (event.key === 'Escape' && !event.defaultPrevented) {
         if (
           event.target instanceof HTMLElement &&
@@ -566,6 +598,8 @@ export function Downloader({
         if (phase === 'running' || phase === 'submitting') cancel();
         else if (phase === 'ready' || phase === 'done' || phase === 'analyzing') {
           reset(batchQueue.length > 1);
+        } else if (phase === 'idle' && error) {
+          setError(undefined);
         }
         return;
       }
@@ -628,10 +662,20 @@ export function Downloader({
     [analyze],
   );
 
-  const handleKindChange = useCallback((nextKind: SelectableKind) => {
-    setKind(nextKind);
-    setPreferredKind(nextKind);
-  }, []);
+  const handleKindChange = useCallback(
+    (nextKind: SelectableKind) => {
+      setKind(nextKind);
+      setPreferredKind(nextKind);
+      if (info) {
+        setLabel(recommendedLabel(info, nextKind, selectedIds));
+      }
+      if (nextKind !== 'video' && nextKind !== 'audio') {
+        setTrimStart('');
+        setTrimEnd('');
+      }
+    },
+    [info, selectedIds],
+  );
 
   const busy = phase === 'analyzing';
   const working = phase === 'running' || phase === 'submitting';

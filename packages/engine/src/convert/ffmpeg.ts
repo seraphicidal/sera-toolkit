@@ -218,7 +218,10 @@ export function buildArgs(request: ConvertRequest, source: ProbeResult): string[
   switch (request.spec.kind) {
     case 'audio':
       args.push(...audioArgs(request.spec, source.audio?.codec));
-      args.push('-map_metadata', '0', '-id3v2_version', '3');
+      args.push('-map_metadata', '0');
+      if (request.spec.container === 'mp3') {
+        args.push('-id3v2_version', '3');
+      }
       break;
 
     case 'remux':

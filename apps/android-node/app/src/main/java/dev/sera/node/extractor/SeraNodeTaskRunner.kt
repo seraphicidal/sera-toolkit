@@ -21,6 +21,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -37,6 +38,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
@@ -48,6 +50,7 @@ private const val NODE_DOWNLOAD_SCALE = 0.85
 private const val RESOLVE_CACHE_TTL_MS = 5 * 60_000L
 private const val RESOLVE_CACHE_MAX_ENTRIES = 20
 private const val RESOLVE_CACHE_MAX_JSON_BYTES = 8L * 1024L * 1024L
+private const val SECTION_STARTUP_GRACE_MS = 45_000L
 private const val SECTION_STALL_MS = 20_000L
 private const val DEFAULT_MAX_DURATION_SECONDS = 4 * 60 * 60
 private const val MAX_WIRE_ITEMS = 200
@@ -90,7 +93,7 @@ data class MatchedSelection(
 
 private data class CachedResolution(
     val result: ExtractorResolveResult,
-    val resolvedAtMs: Long,
+    val resolvedAtNs: Long,
     val degraded: Boolean,
     val jsonBytes: Long,
 )
@@ -307,11 +310,12 @@ class SeraNodeTaskRunner(
         isCancelled: () -> Boolean,
     ): ExtractorResolveResult {
         val cacheKey = buildResolveCacheKey(extractor.id, canonical, config, hotConfig)
-        val now = System.currentTimeMillis()
+        val ttlNs = TimeUnit.MILLISECONDS.toNanos(RESOLVE_CACHE_TTL_MS)
+        val nowNs = System.nanoTime()
         synchronized(resolveCacheLock) {
             val cached = resolveCache[cacheKey]
             if (cached != null) {
-                if (now - cached.resolvedAtMs < RESOLVE_CACHE_TTL_MS) {
+                if (nowNs - cached.resolvedAtNs < ttlNs) {
                     if (!cached.degraded || !requireSession) {
                         return cached.result
                     }
@@ -389,13 +393,12 @@ class SeraNodeTaskRunner(
             sanitizedResult
         }
         val storedBytes = if (storedResult.rawInfoJson != null) rawBytes else 0L
-        val storeTime = System.currentTimeMillis()
+        val storeTimeNs = System.nanoTime()
         synchronized(resolveCacheLock) {
-            val cutoff = storeTime - RESOLVE_CACHE_TTL_MS
             val iter = resolveCache.entries.iterator()
             while (iter.hasNext()) {
                 val entry = iter.next()
-                if (entry.value.resolvedAtMs < cutoff) {
+                if (storeTimeNs - entry.value.resolvedAtNs >= ttlNs) {
                     resolveCacheBytes = (resolveCacheBytes - entry.value.jsonBytes).coerceAtLeast(0L)
                     iter.remove()
                 }
@@ -413,7 +416,7 @@ class SeraNodeTaskRunner(
             }
             resolveCache[cacheKey] = CachedResolution(
                 result = storedResult,
-                resolvedAtMs = storeTime,
+                resolvedAtNs = storeTimeNs,
                 degraded = wasDegraded,
                 jsonBytes = storedBytes,
             )
@@ -468,120 +471,127 @@ class SeraNodeTaskRunner(
         val scratchDir = File(workspaceDir, "work")
         val outputDir = File(workspaceDir, "out")
 
-        val totalFiles = matched.size
-        val itemFractions = DoubleArray(totalFiles)
-        var lastReportedPercent = 0.0
-        val progressLock = Any()
+        return try {
+            val totalFiles = matched.size
+            val itemFractions = DoubleArray(totalFiles)
+            var lastReportedPercent = 0.0
+            val progressLock = Any()
 
-        fun computeJobPercent(index: Int, fraction: Double): Double = synchronized(progressLock) {
-            itemFractions[index] = fraction.coerceIn(0.0, 1.0)
-            val sum = itemFractions.sum()
-            val percent = min(99.0, max(lastReportedPercent, (sum / totalFiles.toDouble()) * 100.0))
-            lastReportedPercent = percent
-            percent
-        }
+            fun computeJobPercent(index: Int, fraction: Double): Double = synchronized(progressLock) {
+                itemFractions[index] = fraction.coerceIn(0.0, 1.0)
+                val sum = itemFractions.sum()
+                val percent = min(99.0, max(lastReportedPercent, (sum / totalFiles.toDouble()) * 100.0))
+                lastReportedPercent = percent
+                percent
+            }
 
-        val itemResults = coroutineScope {
-            val concurrency = min(max(1, config.preferredCapacity), totalFiles)
-            val semaphore = Semaphore(concurrency)
-            matched.mapIndexed { index, pair ->
-                async {
-                    semaphore.withPermit {
-                        processSingleItem(
-                            index = index,
-                            item = pair.item,
-                            plan = pair.plan,
-                            task = task,
-                            resolved = resolved,
-                            rawInfoJson = resolveResult.rawInfoJson,
-                            trim = trim,
-                            subtitles = subtitles,
-                            config = config,
-                            hotConfig = hotConfig,
-                            workspaceDir = workspaceDir,
-                            scratchDir = scratchDir,
-                            isCancelled = isCancelled,
-                            onFraction = { fraction, step, down, total, speed, eta ->
-                                val runnerPct = computeJobPercent(index, fraction)
-                                val scaledPct = min(85.0, (runnerPct / 100.0) * 85.0)
-                                report(scaledPct, step, down, total, speed, eta)
-                            },
-                        )
-                    }
-                }
-            }.awaitAll()
-        }
-
-        val produced = withContext(Dispatchers.IO) {
-            val taken = HashSet<String>()
-            val out = ArrayList<ProducedFile>(totalFiles * 2)
-
-            for (res in itemResults) {
-                when (res) {
-                    is ItemExecutionResult.Subtitles -> {
-                        val baseName = nameFor(task, resolved, res.item, res.plan, res.file, totalFiles)
-                        val name = dedupeFilename(assertSafeFilename(subtitleName(baseName, subtitles!!.lang)), taken)
-                        val dest = File(outputDir, name)
-                        moveFile(res.file, dest)
-                        out.add(
-                            ProducedFile(
-                                name = name,
-                                mimeType = mimeTypeFor(name),
-                                filePath = dest.absolutePath,
-                                sizeBytes = dest.length(),
-                            ),
-                        )
-                    }
-                    is ItemExecutionResult.Media -> {
-                        val name = dedupeFilename(
-                            assertSafeFilename(nameFor(task, resolved, res.item, res.usedPlan, res.file, totalFiles)),
-                            taken,
-                        )
-                        val dest = File(outputDir, name)
-                        moveFile(res.file, dest)
-                        out.add(
-                            ProducedFile(
-                                name = name,
-                                mimeType = mimeTypeFor(name),
-                                filePath = dest.absolutePath,
-                                sizeBytes = dest.length(),
-                            ),
-                        )
-                        if (res.subtitleFile != null && subtitles != null) {
-                            val subExt = ".${subtitles.format}"
-                            val subBase = if (Regex("""\.[^.]+$""").containsMatchIn(name)) {
-                                name.replace(Regex("""\.[^.]+$"""), subExt)
-                            } else {
-                                "$name$subExt"
-                            }
-                            val subName = dedupeFilename(assertSafeFilename(subtitleName(subBase, subtitles.lang)), taken)
-                            val subDest = File(outputDir, subName)
-                            moveFile(res.subtitleFile, subDest)
-                            out.add(
-                                ProducedFile(
-                                    name = subName,
-                                    mimeType = mimeTypeFor(subName),
-                                    filePath = subDest.absolutePath,
-                                    sizeBytes = subDest.length(),
-                                ),
+            val itemResults = coroutineScope {
+                val concurrency = min(max(1, config.preferredCapacity), totalFiles)
+                val semaphore = Semaphore(concurrency)
+                matched.mapIndexed { index, pair ->
+                    async {
+                        semaphore.withPermit {
+                            processSingleItem(
+                                index = index,
+                                item = pair.item,
+                                plan = pair.plan,
+                                task = task,
+                                resolved = resolved,
+                                rawInfoJson = resolveResult.rawInfoJson,
+                                trim = trim,
+                                subtitles = subtitles,
+                                config = config,
+                                hotConfig = hotConfig,
+                                workspaceDir = workspaceDir,
+                                scratchDir = scratchDir,
+                                isCancelled = isCancelled,
+                                onFraction = { fraction, step, down, total, speed, eta ->
+                                    val runnerPct = computeJobPercent(index, fraction)
+                                    val scaledPct = min(85.0, (runnerPct / 100.0) * 85.0)
+                                    report(scaledPct, step, down, total, speed, eta)
+                                },
                             )
                         }
                     }
-                }
+                }.awaitAll()
             }
 
-            scratchDir.deleteRecursively()
-            out
-        }
-        validateProduced(produced, config.maxFilesizeBytes, isCancelled)
+            val produced = withContext(Dispatchers.IO) {
+                val taken = HashSet<String>()
+                val out = ArrayList<ProducedFile>(totalFiles * 2)
 
-        if (produced.isEmpty()) {
-            throw seraError(SeraErrorCode.MEDIA_UNAVAILABLE, detail = "job produced no files")
+                for (res in itemResults) {
+                    when (res) {
+                        is ItemExecutionResult.Subtitles -> {
+                            val baseName = nameFor(task, resolved, res.item, res.plan, res.file, totalFiles)
+                            val name = dedupeFilename(assertSafeFilename(subtitleName(baseName, subtitles!!.lang)), taken)
+                            val dest = File(outputDir, name)
+                            moveFile(res.file, dest)
+                            out.add(
+                                ProducedFile(
+                                    name = name,
+                                    mimeType = mimeTypeFor(name),
+                                    filePath = dest.absolutePath,
+                                    sizeBytes = dest.length(),
+                                ),
+                            )
+                        }
+                        is ItemExecutionResult.Media -> {
+                            val name = dedupeFilename(
+                                assertSafeFilename(nameFor(task, resolved, res.item, res.usedPlan, res.file, totalFiles)),
+                                taken,
+                            )
+                            val dest = File(outputDir, name)
+                            moveFile(res.file, dest)
+                            out.add(
+                                ProducedFile(
+                                    name = name,
+                                    mimeType = mimeTypeFor(name),
+                                    filePath = dest.absolutePath,
+                                    sizeBytes = dest.length(),
+                                ),
+                            )
+                            if (res.subtitleFile != null && subtitles != null) {
+                                val subExt = ".${subtitles.format}"
+                                val subBase = if (Regex("""\.[^.]+$""").containsMatchIn(name)) {
+                                    name.replace(Regex("""\.[^.]+$"""), subExt)
+                                } else {
+                                    "$name$subExt"
+                                }
+                                val subName = dedupeFilename(assertSafeFilename(subtitleName(subBase, subtitles.lang)), taken)
+                                val subDest = File(outputDir, subName)
+                                moveFile(res.subtitleFile, subDest)
+                                out.add(
+                                    ProducedFile(
+                                        name = subName,
+                                        mimeType = mimeTypeFor(subName),
+                                        filePath = subDest.absolutePath,
+                                        sizeBytes = subDest.length(),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                scratchDir.deleteRecursively()
+                out
+            }
+            validateProduced(produced, config.maxFilesizeBytes, isCancelled)
+
+            if (produced.isEmpty()) {
+                throw seraError(SeraErrorCode.MEDIA_UNAVAILABLE, detail = "job produced no files")
+            }
+            TaskExecutionOutcome.JobFiles(
+                files = produced,
+                cleanupDirPath = workspaceDir.absolutePath,
+            )
+        } catch (error: Throwable) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { workspaceDir.deleteRecursively() }
+            }
+            throw error
         }
-        return TaskExecutionOutcome.JobFiles(
-            files = produced,
-            cleanupDirPath = workspaceDir.absolutePath,
-        )
     }
 
     private suspend fun processSingleItem(
@@ -1016,7 +1026,11 @@ class SeraNodeTaskRunner(
         val combinedCancelled = { isCancelled() || stalled.get() }
         val sectionOk = coroutineScope {
             val watcher = launch {
-                watchDirectoryGrowth(itemScratch, SECTION_STALL_MS) { stalled.set(true) }
+                watchDirectoryGrowth(
+                    directory = itemScratch,
+                    startupGraceMs = SECTION_STARTUP_GRACE_MS,
+                    stallMs = SECTION_STALL_MS,
+                ) { stalled.set(true) }
             }
             try {
                 downloadWithSameHeight(
@@ -1549,12 +1563,16 @@ fun sectionIsUsable(
 
 private suspend fun CoroutineScope.watchDirectoryGrowth(
     directory: File,
+    startupGraceMs: Long,
     stallMs: Long,
     onStall: () -> Unit,
 ) {
-    var lastSize = -1L
-    var since = System.currentTimeMillis()
-    val pollMs = min(1_000L, max(50L, stallMs / 4L))
+    var lastSize = 0L
+    var sawBytes = false
+    var sinceNs = System.nanoTime()
+    val startupGraceNs = TimeUnit.MILLISECONDS.toNanos(startupGraceMs)
+    val stallNs = TimeUnit.MILLISECONDS.toNanos(stallMs)
+    val pollMs = min(1_000L, max(50L, min(startupGraceMs, stallMs) / 4L))
     while (isActive) {
         delay(pollMs)
         val current = withContext(Dispatchers.IO) {
@@ -1563,12 +1581,28 @@ private suspend fun CoroutineScope.watchDirectoryGrowth(
                 ?.sumOf { it.length() }
                 ?: 0L
         }
-        if (current != lastSize) {
-            lastSize = current
-            since = System.currentTimeMillis()
-        } else if (System.currentTimeMillis() - since >= stallMs) {
-            onStall()
-            return
+        if (current > 0L) {
+            if (!sawBytes || current != lastSize) {
+                sawBytes = true
+                lastSize = current
+                sinceNs = System.nanoTime()
+            } else if (System.nanoTime() - sinceNs >= stallNs) {
+                onStall()
+                return
+            }
+        } else if (!sawBytes) {
+            if (System.nanoTime() - sinceNs >= startupGraceNs) {
+                onStall()
+                return
+            }
+        } else {
+            if (current != lastSize) {
+                lastSize = current
+                sinceNs = System.nanoTime()
+            } else if (System.nanoTime() - sinceNs >= stallNs) {
+                onStall()
+                return
+            }
         }
     }
 }

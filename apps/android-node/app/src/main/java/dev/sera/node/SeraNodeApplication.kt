@@ -52,14 +52,7 @@ class SeraNodeApplication : Application() {
             "SERVICE",
             "SERA Node v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) initialized",
         )
-        appScope.launch {
-            try {
-                ServiceLocator.preferences(this@SeraNodeApplication).migratePlaintextSecretsIfNeeded()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Throwable) {
-            }
-        }
+        ServiceLocator.preferences(this).scheduleLegacyMigrationIfNeeded()
         ensureOrphanReapStarted(
             scope = appScope,
             cacheRoot = cacheDir,

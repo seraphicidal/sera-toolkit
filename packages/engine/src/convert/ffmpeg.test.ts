@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildArgs, type ConvertRequest, type ProbeResult } from './ffmpeg.js';
+import { escapeMetadata } from './tags.js';
 
 function makeRequest(spec: ConvertRequest['spec'], output = '/tmp/out.mp4'): ConvertRequest {
   return {
@@ -59,5 +60,28 @@ describe('ffmpeg buildArgs stream copy vs transcode', () => {
     );
     expect(args).toContain('libvpx-vp9');
     expect(args).toContain('libopus');
+  });
+
+  it('only emits -id3v2_version 3 for mp3 audio conversions', () => {
+    const source: ProbeResult = { audio: { codec: 'aac', bitrate: 192_000 } };
+    const mp3Args = buildArgs(
+      makeRequest({ kind: 'audio', container: 'mp3', bitrateKbps: 192 }, '/tmp/out.mp3'),
+      source,
+    );
+    expect(mp3Args).toContain('-id3v2_version');
+
+    for (const container of ['m4a', 'opus', 'wav', 'flac', 'ogg', 'aac'] as const) {
+      const otherArgs = buildArgs(
+        makeRequest({ kind: 'audio', container }, `/tmp/out.${container}`),
+        source,
+      );
+      expect(otherArgs, container).not.toContain('-id3v2_version');
+    }
+  });
+
+  it('normalizes CRLF and CR newlines in escapeMetadata before escaping', () => {
+    expect(escapeMetadata('Line 1\r\nLine 2\rLine 3=a;b#c\\d')).toBe(
+      'Line 1\\\nLine 2\\\nLine 3\\=a\\;b\\#c\\\\d',
+    );
   });
 });

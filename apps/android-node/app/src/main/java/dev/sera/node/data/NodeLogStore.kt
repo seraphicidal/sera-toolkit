@@ -54,14 +54,13 @@ class NodeLogStore(
             tag = tag.take(32),
             message = boundedMessage,
         )
-        val snapshot = synchronized(lock) {
+        synchronized(lock) {
             while (buffer.size >= maxEntries) {
                 buffer.removeFirst()
             }
             buffer.addLast(entry)
-            ArrayList(buffer)
+            _entries.value = ArrayList(buffer)
         }
-        _entries.value = snapshot
     }
 
     fun debug(tag: String, message: String) = append(LogLevel.DEBUG, tag, message)
@@ -75,23 +74,22 @@ class NodeLogStore(
     fun clear() {
         synchronized(lock) {
             buffer.clear()
+            _entries.value = emptyList()
         }
-        _entries.value = emptyList()
     }
 
     fun clearAndSnapshot(): List<LogEntry> {
-        val previous = synchronized(lock) {
+        return synchronized(lock) {
             val copy = ArrayList(buffer)
             buffer.clear()
+            _entries.value = emptyList()
             copy
         }
-        _entries.value = emptyList()
-        return previous
     }
 
     fun restore(entries: List<LogEntry>) {
         if (entries.isEmpty()) return
-        val snapshot = synchronized(lock) {
+        synchronized(lock) {
             val merged = LinkedHashMap<Long, LogEntry>(entries.size + buffer.size)
             for (item in entries) {
                 merged[item.id] = item
@@ -109,9 +107,8 @@ class NodeLogStore(
             buffer.addAll(trimmed)
             val maxId = trimmed.maxOfOrNull { it.id } ?: 0L
             nextId.updateAndGet { current -> maxOf(current, maxId + 1L) }
-            ArrayList(buffer)
+            _entries.value = ArrayList(buffer)
         }
-        _entries.value = snapshot
     }
 
     fun exportText(): String {

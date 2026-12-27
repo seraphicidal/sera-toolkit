@@ -7,6 +7,9 @@ import type {
   MediaInfo,
   ServiceInfo,
 } from '@sera/contracts/types';
+import { createTimeoutSignal } from './abort';
+
+const DEFAULT_TIMEOUT_MS = 30_000;
 
 export class ApiError extends Error {
   readonly code: JobError['code'];
@@ -29,9 +32,21 @@ const NETWORK_FAILURE: JobError = {
   retryable: true,
 };
 
+const TIMEOUT_FAILURE: JobError = {
+  code: 'TIMEOUT',
+  message: 'The request timed out.',
+  hint: 'Please try again in a moment.',
+  retryable: true,
+};
+
 function isAbortError(caught: unknown, signal?: AbortSignal | null): boolean {
   if (signal?.aborted) return true;
-  return caught instanceof Error && caught.name === 'AbortError';
+  return (
+    typeof caught === 'object' &&
+    caught !== null &&
+    'name' in caught &&
+    (caught as { readonly name?: unknown }).name === 'AbortError'
+  );
 }
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
@@ -79,10 +94,20 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   }
 }
 
-export function getServiceInfo(signal?: AbortSignal): Promise<ServiceInfo> {
-  return call<ServiceInfo>('/api/info', {
-    ...(signal ? { signal } : {}),
-  });
+export async function getServiceInfo(signal?: AbortSignal): Promise<ServiceInfo> {
+  const timeout = createTimeoutSignal(signal, DEFAULT_TIMEOUT_MS);
+  try {
+    return await call<ServiceInfo>('/api/info', {
+      signal: timeout.signal,
+    });
+  } catch (caught) {
+    if (timeout.signal.aborted && !signal?.aborted) {
+      throw new ApiError(TIMEOUT_FAILURE);
+    }
+    throw caught;
+  } finally {
+    timeout.cleanup();
+  }
 }
 
 export function resolveMedia(url: string, signal?: AbortSignal): Promise<MediaInfo> {
@@ -101,12 +126,22 @@ export function importMedia(request: ImportRequest, signal?: AbortSignal): Promi
   });
 }
 
-export function createJob(request: CreateJobRequest, signal?: AbortSignal): Promise<Job> {
-  return call<Job>('/api/jobs', {
-    method: 'POST',
-    body: JSON.stringify(request),
-    ...(signal ? { signal } : {}),
-  });
+export async function createJob(request: CreateJobRequest, signal?: AbortSignal): Promise<Job> {
+  const timeout = createTimeoutSignal(signal, DEFAULT_TIMEOUT_MS);
+  try {
+    return await call<Job>('/api/jobs', {
+      method: 'POST',
+      body: JSON.stringify(request),
+      signal: timeout.signal,
+    });
+  } catch (caught) {
+    if (timeout.signal.aborted && !signal?.aborted) {
+      throw new ApiError(TIMEOUT_FAILURE);
+    }
+    throw caught;
+  } finally {
+    timeout.cleanup();
+  }
 }
 
 export function getJob(id: string, signal?: AbortSignal): Promise<Job> {
@@ -117,5 +152,8 @@ export function getJob(id: string, signal?: AbortSignal): Promise<Job> {
 }
 
 export async function cancelJob(id: string): Promise<void> {
-  await fetch(`/api/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
+  await fetch(`/api/jobs/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    keepalive: true,
+  }).catch(() => undefined);
 }

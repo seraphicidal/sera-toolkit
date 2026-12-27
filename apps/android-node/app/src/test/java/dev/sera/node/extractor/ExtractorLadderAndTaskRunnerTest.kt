@@ -1002,7 +1002,7 @@ class ExtractorLadderAndTaskRunnerTest {
         )
         val dlArgsIdx = args.indexOf("--downloader-args")
         assertTrue(dlArgsIdx >= 0)
-        assertEquals("ffmpeg_i:-protocol_whitelist http,https,tls,tcp,httpproxy", args[dlArgsIdx + 1])
+        assertEquals("ffmpeg_i:-protocol_whitelist http,https,tls,tcp,httpproxy,crypto", args[dlArgsIdx + 1])
         val addHeaderIdx = args.indexOf("--add-header")
         assertTrue(addHeaderIdx >= 0)
         assertEquals("Referer:https://page.example.com/watch", args[addHeaderIdx + 1])
@@ -1021,5 +1021,119 @@ class ExtractorLadderAndTaskRunnerTest {
         assertEquals(200, response.status)
         assertTrue(response.body.contains("https://www.instagram.com/reel/ABC123/"))
         assertTrue(response.body.toByteArray().size <= 4096)
+    }
+
+    @Test
+    fun redditShortlinkEmbedUsesCommentsPathAndDirectExtractorFallsBackToRangeGetOn405() = runTest {
+        val requestedUrls = mutableListOf<String>()
+        val redditFetcher = object : HttpFetcher {
+            override suspend fun fetchText(
+                url: HttpUrl,
+                maxBytes: Long,
+                headers: Map<String, String>,
+                keepCookies: Boolean,
+                allowPrivateAddresses: Boolean,
+                timeoutMs: Long,
+                userAgent: String,
+                isCancelled: () -> Boolean,
+            ): HttpTextResponse {
+                requestedUrls.add(url.toString())
+                if (url.host == "embed.reddit.com") {
+                    return HttpTextResponse(
+                        body = """<img src="https://i.redd.it/sample123.jpg" />""",
+                        url = url.toString(),
+                    )
+                }
+                return HttpTextResponse(
+                    body = """{"title":"Shortlink Post","author_name":"poster"}""",
+                    url = url.toString(),
+                )
+            }
+
+            override suspend fun downloadDirect(
+                url: String,
+                destination: File,
+                maxBytes: Long,
+                timeoutMs: Long,
+                allowPrivateAddresses: Boolean,
+                allowUrl: (HttpUrl) -> Boolean,
+                isCancelled: () -> Boolean,
+                onProgress: (DirectDownloadProgress) -> Unit,
+            ): DirectDownloadResult = throw UnsupportedOperationException()
+        }
+        val redditCtx = ExtractionExecutionContext(
+            runtimeConfig = NodeRuntimeConfig(apiBaseUrl = "https://api.example.com", nodeToken = "tok"),
+            hotConfig = null,
+        )
+        val redditMedia = readRedditViaEmbed("https://redd.it/xyz789".toHttpUrl(), redditCtx, redditFetcher)
+        assertTrue(requestedUrls.contains("https://embed.reddit.com/comments/xyz789"))
+        assertEquals("Shortlink Post", redditMedia.title)
+        assertEquals("image", redditMedia.items.single().kind)
+
+        server.enqueue(MockResponse().setResponseCode(405))
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(206)
+                .addHeader("Content-Type", "video/mp4")
+                .addHeader("Content-Range", "bytes 0-0/2048")
+                .setBody("x"),
+        )
+        val directExtractor = DirectFileExtractor(
+            executor = object : MediaCommandExecutor {
+                override suspend fun dumpInfo(url: String, options: YtdlpProbeOptions) = throw UnsupportedOperationException()
+                override suspend fun download(options: YtdlpDownloadOptions) = Unit
+                override suspend fun downloadSubtitles(options: YtdlpSubtitleOptions) = throw UnsupportedOperationException()
+                override suspend fun probeMedia(path: File, timeoutMs: Long, isCancelled: () -> Boolean) = throw UnsupportedOperationException()
+                override suspend fun keyframeAtOrBefore(path: File, seconds: Double, timeoutMs: Long, isCancelled: () -> Boolean) = null
+                override suspend fun runFfmpeg(args: List<String>, workDir: File, timeoutMs: Long, onStdoutLine: ((String) -> Unit)?, isCancelled: () -> Boolean) = throw UnsupportedOperationException()
+            },
+            httpFetcher = OkHttpFetcher(OkHttpClient()),
+        )
+        val directRes = directExtractor.resolve(
+            server.url("/media/demo.mp4"),
+            ExtractionExecutionContext(
+                runtimeConfig = NodeRuntimeConfig(
+                    apiBaseUrl = "https://api.example.com",
+                    nodeToken = "tok",
+                    allowPrivateAddresses = true,
+                ),
+                hotConfig = null,
+            ),
+        )
+        assertEquals(2048L, directRes.media.items.single().filesizeBytes)
+        val headReq = server.takeRequest()
+        assertEquals("HEAD", headReq.method)
+        val getReq = server.takeRequest()
+        assertEquals("GET", getReq.method)
+        assertEquals("bytes=0-0", getReq.getHeader("Range"))
+
+        server.enqueue(MockResponse().setResponseCode(200).setBody("User-agent: *\nDisallow: /\n"))
+        val genericExtractor = GenericExtractor(
+            executor = object : MediaCommandExecutor {
+                override suspend fun dumpInfo(url: String, options: YtdlpProbeOptions) = throw UnsupportedOperationException()
+                override suspend fun download(options: YtdlpDownloadOptions) = Unit
+                override suspend fun downloadSubtitles(options: YtdlpSubtitleOptions) = throw UnsupportedOperationException()
+                override suspend fun probeMedia(path: File, timeoutMs: Long, isCancelled: () -> Boolean) = throw UnsupportedOperationException()
+                override suspend fun keyframeAtOrBefore(path: File, seconds: Double, timeoutMs: Long, isCancelled: () -> Boolean) = null
+                override suspend fun runFfmpeg(args: List<String>, workDir: File, timeoutMs: Long, onStdoutLine: ((String) -> Unit)?, isCancelled: () -> Boolean) = throw UnsupportedOperationException()
+            },
+            httpFetcher = OkHttpFetcher(OkHttpClient()),
+        )
+        val robotsEx = org.junit.Assert.assertThrows(SeraException::class.java) {
+            kotlinx.coroutines.runBlocking {
+                genericExtractor.resolve(
+                    server.url("/private-page"),
+                    ExtractionExecutionContext(
+                        runtimeConfig = NodeRuntimeConfig(
+                            apiBaseUrl = "https://api.example.com",
+                            nodeToken = "tok",
+                            allowPrivateAddresses = true,
+                        ),
+                        hotConfig = null,
+                    ),
+                )
+            }
+        }
+        assertEquals(SeraErrorCode.UNSUPPORTED_SOURCE, robotsEx.code)
     }
 }

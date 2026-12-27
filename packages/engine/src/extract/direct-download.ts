@@ -5,7 +5,7 @@ import { Transform } from 'node:stream';
 import type { Dispatcher } from 'undici';
 import { seraError, SeraError } from '../errors.js';
 import { sanitizeFetchHeaders, toRequestHeaders, type FetchHeaders } from '../providers/types.js';
-import { discard, header, safeOpen } from '../security/http.js';
+import { createDecompressors, discard, header, safeOpen } from '../security/http.js';
 
 export interface DirectDownloadRequest {
   readonly url: string;
@@ -50,7 +50,10 @@ export async function downloadDirect(
         }
       : {}),
   });
-  const requestHeaders = toRequestHeaders(safeHeaders);
+  const requestHeaders: Record<string, string> = {
+    ...(toRequestHeaders(safeHeaders) ?? {}),
+    'accept-encoding': 'identity',
+  };
   const opened = await safeOpen(new URL(request.url), {
     dispatcher: request.dispatcher,
     timeoutMs: request.timeoutMs,
@@ -58,7 +61,7 @@ export async function downloadDirect(
     ...(request.allowPrivateAddresses !== undefined
       ? { allowPrivateAddresses: request.allowPrivateAddresses }
       : {}),
-    ...(requestHeaders ? { headers: requestHeaders } : {}),
+    headers: requestHeaders,
     ...(request.signal ? { signal: request.signal } : {}),
   });
 
@@ -69,8 +72,11 @@ export async function downloadDirect(
     });
   }
 
+  const contentEncoding = header(opened.headers, 'content-encoding')?.trim().toLowerCase();
+  const decoders = createDecompressors(contentEncoding);
+  const isEncoded = Boolean(contentEncoding && contentEncoding !== 'identity');
   const declared = Number(header(opened.headers, 'content-length'));
-  const bytesTotal = Number.isFinite(declared) && declared > 0 ? declared : undefined;
+  const bytesTotal = !isEncoded && Number.isFinite(declared) && declared > 0 ? declared : undefined;
   if (bytesTotal && bytesTotal > request.maxBytes) {
     discard(opened.body);
     throw seraError('TOO_LARGE', { detail: `content-length ${bytesTotal} > ${request.maxBytes}` });
@@ -107,9 +113,12 @@ export async function downloadDirect(
 
   try {
     await pipeline(
-      opened.body,
-      meter,
-      createWriteStream(request.destination, { highWaterMark: 512 * 1024 }),
+      [
+        opened.body,
+        ...decoders,
+        meter,
+        createWriteStream(request.destination, { highWaterMark: 512 * 1024 }),
+      ],
       {
         ...(request.signal ? { signal: request.signal } : {}),
       },
@@ -135,8 +144,6 @@ export async function downloadDirect(
     throw seraError('MEDIA_UNAVAILABLE', { detail: 'server returned an empty file' });
   }
 
-  const contentEncoding = header(opened.headers, 'content-encoding')?.trim().toLowerCase();
-  const isEncoded = Boolean(contentEncoding && contentEncoding !== 'identity');
   if (bytesTotal !== undefined && !isEncoded && received !== bytesTotal) {
     await rm(request.destination, { force: true }).catch(() => undefined);
     throw seraError('NETWORK_ERROR', {

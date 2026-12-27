@@ -37,6 +37,13 @@ internal class InMemoryDownloadTaskStore(
         }
     }
 
+    override suspend fun completeTaskWithHistory(taskId: String, entry: HistoryEntry) {
+        mutex.withLock {
+            historyEntries.add(entry)
+            tasksFlow.value = tasksFlow.value.filterNot { it.id == taskId }
+        }
+    }
+
     fun snapshotTasks(): List<DownloadTaskRecord> = tasksFlow.value
 
     fun snapshotHistory(): List<HistoryEntry> = historyEntries.toList()

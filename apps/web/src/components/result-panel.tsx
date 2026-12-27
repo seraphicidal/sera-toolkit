@@ -5,6 +5,8 @@ import type { Job } from '@sera/contracts/types';
 import { AlertIcon, CheckIcon, CopyIcon, DownloadIcon, PlayIcon } from './icons';
 import { formatBytes, isSafeDownloadPath, pluralize } from '@/lib/format';
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
 function absoluteUrl(path: string): string {
   if (typeof window === 'undefined') return path;
   return `${window.location.origin}${path}`;
@@ -110,16 +112,37 @@ export function ResultPanel({
   }, [result, expired]);
 
   useEffect(() => {
-    if (!result || expired) return undefined;
+    if (!result || expired || !Number.isFinite(expiresMs)) return undefined;
     let timer: ReturnType<typeof setInterval> | undefined;
+    let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleExpiry = () => {
+      if (expiryTimer) clearTimeout(expiryTimer);
+      expiryTimer = undefined;
+      const remaining = expiresMs - Date.now();
+      if (remaining <= 0) {
+        setNow(Date.now());
+        return;
+      }
+      expiryTimer = setTimeout(
+        () => {
+          const current = Date.now();
+          setNow(current);
+          if (current < expiresMs) scheduleExpiry();
+        },
+        Math.min(remaining, MAX_TIMEOUT_MS),
+      );
+    };
     const start = () => {
       if (timer || document.visibilityState !== 'visible') return;
       setNow(Date.now());
       timer = setInterval(() => setNow(Date.now()), 30_000);
+      scheduleExpiry();
     };
     const stop = () => {
       if (timer) clearInterval(timer);
       timer = undefined;
+      if (expiryTimer) clearTimeout(expiryTimer);
+      expiryTimer = undefined;
     };
     const onVisibility = () => (document.visibilityState === 'visible' ? start() : stop());
     start();
@@ -128,7 +151,7 @@ export function ResultPanel({
       stop();
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [result, expired]);
+  }, [result, expired, expiresMs]);
 
   const announceCopy = (message: string, isFailure: boolean) => {
     setCopyStatus(message);

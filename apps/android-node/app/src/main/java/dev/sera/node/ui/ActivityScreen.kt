@@ -66,6 +66,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dev.sera.node.data.ActivitySyncState
 import dev.sera.node.data.TaskActivityStore
 import dev.sera.node.model.TaskActivityEntry
@@ -116,11 +119,14 @@ fun ActivityScreen(
     var editingLabelDraft by rememberSaveable { mutableStateOf("") }
     var showClearConfirm by rememberSaveable { mutableStateOf(false) }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(entries.size, syncState.lastSyncedAtMs) {
-        while (true) {
-            nowMs = System.currentTimeMillis()
-            delay(15_000L)
+    LaunchedEffect(lifecycleOwner, entries.size, syncState.lastSyncedAtMs) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                nowMs = System.currentTimeMillis()
+                delay(15_000L)
+            }
         }
     }
 

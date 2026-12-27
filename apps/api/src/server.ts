@@ -24,7 +24,7 @@ export async function buildServer(engine: SeraEngine): Promise<FastifyInstance> 
       : config.trustProxy;
 
   const requestTimeout = config.extractionNodes.enabled
-    ? Math.min(Math.max(60_000, config.jobTimeoutSeconds * 1000), 15 * 60_000)
+    ? Math.max(15 * 60_000, config.jobTimeoutSeconds * 1000)
     : 60_000;
 
   const app = Fastify({

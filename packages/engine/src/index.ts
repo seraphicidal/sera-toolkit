@@ -208,6 +208,7 @@ export {
   bestVideoPerHeight,
   nativeContainer,
   fitsInMp4,
+  fitsInWebm,
   estimateSize,
   audioBitrateChoices,
   type UsableFormat,

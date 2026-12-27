@@ -429,8 +429,7 @@ async function serveJobFile(
     ) => {
       streamHandedOff = true;
       let recorded = false;
-      const finalize = () => {
-        releaseLease();
+      const recordUsage = () => {
         if (!counted || recorded) return;
         recorded = true;
         const bytes = Math.min(expectedBytes, stream.bytesRead);
@@ -443,10 +442,19 @@ async function serveJobFile(
           })
           .catch(() => undefined);
       };
-      stream.once('close', finalize);
-      stream.once('error', releaseLease);
-      reply.raw.once('close', finalize);
-      reply.raw.once('finish', finalize);
+      const onReplyClose = () => {
+        if (!reply.raw.writableFinished && !stream.destroyed) {
+          stream.destroy();
+        }
+      };
+      stream.once('close', () => {
+        reply.raw.removeListener('close', onReplyClose);
+        reply.raw.removeListener('finish', recordUsage);
+        recordUsage();
+        releaseLease();
+      });
+      reply.raw.once('close', onReplyClose);
+      reply.raw.once('finish', recordUsage);
       return stream;
     };
 

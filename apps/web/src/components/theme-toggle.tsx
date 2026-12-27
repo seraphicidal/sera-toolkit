@@ -3,9 +3,7 @@
 import { useEffect, useState } from 'react';
 import { MonitorIcon, MoonIcon, SunIcon } from './icons';
 import { cx, stepRadio } from '@/lib/format';
-import { THEME_STORAGE_KEY, themeScript } from '@/lib/theme-script';
-
-export { themeScript };
+import { THEME_STORAGE_KEY } from '@/lib/theme-script';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
 

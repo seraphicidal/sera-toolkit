@@ -186,9 +186,19 @@ function convertedVideoPlan(
 export async function probeHeadOrRange(
   url: URL,
   context: ProviderContext,
-): Promise<{ status: number; contentType?: string; contentLength?: number; url: string }> {
+): Promise<{
+  status: number;
+  contentType?: string;
+  contentLength?: number;
+  contentDisposition?: string;
+  url: string;
+}> {
   const head = await context.head(url);
-  if ((head.status === 405 || head.status === 403 || head.status === 501) && context.open) {
+  if (
+    !head.usedRangeFallback &&
+    (head.status === 405 || head.status === 403 || head.status === 501) &&
+    context.open
+  ) {
     const opened = await context.open(url, {
       method: 'GET',
       headers: { range: 'bytes=0-0' },
@@ -196,6 +206,7 @@ export async function probeHeadOrRange(
     });
     discard(opened.body);
     const contentType = header(opened.headers, 'content-type');
+    const contentDisposition = header(opened.headers, 'content-disposition');
     const contentRange = header(opened.headers, 'content-range');
     const rangeMatch = contentRange ? /^bytes\s+\d+-\d+\/(\d+)$/i.exec(contentRange.trim()) : null;
     const rangeTotal = rangeMatch?.[1] ? Number(rangeMatch[1]) : NaN;
@@ -211,6 +222,7 @@ export async function probeHeadOrRange(
       status: opened.status === 206 ? 200 : opened.status,
       ...(contentType ? { contentType } : {}),
       ...(contentLength !== undefined ? { contentLength } : {}),
+      ...(contentDisposition ? { contentDisposition } : {}),
       url: opened.url,
     };
   }

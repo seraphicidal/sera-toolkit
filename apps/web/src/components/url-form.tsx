@@ -37,6 +37,11 @@ export const UrlForm = memo(function UrlForm({
   readonly disabled?: boolean;
 }) {
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const lastWidthRef = useRef(0);
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
   const pasteHintTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [canPaste, setCanPaste] = useState(false);
   const [pasteHint, setPasteHint] = useState('');
@@ -44,7 +49,7 @@ export const UrlForm = memo(function UrlForm({
 
   const syncHeight = useCallback((el: HTMLTextAreaElement | null) => {
     if (!el) return;
-    if (!el.value.includes('\n') && el.value.length < 36) {
+    if (!el.value || (!el.value.includes('\n') && el.value.length < 36 && el.clientWidth >= 380)) {
       el.style.height = `${MIN_TEXTAREA_HEIGHT}px`;
       return;
     }
@@ -72,7 +77,13 @@ export const UrlForm = memo(function UrlForm({
     const el = inputRef.current;
     let observer: ResizeObserver | undefined;
     if (el && typeof ResizeObserver !== 'undefined') {
-      observer = new ResizeObserver(() => syncHeight(el));
+      lastWidthRef.current = el.clientWidth;
+      observer = new ResizeObserver(() => {
+        if (el.clientWidth !== lastWidthRef.current) {
+          lastWidthRef.current = el.clientWidth;
+          syncHeight(el);
+        }
+      });
       observer.observe(el);
     }
 
@@ -121,6 +132,7 @@ export const UrlForm = memo(function UrlForm({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
+    if (event.nativeEvent.isComposing) return;
     if (event.key !== 'Enter') return;
     if (event.metaKey || event.ctrlKey) {
       event.preventDefault();
@@ -136,9 +148,11 @@ export const UrlForm = memo(function UrlForm({
   };
 
   const paste = async (): Promise<void> => {
+    if (busyRef.current || disabledRef.current) return;
     setPasteHint('');
     try {
       const trimmed = (await navigator.clipboard.readText()).trim();
+      if (busyRef.current || disabledRef.current) return;
       if (!trimmed) {
         inputRef.current?.focus();
         return;
@@ -161,6 +175,7 @@ export const UrlForm = memo(function UrlForm({
       inputRef.current?.focus();
       onSubmit(cleaned);
     } catch {
+      if (busyRef.current || disabledRef.current) return;
       inputRef.current?.focus();
       showPasteFallbackHint();
     }

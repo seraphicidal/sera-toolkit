@@ -49,6 +49,7 @@ current.updatedAt = ARGV[4]
 if current.spec then
   current.spec.resolvedMedia = nil
   current.spec.rawInfoJson = nil
+  current.spec.rawInfoUrl = nil
 end
 local encoded = cjson.encode(current)
 redis.call('set', KEYS[1], encoded, 'EX', ARGV[2])
@@ -170,6 +171,7 @@ export class RedisJobBackend implements JobBackend {
     const {
       resolvedMedia: _droppedMedia,
       rawInfoJson: _droppedInfo,
+      rawInfoUrl: _droppedInfoUrl,
       resolvedAt: _droppedAt,
       ...slimSpec
     } = record.spec;

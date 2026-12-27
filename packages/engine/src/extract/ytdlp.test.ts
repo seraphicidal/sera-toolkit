@@ -1017,4 +1017,50 @@ describe('GenericProvider universal extraction waterfall', () => {
     });
     expect(media.thumbnailUrl).toBeUndefined();
   });
+
+  it('selects webm for VP9+Opus and mkv for H.264+Opus DASH manifests', async () => {
+    const dashXml = [
+      '<?xml version="1.0"?>',
+      '<MPD mediaPresentationDuration="PT30S">',
+      '<Period>',
+      '<AdaptationSet mimeType="video/mp4">',
+      '<Representation id="v1" width="1920" height="1080" bandwidth="4000000" codecs="avc1.640028"/>',
+      '<Representation id="v2" width="1280" height="720" bandwidth="2000000" codecs="vp09.00.40.08"/>',
+      '</AdaptationSet>',
+      '<AdaptationSet mimeType="audio/webm">',
+      '<Representation id="a1" bandwidth="128000" codecs="opus"/>',
+      '</AdaptationSet>',
+      '</Period>',
+      '</MPD>',
+    ].join('');
+
+    const dashContext: ProviderContext = {
+      config: baseCfg,
+      logger: silentLogger(),
+      fetchText: (target) => {
+        if (target.pathname === '/robots.txt') {
+          return Promise.resolve({ body: '', url: target.toString() });
+        }
+        return Promise.resolve({ body: dashXml, url: target.toString() });
+      },
+      probe: () => Promise.reject(new Error('unused')),
+      head: () => Promise.reject(new Error('unused')),
+    };
+
+    const media = await provider.resolve(
+      new URL('https://cdn.example/video/manifest.mpd'),
+      dashContext,
+    );
+    const videoPlans = media.items[0]!.plans.filter((p) => p.kind === 'video');
+    expect(videoPlans[0]).toMatchObject({
+      label: '1080p',
+      container: 'mkv',
+      fetch: { merge: 'mkv' },
+    });
+    expect(videoPlans[1]).toMatchObject({
+      label: '720p',
+      container: 'webm',
+      fetch: { merge: 'webm' },
+    });
+  });
 });

@@ -2,6 +2,7 @@ package dev.sera.node.extractor
 
 import dev.sera.node.model.ConversionSpec
 import dev.sera.node.model.RemoteTrimRange
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -187,5 +188,145 @@ class ErrorClassificationAndUtilsTest {
         )
         assertFalse(suppressedArgs.contains("--remote-components"))
         assertTrue(suppressedArgs.contains("--no-remote-components"))
+    }
+
+    @Test
+    fun buildsYtdlpDownloadArgsPreservingHotConfigFlagsAndCryptoWhitelist() {
+        val defaultArgs = YtdlpCommandBuilder.buildDownloadArgs(
+            options = YtdlpDownloadOptions(
+                url = "https://www.youtube.com/watch?v=abc",
+                format = "best",
+                workdir = File("/tmp/work"),
+                outputTemplate = "media.%(ext)s",
+                timeoutMs = 60_000L,
+            ),
+            runtimePaths = YtdlpRuntimePaths(),
+        )
+        assertEquals(1, defaultArgs.count { it == "--concurrent-fragments" })
+        assertEquals("4", defaultArgs[defaultArgs.indexOf("--concurrent-fragments") + 1])
+        assertEquals(1, defaultArgs.count { it == "--buffer-size" })
+        assertEquals("64K", defaultArgs[defaultArgs.indexOf("--buffer-size") + 1])
+        val whitelistIdx = defaultArgs.indexOf("--downloader-args")
+        assertTrue(whitelistIdx >= 0)
+        assertEquals(
+            "ffmpeg_i:-protocol_whitelist http,https,tls,tcp,httpproxy,crypto",
+            defaultArgs[whitelistIdx + 1],
+        )
+
+        val longFlagOverrideArgs = YtdlpCommandBuilder.buildDownloadArgs(
+            options = YtdlpDownloadOptions(
+                url = "https://www.youtube.com/watch?v=abc",
+                format = "best",
+                workdir = File("/tmp/work"),
+                outputTemplate = "media.%(ext)s",
+                timeoutMs = 60_000L,
+                extraArgs = listOf("--concurrent-fragments", "8", "--buffer-size", "128K"),
+            ),
+            runtimePaths = YtdlpRuntimePaths(),
+        )
+        assertEquals(1, longFlagOverrideArgs.count { it == "--concurrent-fragments" })
+        assertEquals("8", longFlagOverrideArgs[longFlagOverrideArgs.indexOf("--concurrent-fragments") + 1])
+        assertEquals(1, longFlagOverrideArgs.count { it == "--buffer-size" })
+        assertEquals("128K", longFlagOverrideArgs[longFlagOverrideArgs.indexOf("--buffer-size") + 1])
+
+        val shortFlagOverrideArgs = YtdlpCommandBuilder.buildDownloadArgs(
+            options = YtdlpDownloadOptions(
+                url = "https://www.youtube.com/watch?v=abc",
+                format = "best",
+                workdir = File("/tmp/work"),
+                outputTemplate = "media.%(ext)s",
+                timeoutMs = 60_000L,
+                extraArgs = listOf("-N", "6"),
+            ),
+            runtimePaths = YtdlpRuntimePaths(),
+        )
+        assertEquals(0, shortFlagOverrideArgs.count { it == "--concurrent-fragments" })
+        assertEquals(1, shortFlagOverrideArgs.count { it == "-N" })
+        assertEquals("6", shortFlagOverrideArgs[shortFlagOverrideArgs.indexOf("-N") + 1])
+    }
+
+    @Test
+    fun buildsFfmpegArgsWithMp3Id3M4aFaststartMp4RemuxSnUppercaseAudioCopyAndStripsCrMetadata() = runTest {
+        val processor = FfmpegMediaProcessor(
+            object : MediaCommandExecutor {
+                override suspend fun dumpInfo(url: String, options: YtdlpProbeOptions) = throw UnsupportedOperationException()
+                override suspend fun download(options: YtdlpDownloadOptions) = Unit
+                override suspend fun downloadSubtitles(options: YtdlpSubtitleOptions) = throw UnsupportedOperationException()
+                override suspend fun probeMedia(path: File, timeoutMs: Long, isCancelled: () -> Boolean) = FfprobeResult(
+                    durationSeconds = 30.0,
+                    video = FfprobeVideoStream("h264", 1280, 720),
+                    audio = FfprobeAudioStream("aac", 2, 44100),
+                )
+                override suspend fun keyframeAtOrBefore(path: File, seconds: Double, timeoutMs: Long, isCancelled: () -> Boolean) = 10.0
+                override suspend fun runFfmpeg(args: List<String>, workDir: File, timeoutMs: Long, onStdoutLine: ((String) -> Unit)?, isCancelled: () -> Boolean) =
+                    CommandOutput(0, "", "")
+            },
+        )
+
+        val mp3Args = processor.buildConvertArgs(
+            input = File("in.webm"),
+            output = File("out.mp3"),
+            spec = ConversionSpec.Audio("mp3", 192),
+            source = FfprobeResult(audio = FfprobeAudioStream("opus")),
+        )
+        assertTrue(mp3Args.contains("-id3v2_version"))
+        assertEquals("3", mp3Args[mp3Args.indexOf("-id3v2_version") + 1])
+        assertFalse(mp3Args.contains("-movflags"))
+
+        val m4aArgs = processor.buildConvertArgs(
+            input = File("in.mp4"),
+            output = File("out.m4a"),
+            spec = ConversionSpec.Audio("m4a", 256),
+            source = FfprobeResult(audio = FfprobeAudioStream("AAC")),
+        )
+        assertFalse(m4aArgs.contains("-id3v2_version"))
+        assertTrue(m4aArgs.contains("-movflags"))
+        assertEquals("+faststart", m4aArgs[m4aArgs.indexOf("-movflags") + 1])
+        assertEquals("copy", m4aArgs[m4aArgs.indexOf("-c:a") + 1])
+
+        val opusArgs = processor.buildConvertArgs(
+            input = File("in.webm"),
+            output = File("out.opus"),
+            spec = ConversionSpec.Audio("opus", 160),
+            source = FfprobeResult(audio = FfprobeAudioStream("OPUS")),
+        )
+        assertFalse(opusArgs.contains("-id3v2_version"))
+        assertFalse(opusArgs.contains("-movflags"))
+        assertEquals("copy", opusArgs[opusArgs.indexOf("-c:a") + 1])
+
+        val mp4RemuxArgs = processor.buildConvertArgs(
+            input = File("in.mkv"),
+            output = File("out.mp4"),
+            spec = ConversionSpec.Remux("mp4"),
+            source = FfprobeResult(),
+        )
+        assertTrue(mp4RemuxArgs.contains("-sn"))
+        assertTrue(mp4RemuxArgs.contains("-movflags"))
+        assertEquals("+faststart", mp4RemuxArgs[mp4RemuxArgs.indexOf("-movflags") + 1])
+
+        val mkvRemuxArgs = processor.buildConvertArgs(
+            input = File("in.webm"),
+            output = File("out.mkv"),
+            spec = ConversionSpec.Remux("mkv"),
+            source = FfprobeResult(),
+        )
+        assertFalse(mkvRemuxArgs.contains("-sn"))
+        assertFalse(mkvRemuxArgs.contains("-movflags"))
+
+        val escaped = escapeMetadata("Line1\r\nKey=Val;Semi#Hash\\Slash\rEnd")
+        assertFalse(escaped.contains('\r'))
+        assertEquals("Line1\\\nKey\\=Val\\;Semi\\#Hash\\\\SlashEnd", escaped)
+
+        val shortTrimEx = assertThrows(SeraException::class.java) {
+            kotlinx.coroutines.runBlocking {
+                processor.trimMedia(
+                    input = File("in.mp4"),
+                    output = File("out.mp4"),
+                    range = RemoteTrimRange(start = 10.0, end = 10.03),
+                    timeoutMs = 10_000L,
+                )
+            }
+        }
+        assertEquals(SeraErrorCode.CONVERSION_FAILED, shortTrimEx.code)
     }
 }

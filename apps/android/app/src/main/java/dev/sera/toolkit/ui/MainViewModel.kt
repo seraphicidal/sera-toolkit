@@ -235,6 +235,12 @@ class MainViewModel internal constructor(
 
     private fun resolveString(resId: Int, vararg args: Any): String = stringProvider(resId, args)
 
+    val loadedSettings: StateFlow<UserSettings?> = preferences.settings.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = null,
+    )
+
     val settings: StateFlow<UserSettings> = preferences.settings.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
@@ -307,10 +313,18 @@ class MainViewModel internal constructor(
 
     init {
         viewModelScope.launch {
+            var initialized = false
             preferences.settings
                 .map { it.serverUrl }
                 .distinctUntilChanged()
                 .collect { serverUrl ->
+                    if (initialized) {
+                        analyzeJob?.cancel()
+                        _homeState.update { state ->
+                            HomeUiState(urlInput = state.urlInput)
+                        }
+                    }
+                    initialized = true
                     _healthState.value = HealthState()
                     _serviceInfo.value = null
                     refreshServerStatus(serverUrl)
@@ -318,7 +332,7 @@ class MainViewModel internal constructor(
         }
     }
 
-    fun refreshServerStatus(serverUrl: String? = null) {
+    fun refreshServerStatus(serverUrl: String? = null, manual: Boolean = false) {
         statusJob?.cancel()
         statusJob = viewModelScope.launch {
             val resolvedServerUrl = serverUrl ?: preferences.settings.first().serverUrl
@@ -334,7 +348,14 @@ class MainViewModel internal constructor(
             _healthState.update { current ->
                 healthResult.fold(
                     onSuccess = { HealthModel.nextHealth(current, HealthObservation.Ok(it)) },
-                    onFailure = { HealthModel.nextHealth(current, HealthObservation.Failed) },
+                    onFailure = {
+                        val next = HealthModel.nextHealth(current, HealthObservation.Failed)
+                        if (manual && next.failures < HealthModel.FAILURES_BEFORE_DOWN) {
+                            HealthModel.nextHealth(next, HealthObservation.Failed)
+                        } else {
+                            next
+                        }
+                    },
                 )
             }
             infoResult.onSuccess { loaded ->
@@ -342,7 +363,7 @@ class MainViewModel internal constructor(
                 clampSelectionToLimit(loaded.limits.maxItemsPerJob)
             }
             val updated = _healthState.value
-            if (healthResult.isFailure && updated.light == HealthLight.UNKNOWN && updated.failures > 0) {
+            if (!manual && healthResult.isFailure && updated.failures in 1 until HealthModel.FAILURES_BEFORE_DOWN) {
                 delay(3_000L)
                 val retryResult = runCatchingCancellable { apiClient.fetchHealth(resolvedServerUrl) }
                 _healthState.update { current ->
@@ -446,17 +467,15 @@ class MainViewModel internal constructor(
 
     private fun analyzeUrl(cleanUrl: String, keepBatch: List<String> = emptyList()) {
         analyzeJob?.cancel()
+        _homeState.value = HomeUiState(
+            urlInput = cleanUrl,
+            analyzing = true,
+            analyzedUrl = cleanUrl,
+            batchUrls = keepBatch,
+        )
         analyzeJob = viewModelScope.launch {
             val currentSettings = preferences.settings.first()
             val serverUrl = currentSettings.serverUrl
-            _homeState.update {
-                HomeUiState(
-                    urlInput = cleanUrl,
-                    analyzing = true,
-                    analyzedUrl = cleanUrl,
-                    batchUrls = keepBatch,
-                )
-            }
             try {
                 val resolved = apiClient.resolveMedia(serverUrl, cleanUrl)
                 val limit = maxItemsPerJob

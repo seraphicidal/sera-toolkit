@@ -74,11 +74,30 @@ sealed interface ConnectionTestUiState {
 }
 
 @Immutable
+sealed interface SecretStorageState {
+    data object Healthy : SecretStorageState
+    data class Degraded(
+        val message: String,
+        val unreadableFields: Set<String> = emptySet(),
+    ) : SecretStorageState
+}
+
+@Immutable
 data class SecretStorageRePairState(
     val requiresRePair: Boolean = false,
     val message: String? = null,
     val unreadableFields: Set<String> = emptySet(),
-)
+) {
+    val storageState: SecretStorageState
+        get() = if (requiresRePair && !message.isNullOrBlank()) {
+            SecretStorageState.Degraded(
+                message = message,
+                unreadableFields = unreadableFields,
+            )
+        } else {
+            SecretStorageState.Healthy
+        }
+}
 
 class NodeViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
@@ -322,6 +341,7 @@ class NodeViewModel(application: Application) : AndroidViewModel(application) {
         themePreference: ThemePreference,
     ) {
         viewModelScope.launch {
+            val previousBaseUrl = settings.value.apiBaseUrl
             try {
                 preferences.saveConfiguration(
                     apiBaseUrl = apiBaseUrl,
@@ -347,6 +367,9 @@ class NodeViewModel(application: Application) : AndroidViewModel(application) {
                     themePreference = themePreference,
                 )
                 val updated = preferences.current()
+                if (updated.apiBaseUrl != previousBaseUrl) {
+                    activityStore.updateSyncState { it.copy(serverSupported = true, lastError = null) }
+                }
                 _secretStorageState.value = resolveSecretStorageState(updated.unreadableSecretFields)
                 logStore.info("NODE", "Configuration saved")
                 emitMessage("Settings saved")
@@ -371,9 +394,13 @@ class NodeViewModel(application: Application) : AndroidViewModel(application) {
     fun applyImportedEnvConfig(parsed: ParsedEnvConfig) {
         if (parsed.importedFields.isNotEmpty()) {
             viewModelScope.launch {
+                val previousBaseUrl = settings.value.apiBaseUrl
                 try {
                     preferences.applyImportedEnv(parsed)
                     val updated = preferences.current()
+                    if (updated.apiBaseUrl != previousBaseUrl) {
+                        activityStore.updateSyncState { it.copy(serverSupported = true, lastError = null) }
+                    }
                     _secretStorageState.value = resolveSecretStorageState(updated.unreadableSecretFields)
                     val summary = parsed.importedFields.joinToString(", ")
                     logStore.info("NODE", "Imported from .env: $summary")

@@ -625,7 +625,16 @@ export function createExtractionUpdatesService(
           throw seraError('TOO_LARGE', { detail: 'updates: artifact exceeds max size' });
         }
         hash.update(chunk);
-        await handle.write(chunk);
+        let offset = 0;
+        while (offset < chunk.byteLength) {
+          const { bytesWritten } = await handle.write(chunk, offset, chunk.byteLength - offset);
+          if (bytesWritten <= 0) {
+            throw seraError('PROVIDER_UNAVAILABLE', {
+              detail: 'updates: short write while caching artifact',
+            });
+          }
+          offset += bytesWritten;
+        }
       }
       await handle.close();
       handle = undefined;

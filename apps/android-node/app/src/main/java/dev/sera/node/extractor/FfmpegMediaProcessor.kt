@@ -70,10 +70,19 @@ class FfmpegMediaProcessor(
         when (spec) {
             is ConversionSpec.Audio -> {
                 args.addAll(audioArgs(spec, source.audio?.codec))
-                args.addAll(listOf("-map_metadata", "0", "-id3v2_version", "3"))
+                args.addAll(listOf("-map_metadata", "0"))
+                if (spec.container == "mp3") {
+                    args.addAll(listOf("-id3v2_version", "3"))
+                }
+                if (spec.container == "m4a") {
+                    args.addAll(listOf("-movflags", "+faststart"))
+                }
             }
             is ConversionSpec.Remux -> {
                 args.addAll(listOf("-c", "copy"))
+                if (spec.container == "mp4") {
+                    args.add("-sn")
+                }
                 if (spec.container == "mp4" || spec.container == "mov") {
                     args.addAll(listOf("-movflags", "+faststart"))
                 }
@@ -173,7 +182,8 @@ class FfmpegMediaProcessor(
 
     private fun audioArgs(spec: ConversionSpec.Audio, sourceAudioCodec: String?): List<String> {
         val copyable = COPYABLE_AUDIO[spec.container].orEmpty()
-        if (sourceAudioCodec != null && sourceAudioCodec in copyable) {
+        val normalizedCodec = sourceAudioCodec?.lowercase()
+        if (normalizedCodec != null && normalizedCodec in copyable) {
             return listOf("-vn", "-c:a", "copy")
         }
         val encoder = AUDIO_ENCODERS[spec.container]
@@ -273,6 +283,13 @@ class FfmpegMediaProcessor(
         }
         val copy = !hasVideo || copyIsAccurate(range.start, keyframe)
         val length = range.end?.minus(range.start)
+        if (length != null && (!length.isFinite() || length <= 0.05)) {
+            throw seraError(
+                SeraErrorCode.CONVERSION_FAILED,
+                message = "The selected trim range is too short.",
+                detail = "trim length must exceed 0.05s (got $length)",
+            )
+        }
 
         val args = mutableListOf(
             "-hide_banner",
@@ -421,6 +438,9 @@ class FfmpegMediaProcessor(
         if (extension == "mp3") {
             args.addAll(listOf("-id3v2_version", "3"))
         }
+        if (extension == "m4a") {
+            args.addAll(listOf("-movflags", "+faststart"))
+        }
         args.add(output.absolutePath)
 
         val result = executor.runFfmpeg(
@@ -490,8 +510,8 @@ private fun videoCodecArgs(extension: String): List<String> {
     )
 }
 
-private fun escapeMetadata(value: String): String =
-    value.replace(Regex("""[=;#\\\r\n]""")) { "\\${it.value}" }
+internal fun escapeMetadata(value: String): String =
+    value.replace("\r", "").replace(Regex("""[=;#\\\n]""")) { "\\${it.value}" }
 
 fun pictureBlock(jpeg: ByteArray, width: Int, height: Int): String {
     val mime = "image/jpeg".toByteArray(Charsets.US_ASCII)

@@ -47,6 +47,7 @@ export function HealthIndicator() {
   const [refreshing, setRefreshing] = useState(false);
   const lastPoll = useRef(0);
   const root = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const abortRef = useRef<AbortController | undefined>(undefined);
   const seqRef = useRef(0);
   const panelId = useId();
@@ -68,15 +69,30 @@ export function HealthIndicator() {
   }, []);
 
   useEffect(() => {
-    let timer: ReturnType<typeof setInterval> | undefined;
-    const start = () => {
-      if (timer || document.visibilityState !== 'visible') return;
-      if (Date.now() - lastPoll.current >= POLL_MS) void poll();
-      timer = setInterval(() => void poll(), POLL_MS);
-    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const stop = () => {
-      if (timer) clearInterval(timer);
+      if (timer !== undefined) clearTimeout(timer);
       timer = undefined;
+    };
+    const schedule = (delayMs: number) => {
+      stop();
+      if (document.visibilityState !== 'visible') return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (document.visibilityState !== 'visible') return;
+        void poll();
+        schedule(POLL_MS);
+      }, delayMs);
+    };
+    const start = () => {
+      if (timer !== undefined || document.visibilityState !== 'visible') return;
+      const elapsed = lastPoll.current > 0 ? Date.now() - lastPoll.current : POLL_MS;
+      if (elapsed >= POLL_MS) {
+        void poll();
+        schedule(POLL_MS);
+      } else {
+        schedule(Math.min(POLL_MS, Math.max(0, POLL_MS - elapsed)));
+      }
     };
     const onVisibility = () => (document.visibilityState === 'visible' ? start() : stop());
 
@@ -105,6 +121,7 @@ export function HealthIndicator() {
         event.stopPropagation();
         event.stopImmediatePropagation();
         setOpen(false);
+        triggerRef.current?.focus();
       }
     };
     const onPointer = (event: PointerEvent) => {
@@ -134,6 +151,7 @@ export function HealthIndicator() {
       }}
     >
       <button
+        ref={triggerRef}
         type="button"
         aria-label={summary}
         title={summary}

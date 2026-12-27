@@ -1,5 +1,6 @@
 import { lookup as dnsLookup, type LookupAddress } from 'node:dns';
-import type { Readable } from 'node:stream';
+import type { Readable, Transform } from 'node:stream';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import { Agent, buildConnector, request, type Dispatcher } from 'undici';
 import { seraError } from '../errors.js';
 import { isIpLiteral, isPublicAddress } from './ip.js';
@@ -286,11 +287,43 @@ function hopHeaders(
   return headers;
 }
 
+export function createDecompressors(contentEncoding: string | undefined): Transform[] {
+  if (!contentEncoding) return [];
+  const encodings = contentEncoding
+    .split(',')
+    .map((part) => part.trim().toLowerCase())
+    .filter((part) => part.length > 0 && part !== 'identity')
+    .reverse();
+  const decoders: Transform[] = [];
+  for (const encoding of encodings) {
+    if (encoding === 'gzip' || encoding === 'x-gzip') {
+      decoders.push(createGunzip());
+    } else if (encoding === 'deflate') {
+      decoders.push(createInflate());
+    } else if (encoding === 'br') {
+      decoders.push(createBrotliDecompress());
+    }
+  }
+  return decoders;
+}
+
 export async function safeFetch(url: URL, options: SafeFetchOptions): Promise<SafeResponse> {
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
-  const opened = await safeOpen(url, options);
+  const method = options.method ?? 'GET';
+  const hasAcceptEncoding = findHeader(options.headers, 'accept-encoding') !== undefined;
+  const fetchOptions: SafeFetchOptions =
+    method === 'HEAD' || hasAcceptEncoding
+      ? options
+      : {
+          ...options,
+          headers: {
+            ...options.headers,
+            'accept-encoding': 'gzip, deflate, br',
+          },
+        };
+  const opened = await safeOpen(url, fetchOptions);
 
-  if ((options.method ?? 'GET') === 'HEAD') {
+  if (method === 'HEAD') {
     discard(opened.body);
     return {
       status: opened.status,
@@ -300,17 +333,33 @@ export async function safeFetch(url: URL, options: SafeFetchOptions): Promise<Sa
     };
   }
 
+  const decoders = createDecompressors(header(opened.headers, 'content-encoding'));
   const declared = Number(header(opened.headers, 'content-length'));
-  if (Number.isFinite(declared) && declared > maxBytes) {
+  if (
+    Number.isFinite(declared) &&
+    (decoders.length === 0
+      ? declared > maxBytes
+      : declared > Math.max(maxBytes * 2, maxBytes + 1024))
+  ) {
     discard(opened.body);
     throw seraError('TOO_LARGE', { detail: `content-length ${declared} > ${maxBytes}` });
   }
 
+  let stream: Readable = opened.body;
+  const streamsToClean: Readable[] = [opened.body];
+  for (const decoder of decoders) {
+    stream.on('error', (error) => {
+      if (!decoder.destroyed) decoder.destroy(error);
+    });
+    stream = stream.pipe(decoder);
+    streamsToClean.push(decoder);
+  }
+
   let body: Buffer;
   try {
-    body = await readCapped(opened.body, maxBytes);
+    body = await readCapped(stream, maxBytes);
   } catch (cause) {
-    discard(opened.body);
+    for (const s of streamsToClean) discard(s);
     if (cause instanceof Error && cause.name === 'SeraError') throw cause;
     if (options.signal?.aborted) throw seraError('CANCELLED', { cause });
     if (cause instanceof Error && (cause.name === 'TimeoutError' || cause.name === 'AbortError')) {

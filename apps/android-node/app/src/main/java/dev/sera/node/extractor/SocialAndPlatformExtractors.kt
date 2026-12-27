@@ -421,14 +421,14 @@ class ThreadsExtractor(
         )
         val embed = parseThreadsEmbedHtml(response.body)
             ?: throw seraError(
-                SeraErrorCode.MEDIA_UNAVAILABLE,
+                SeraErrorCode.UNSUPPORTED_SOURCE,
                 message = "That post is not available.",
                 hint = "It may have been deleted, or its author may have limited who can see it.",
                 detail = "threads: the embed showed no post",
             )
         if (embed.media.isEmpty()) {
             throw seraError(
-                SeraErrorCode.MEDIA_UNAVAILABLE,
+                SeraErrorCode.UNSUPPORTED_SOURCE,
                 message = "That post has no media to download.",
                 detail = "threads: the post has no photo or video",
             )
