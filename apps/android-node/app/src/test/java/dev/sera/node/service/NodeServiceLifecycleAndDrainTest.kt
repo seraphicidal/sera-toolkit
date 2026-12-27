@@ -584,4 +584,27 @@ class NodeServiceLifecycleAndDrainTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun taskProgressDispatcherMarksCancelledByServerBeforeCallbackRuns() = runTest {
+        val backoffUntil = java.util.concurrent.atomic.AtomicLong(0L)
+        val callbackSawCancelled = CompletableDeferred<Boolean>()
+        lateinit var dispatcher: TaskProgressDispatcher
+        dispatcher = TaskProgressDispatcher(
+            scope = this,
+            activeTaskCountProvider = { 1 },
+            progressBackoffUntilMs = backoffUntil,
+            nowMsProvider = { 10_000L },
+            onServerCancelled = {
+                callbackSawCancelled.complete(dispatcher.isCancelledByServer())
+            },
+            pushRemote = { false },
+        )
+        dispatcher.start()
+        dispatcher.onProgress(dev.sera.node.model.TaskProgress(percent = 10.0, step = "Downloading"))
+        val observed = kotlinx.coroutines.withTimeout(2_000L) { callbackSawCancelled.await() }
+        assertTrue(observed)
+        assertTrue(dispatcher.isCancelledByServer())
+        dispatcher.stop()
+    }
 }

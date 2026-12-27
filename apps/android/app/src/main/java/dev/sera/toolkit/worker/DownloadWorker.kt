@@ -71,7 +71,11 @@ class DownloadWorker(
             pipeline = pipeline,
             isNetworkMetered = { connectivityManager?.isActiveNetworkMetered == true },
             constrainedUnmetered = constrainedUnmetered,
-            onCleanupOrphanedPending = { downloadManager.cleanupOrphanedPendingMediaStoreDownloads() },
+            onCleanupOrphanedPending = {
+                downloadManager.cleanupOrphanedPendingMediaStoreDownloads {
+                    !coordinator.hasActiveTasks()
+                }
+            },
             onSetForeground = { taskId, title, statusText, percent, indeterminate ->
                 setForeground(
                     buildForegroundInfo(

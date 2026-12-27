@@ -316,6 +316,7 @@ class ResumableDownloader(
                         206 -> {
                             handleStreamZero206(
                                 url = url,
+                                call0 = call0,
                                 res0 = res0,
                                 sink = sink,
                                 expectedSizeBytes = expectedSizeBytes,
@@ -357,11 +358,12 @@ class ResumableDownloader(
             }
             StreamZeroOutcome.ContinueSingle(
                 bytesWritten = 0L,
-                knownTotalBytes = expectedSizeBytes,
+                knownTotalBytes = -1L,
                 ifRangeValidator = null,
                 delayBeforeNextMs = backoffMillis(1),
                 initialTotalResumes = 1,
                 initialStallAttempts = 1,
+                needsReset = true,
             )
         }
 
@@ -454,6 +456,7 @@ class ResumableDownloader(
 
     private suspend fun handleStreamZero206(
         url: String,
+        call0: Call,
         res0: Response,
         sink: ResumableByteSink,
         expectedSizeBytes: Long,
@@ -599,17 +602,19 @@ class ResumableDownloader(
                 var chunk0Offset = 0L
                 var chunk0Error: IOException? = null
                 try {
-                    res0.use { initialRes ->
-                        val body0 = initialRes.body ?: throw IOException("Empty response body.")
-                        streamPositionalBody(
-                            body = body0,
-                            sink = sink,
-                            startOffset = 0L,
-                            chunkEnd = chunk0End,
-                            directBuf = directBuf,
-                            onOffsetUpdated = { chunk0Offset = it },
-                            onChunkWritten = { delta -> reportParallelProgress(delta) },
-                        )
+                    withCallCancellation(call0) {
+                        res0.use { initialRes ->
+                            val body0 = initialRes.body ?: throw IOException("Empty response body.")
+                            streamPositionalBody(
+                                body = body0,
+                                sink = sink,
+                                startOffset = 0L,
+                                chunkEnd = chunk0End,
+                                directBuf = directBuf,
+                                onOffsetUpdated = { chunk0Offset = it },
+                                onChunkWritten = { delta -> reportParallelProgress(delta) },
+                            )
+                        }
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -822,6 +827,7 @@ class ResumableDownloader(
                 }
                 var readError: IOException? = null
                 while (directBuf.hasRemaining()) {
+                    currentCoroutineContext().ensureActive()
                     val read = try {
                         source.read(directBuf)
                     } catch (e: IOException) {
@@ -1109,6 +1115,7 @@ class ResumableDownloader(
                 directBuf.clear()
                 var readError: IOException? = null
                 while (directBuf.hasRemaining()) {
+                    currentCoroutineContext().ensureActive()
                     val read = try {
                         source.read(directBuf)
                     } catch (e: IOException) {

@@ -22,6 +22,7 @@ import dev.sera.node.model.isValidTaskId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -858,14 +859,19 @@ class SeraNodeApiClient(
     private suspend inline fun <T> executeCall(
         call: Call,
         crossinline block: suspend (Response) -> T,
-    ): T {
-        val response = awaitCall(call)
-        return try {
-            withContext(Dispatchers.IO) {
-                block(response)
+    ): T = withContext(Dispatchers.IO) {
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                call.cancel()
+            }
+        }
+        try {
+            val response = awaitCall(call)
+            response.use { res ->
+                block(res)
             }
         } finally {
-            response.close()
+            cancelHandle?.dispose()
         }
     }
 

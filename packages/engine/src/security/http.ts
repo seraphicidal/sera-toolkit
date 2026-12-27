@@ -86,6 +86,28 @@ export function header(headers: ResponseHeaders, name: string): string | undefin
   return value;
 }
 
+export function headerJoined(headers: ResponseHeaders, name: string): string | undefined {
+  const value = headers[name.toLowerCase()];
+  if (Array.isArray(value)) {
+    const joined = value
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0)
+      .join(', ');
+    return joined.length > 0 ? joined : undefined;
+  }
+  return value;
+}
+
+const MAX_CONTENT_ENCODINGS = 3;
+
+export function parseContentEncodings(contentEncoding: string | undefined): string[] {
+  if (!contentEncoding) return [];
+  return contentEncoding
+    .split(',')
+    .map((part) => part.trim().toLowerCase())
+    .filter((part) => part.length > 0 && part !== 'identity');
+}
+
 export interface SafeFetchOptions {
   readonly dispatcher: Dispatcher;
   readonly method?: 'GET' | 'HEAD';
@@ -304,20 +326,26 @@ function hopHeaders(
 }
 
 export function createDecompressors(contentEncoding: string | undefined): Transform[] {
-  if (!contentEncoding) return [];
-  const encodings = contentEncoding
-    .split(',')
-    .map((part) => part.trim().toLowerCase())
-    .filter((part) => part.length > 0 && part !== 'identity')
-    .reverse();
+  const encodings = parseContentEncodings(contentEncoding);
+  if (encodings.length === 0) return [];
+  if (encodings.length > MAX_CONTENT_ENCODINGS) {
+    throw seraError('NETWORK_ERROR', {
+      detail: `too many content-encoding layers (${String(encodings.length)})`,
+    });
+  }
   const decoders: Transform[] = [];
-  for (const encoding of encodings) {
+  for (const encoding of encodings.reverse()) {
     if (encoding === 'gzip' || encoding === 'x-gzip') {
       decoders.push(createGunzip());
     } else if (encoding === 'deflate') {
       decoders.push(createInflate());
     } else if (encoding === 'br') {
       decoders.push(createBrotliDecompress());
+    } else {
+      for (const decoder of decoders) decoder.destroy();
+      throw seraError('NETWORK_ERROR', {
+        detail: `unsupported content-encoding: ${encoding}`,
+      });
     }
   }
   return decoders;
@@ -349,7 +377,13 @@ export async function safeFetch(url: URL, options: SafeFetchOptions): Promise<Sa
     };
   }
 
-  const decoders = createDecompressors(header(opened.headers, 'content-encoding'));
+  let decoders: Transform[];
+  try {
+    decoders = createDecompressors(headerJoined(opened.headers, 'content-encoding'));
+  } catch (error) {
+    discard(opened.body, { drain: false });
+    throw error;
+  }
   const declared = Number(header(opened.headers, 'content-length'));
   if (
     Number.isFinite(declared) &&

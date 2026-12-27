@@ -189,6 +189,7 @@ internal class TaskProgressDispatcher(
     private val nowMsProvider: () -> Long = System::currentTimeMillis,
     private val onHeartbeatTick: (Long) -> Unit = {},
     private val onLocalUpdate: (TaskProgress) -> Unit = {},
+    private val onServerCancelled: () -> Unit = {},
     private val pushRemote: suspend (TaskProgress) -> Boolean,
 ) {
     private val currentProgress = AtomicReference(TaskProgress(percent = 0.0, step = "Working"))
@@ -268,6 +269,7 @@ internal class TaskProgressDispatcher(
             val keepGoing = pushRemote(snapshot)
             if (!keepGoing) {
                 cancelledByServer.set(true)
+                onServerCancelled()
             }
             keepGoing
         } finally {
@@ -1024,7 +1026,6 @@ class NodeForegroundService : Service() {
 
                 if (response?.cancelled == true) {
                     logStore.warn("NODE", "Server cancelled task ${task.id.take(8)}")
-                    selfJob.cancel(CancellationException("Server cancelled task"))
                     return false
                 }
                 return true
@@ -1058,6 +1059,9 @@ class NodeForegroundService : Service() {
                     )
                     refreshNotification()
                 },
+                onServerCancelled = {
+                    selfJob.cancel(CancellationException("Server cancelled task"))
+                },
                 pushRemote = ::pushProgressNow,
             )
             progressDispatcher.start()
@@ -1070,6 +1074,8 @@ class NodeForegroundService : Service() {
                 val hotConfig = (latestSettingsRef.get() ?: preferences.current()).cachedProviderHotConfig
                 when (val outcome = taskRunner.executeTask(task, runtimeConfig, hotConfig, onProgress)) {
                     is TaskExecutionOutcome.Resolved -> {
+                        if (progressDispatcher.isCancelledByServer()) throw TaskCancelledException()
+                        progressDispatcher.stop()
                         retryTransientFinalize("submitResolved", task.id, logStore) {
                             apiClient.submitResolved(
                                 baseUrl = settings.apiBaseUrl,
@@ -1170,6 +1176,7 @@ class NodeForegroundService : Service() {
                             }
 
                             if (progressDispatcher.isCancelledByServer()) throw TaskCancelledException()
+                            progressDispatcher.stop()
                             retryTransientFinalize("completeTask", task.id, logStore) {
                                 apiClient.completeTask(settings.apiBaseUrl, settings.nodeToken, task.id)
                             }
@@ -1192,6 +1199,7 @@ class NodeForegroundService : Service() {
                     }
 
                     is TaskExecutionOutcome.Failed -> {
+                        progressDispatcher.stop()
                         logStore.warn("NODE", "Task ${task.id.take(8)} failed (${outcome.code}): ${outcome.message}$originSuffix")
                         activityStore.recordLocalFinished(
                             task = task,
@@ -1223,6 +1231,7 @@ class NodeForegroundService : Service() {
                     }
 
                     is TaskExecutionOutcome.Cancelled -> {
+                        progressDispatcher.stop()
                         logStore.info("NODE", "Task ${task.id.take(8)} cancelled$originSuffix")
                         activityStore.recordLocalFinished(
                             task = task,
@@ -1251,6 +1260,7 @@ class NodeForegroundService : Service() {
                     }
                 }
             } catch (cancelled: CancellationException) {
+                progressDispatcher.stop()
                 logStore.info("NODE", "Task ${task.id.take(8)} aborted$originSuffix")
                 activityStore.recordLocalFinished(
                     task = task,
@@ -1286,6 +1296,7 @@ class NodeForegroundService : Service() {
                     durationMs = System.currentTimeMillis() - taskStartedAtMs,
                 )
             } catch (error: Exception) {
+                progressDispatcher.stop()
                 logStore.error("NODE", "Task ${task.id.take(8)} threw error: ${error.message}$originSuffix")
                 activityStore.recordLocalFinished(
                     task = task,

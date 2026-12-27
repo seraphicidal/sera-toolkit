@@ -46,7 +46,7 @@ export function jpegDimensions(
     const length = jpeg.readUInt16BE(offset);
     if (length < 2 || offset + length > jpeg.length) break;
     if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
-      if (offset + 7 > jpeg.length) break;
+      if (length < 7 || offset + 7 > jpeg.length) break;
       const height = jpeg.readUInt16BE(offset + 3);
       const width = jpeg.readUInt16BE(offset + 5);
       if (width > 0 && height > 0) return { width, height };

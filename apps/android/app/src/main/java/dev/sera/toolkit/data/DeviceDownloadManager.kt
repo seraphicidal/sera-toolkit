@@ -25,8 +25,11 @@ import androidx.core.content.FileProvider
 import dev.sera.toolkit.MainActivity
 import dev.sera.toolkit.R
 import dev.sera.toolkit.worker.DownloadActionReceiver
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
@@ -126,31 +129,50 @@ class DeviceDownloadManager(
         }
     }
 
-    suspend fun cleanupOrphanedPendingMediaStoreDownloads() {
+    suspend fun cleanupOrphanedPendingMediaStoreDownloads(
+        canContinue: () -> Boolean = { true },
+    ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (!canContinue()) return
         withContext(Dispatchers.IO) {
-            runCatching {
-                val resolver = context.contentResolver
-                val pendingUri = MediaStore.setIncludePending(MediaStore.Downloads.EXTERNAL_CONTENT_URI)
-                val relativeDir = "${Environment.DIRECTORY_DOWNLOADS}/SERA"
-                val projection = arrayOf(MediaStore.Downloads._ID)
-                val selection = "${MediaStore.Downloads.IS_PENDING} = 1 AND " +
-                    "${MediaStore.MediaColumns.OWNER_PACKAGE_NAME} = ? AND " +
-                    "(${MediaStore.Downloads.RELATIVE_PATH} = ? OR ${MediaStore.Downloads.RELATIVE_PATH} = ?)"
-                val selectionArgs = arrayOf(context.packageName, relativeDir, "$relativeDir/")
-                val idsToDelete = mutableListOf<Long>()
+            currentCoroutineContext().ensureActive()
+            if (!canContinue()) return@withContext
+            val cutoffSeconds = (System.currentTimeMillis() / 1_000L) - ORPHAN_PENDING_AGE_SECONDS
+            val resolver = context.contentResolver
+            val pendingUri = MediaStore.setIncludePending(MediaStore.Downloads.EXTERNAL_CONTENT_URI)
+            val relativeDir = "${Environment.DIRECTORY_DOWNLOADS}/SERA"
+            val projection = arrayOf(MediaStore.Downloads._ID)
+            val selection = "${MediaStore.Downloads.IS_PENDING} = 1 AND " +
+                "${MediaStore.MediaColumns.OWNER_PACKAGE_NAME} = ? AND " +
+                "(${MediaStore.Downloads.RELATIVE_PATH} = ? OR ${MediaStore.Downloads.RELATIVE_PATH} = ?) AND " +
+                "${MediaStore.Downloads.DATE_MODIFIED} < ?"
+            val selectionArgs = arrayOf(
+                context.packageName,
+                relativeDir,
+                "$relativeDir/",
+                cutoffSeconds.toString(),
+            )
+            val idsToDelete = mutableListOf<Long>()
+            try {
                 resolver.query(pendingUri, projection, selection, selectionArgs, null)?.use { cursor ->
                     val idColumn = cursor.getColumnIndex(MediaStore.Downloads._ID)
                     if (idColumn >= 0) {
                         while (cursor.moveToNext()) {
+                            currentCoroutineContext().ensureActive()
+                            if (!canContinue()) return@withContext
                             idsToDelete.add(cursor.getLong(idColumn))
                         }
                     }
                 }
                 for (id in idsToDelete) {
+                    currentCoroutineContext().ensureActive()
+                    if (!canContinue()) return@withContext
                     val itemUri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
                     runCatching { resolver.delete(itemUri, null, null) }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
             }
         }
     }
@@ -504,6 +526,7 @@ class DeviceDownloadManager(
         const val PROGRESS_NOTIFICATION_ID = 4_001
         private const val PROGRESS_CHANNEL_ID = "sera_downloads_progress"
         private const val COMPLETE_CHANNEL_ID = "sera_downloads_complete"
+        private const val ORPHAN_PENDING_AGE_SECONDS = 300L
 
         fun canPostNotifications(context: Context): Boolean {
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

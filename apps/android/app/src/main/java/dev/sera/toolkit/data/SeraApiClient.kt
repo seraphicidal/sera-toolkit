@@ -235,10 +235,12 @@ class SeraApiClient(
             .delete()
             .build()
         return try {
-            val call = resolvedHttpClient().newCall(request)
-            withCallCancellation(call) {
-                call.awaitResponse().use { response ->
-                    response.isSuccessful
+            withContext(ioDispatcher) {
+                val call = resolvedHttpClient().newCall(request)
+                withCallCancellation(call) {
+                    call.awaitResponse().use { response ->
+                        response.isSuccessful
+                    }
                 }
             }
         } catch (e: CancellationException) {
@@ -518,10 +520,10 @@ class SeraApiClient(
         while (true) {
             currentCoroutineContext().ensureActive()
             val outcome = try {
-                val call = resolvedHttpClient().newCall(request)
-                withCallCancellation(call) {
-                    call.awaitResponse().use { res ->
-                        withContext(ioDispatcher) {
+                withContext(ioDispatcher) {
+                    val call = resolvedHttpClient().newCall(request)
+                    withCallCancellation(call) {
+                        call.awaitResponse().use { res ->
                             val rawBody = readBoundedUtf8Body(res.body)
                             val retryAfter = parseRetryAfterSeconds(res.header("Retry-After"))
                             if (!res.isSuccessful) {

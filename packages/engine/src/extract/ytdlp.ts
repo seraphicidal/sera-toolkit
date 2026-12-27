@@ -254,11 +254,6 @@ export function compactInfoJson(
       stripInfoBloat(raw, { trimAutoCaptions: true, stripStoryboards: true }),
     );
     if (Buffer.byteLength(trimmed, 'utf8') <= maxBytes) return trimmed;
-
-    const minimal = stripInfoBloat(raw, { trimAutoCaptions: true, stripStoryboards: true });
-    delete minimal.automatic_captions;
-    const minimalJson = JSON.stringify(minimal);
-    if (Buffer.byteLength(minimalJson, 'utf8') <= maxBytes) return minimalJson;
     return undefined;
   } catch {
     return undefined;

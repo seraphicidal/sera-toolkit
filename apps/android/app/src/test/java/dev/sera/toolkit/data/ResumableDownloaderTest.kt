@@ -801,4 +801,70 @@ class ResumableDownloaderTest {
         assertTrue("Expected slow speed adapted below 800 KB/s, got $slowSpeed", slowSpeed!! < 800_000.0)
         assertTrue("Expected slow speed above 300 KB/s, got $slowSpeed", slowSpeed > 300_000.0)
     }
+
+    @Test(timeout = 15_000)
+    fun parallelIoFailureFallbackResetsSinkAndTruncatesShorterReplacement() = runBlocking {
+        val originalSize = 512 * 1024
+        val replacementPayload = ByteArray(100 * 1024) { idx -> ((idx * 13) % 251).toByte() }
+        val fullPayload = ByteArray(originalSize) { idx -> (idx % 199).toByte() }
+        val strongEtag = "\"parallel-io-reset\""
+        val requestCount = AtomicInteger(0)
+
+        MockWebServer().use { localServer ->
+            localServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val callNum = requestCount.incrementAndGet()
+                    val rangeHeader = request.getHeader("Range")
+                    if (rangeHeader != null && callNum <= 6) {
+                        val match = Regex("bytes=(\\d+)-(\\d+)?").matchEntire(rangeHeader)
+                        val start = match?.groupValues?.get(1)?.toLong() ?: 0L
+                        val end = match?.groupValues?.get(2)?.takeIf { it.isNotEmpty() }?.toLong()
+                            ?: (originalSize - 1L)
+                        if (start > 0L) {
+                            return MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AT_START)
+                        }
+                        val slice = fullPayload.copyOfRange(start.toInt(), end.toInt() + 1)
+                        return MockResponse()
+                            .setResponseCode(206)
+                            .setHeader("Accept-Ranges", "bytes")
+                            .setHeader("ETag", strongEtag)
+                            .setHeader("Content-Range", "bytes $start-$end/$originalSize")
+                            .setHeader("Content-Length", slice.size)
+                            .setBody(Buffer().write(slice))
+                    }
+                    return MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Length", replacementPayload.size)
+                        .setBody(Buffer().write(replacementPayload))
+                }
+            }
+            localServer.start()
+
+            val tempFile = File.createTempFile("sera-parallel-reset-", ".bin")
+            try {
+                val parallelDownloader = ResumableDownloader(
+                    httpClient = OkHttpClient.Builder().followRedirects(false).build(),
+                    sleeper = {},
+                    maxResumeAttempts = 1,
+                    parallelMinSizeBytes = 256L * 1024L,
+                )
+
+                val written = RandomAccessFile(tempFile, "rw").use { raf ->
+                    raf.setLength(0L)
+                    parallelDownloader.downloadToSink(
+                        url = localServer.url("/api/jobs/0123456789abcdef/download").toString(),
+                        sink = FileChannelSink(raf.channel),
+                        expectedSizeBytes = originalSize.toLong(),
+                        parallelConnections = 4,
+                    )
+                }
+
+                assertEquals(replacementPayload.size.toLong(), written)
+                assertEquals(replacementPayload.size.toLong(), tempFile.length())
+                assertArrayEquals(replacementPayload, tempFile.readBytes())
+            } finally {
+                tempFile.delete()
+            }
+        }
+    }
 }

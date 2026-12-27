@@ -378,7 +378,9 @@ export class JobRunner {
 
       let sharedInfoJsonPath: string | undefined;
       let sharedInfoJsonUrl: string | undefined = rawInfoUrl;
-      if (rawInfoJson) {
+      const rawInfoSupportsRequestedSubtitles =
+        !spec.subtitles?.auto || (rawInfoJson?.includes('"automatic_captions"') ?? false);
+      if (rawInfoJson && rawInfoSupportsRequestedSubtitles) {
         if (sharedInfoJsonUrl === undefined) {
           try {
             const parsed = JSON.parse(rawInfoJson) as { webpage_url?: unknown };

@@ -62,10 +62,10 @@ class GitHubUpdateChecker(
             .build()
 
         return try {
-            val call = client.newCall(request)
-            withCallCancellation(call) {
-                call.awaitResponse().use { res ->
-                    withContext(ioDispatcher) {
+            withContext(ioDispatcher) {
+                val call = client.newCall(request)
+                withCallCancellation(call) {
+                    call.awaitResponse().use { res ->
                         if (!res.isSuccessful) {
                             val isRateLimited = (res.code == 403 || res.code == 429) &&
                                 res.header("X-RateLimit-Remaining")?.trim() == "0"

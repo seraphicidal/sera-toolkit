@@ -9,6 +9,8 @@ import {
   createDecompressors,
   discard,
   header,
+  headerJoined,
+  parseContentEncodings,
   safeOpen,
   type OpenResponse,
 } from '../security/http.js';
@@ -50,7 +52,7 @@ interface ByteRangePart {
 }
 
 function acceptsByteRanges(headers: OpenResponse['headers']): boolean {
-  const raw = header(headers, 'accept-ranges');
+  const raw = headerJoined(headers, 'accept-ranges');
   if (!raw) return false;
   return raw
     .toLowerCase()
@@ -211,8 +213,8 @@ async function tryParallelRangeDownload(
     }
     const partResponse = outcome.value;
     extraResponses.push(partResponse);
-    const enc = header(partResponse.headers, 'content-encoding')?.trim().toLowerCase();
-    const encoded = Boolean(enc && enc !== 'identity');
+    const encoded =
+      parseContentEncodings(headerJoined(partResponse.headers, 'content-encoding')).length > 0;
     if (
       partResponse.status !== 206 ||
       encoded ||
@@ -380,6 +382,7 @@ async function tryParallelRangeDownload(
     const contentType = header(opened.headers, 'content-type');
     return { bytes: received, ...(contentType ? { contentType } : {}), url: opened.url };
   } catch (cause) {
+    abortAllBodies();
     if (handle) {
       await handle.close().catch(() => undefined);
       handle = undefined;
@@ -434,9 +437,15 @@ export async function downloadDirect(
     });
   }
 
-  const contentEncoding = header(opened.headers, 'content-encoding')?.trim().toLowerCase();
-  const decoders = createDecompressors(contentEncoding);
-  const isEncoded = Boolean(contentEncoding && contentEncoding !== 'identity');
+  const contentEncoding = headerJoined(opened.headers, 'content-encoding');
+  let decoders: Transform[];
+  try {
+    decoders = createDecompressors(contentEncoding);
+  } catch (error) {
+    discard(opened.body, { drain: false });
+    throw error;
+  }
+  const isEncoded = parseContentEncodings(contentEncoding).length > 0;
   const declared = Number(header(opened.headers, 'content-length'));
   const bytesTotal = !isEncoded && Number.isFinite(declared) && declared > 0 ? declared : undefined;
   if (bytesTotal && bytesTotal > request.maxBytes) {
