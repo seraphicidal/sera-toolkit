@@ -29,6 +29,7 @@ let origin: MediaServer;
 let app: FastifyInstance;
 let engine: SeraEngine;
 let node: ExtractionNode;
+let nodeResolver: MediaResolver;
 let running: Promise<void>;
 let apiDir: string;
 let nodeDir: string;
@@ -128,10 +129,10 @@ beforeAll(async () => {
   });
   const logger = silentLogger();
   const registry = new ProviderRegistry(undefined, config);
-  const resolver = new MediaResolver({ config, logger, registry });
-  vi.spyOn(resolver, 'resolveCanonical').mockImplementation(() => Promise.resolve(playlist()));
+  nodeResolver = new MediaResolver({ config, logger, registry });
+  vi.spyOn(nodeResolver, 'resolveCanonical').mockImplementation(() => Promise.resolve(playlist()));
   const workspaces = new WorkspaceManager(config.dataDir, config.retentionSeconds, logger);
-  const runner = new JobRunner({ config, logger, resolver, workspaces });
+  const runner = new JobRunner({ config, logger, resolver: nodeResolver, workspaces });
 
   node = new ExtractionNode(
     {
@@ -144,7 +145,7 @@ beforeAll(async () => {
     logger,
     config,
     registry,
-    resolver,
+    nodeResolver,
     runner,
     workspaces,
   );
@@ -154,6 +155,7 @@ beforeAll(async () => {
 afterAll(async () => {
   node?.stop();
   await running?.catch(() => undefined);
+  await nodeResolver?.close().catch(() => undefined);
   await app?.close();
   await engine?.close();
   await origin?.stop();
@@ -365,6 +367,9 @@ describe('a node whose result is refused', () => {
     } finally {
       refused.stop();
       await loop.catch(() => undefined);
+      await resolver.close().catch(() => undefined);
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
       await new Promise((done) => server.close(done));
     }
   });

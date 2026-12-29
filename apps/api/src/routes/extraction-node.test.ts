@@ -2713,4 +2713,46 @@ describe('AN-17 interim guard against dispatching untrusted sources to Android/L
     const backupRes = await backupClaimPromise;
     expect(backupRes.status).toBe(204);
   });
+
+  it('releases held /internal/extraction/claim long-polls immediately on server close', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sera-close-claim-'));
+    const closeEngine = await SeraEngine.create({
+      config: loadConfig({
+        NODE_ENV: 'test',
+        LOG_LEVEL: 'silent',
+        SERA_SECRET: 'close-claim-secret',
+        SERA_DATA_DIR: dir,
+        SERA_EXTRACTION_NODE_TOKEN: TOKEN,
+        SERA_EXTRACTION_CLAIM_HOLD_SECONDS: '25',
+      }),
+    });
+    const closeApp = await buildServer(closeEngine);
+    try {
+      await closeApp.listen({ port: 0, host: '127.0.0.1' });
+      const addr = closeApp.server.address();
+      const closePort = typeof addr === 'object' && addr ? addr.port : 0;
+      const claimPromise = fetch(
+        `http://127.0.0.1:${String(closePort)}/internal/extraction/claim`,
+        {
+          method: 'POST',
+          headers: { ...auth, 'content-type': 'application/json' },
+          body: JSON.stringify({
+            nodeId: 'closing-node',
+            providers: ['youtube'],
+            capacity: 1,
+            role: 'primary',
+          }),
+        },
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      const closeStarted = Date.now();
+      await closeApp.close();
+      expect(Date.now() - closeStarted).toBeLessThan(2000);
+      const claimRes = await claimPromise;
+      expect(claimRes.status).toBe(204);
+    } finally {
+      await closeEngine.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

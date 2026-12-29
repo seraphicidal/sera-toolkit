@@ -32,6 +32,7 @@ interface Dispatched {
 }
 
 interface DispatchManager {
+  close(): void;
   sweepSettled(now: number): void;
   registerDispatchRoutes(
     app: FastifyInstance,
@@ -48,6 +49,14 @@ export function createDispatchManager(
 ): DispatchManager {
   const { extractionNodes } = engine;
   const dispatched = new Map<string, Dispatched>();
+  let closed = false;
+
+  const close = (): void => {
+    closed = true;
+    for (const entry of dispatched.values()) {
+      for (const listener of entry.listeners) listener();
+    }
+  };
 
   const cleanupDispatched = async (entry: Dispatched): Promise<void> => {
     const tasks: Promise<void>[] = [];
@@ -188,7 +197,7 @@ export function createDispatchManager(
         const waitMs =
           Number.isFinite(waitParam) && waitParam > 0 ? Math.min(20, waitParam) * 1000 : 0;
 
-        if (waitMs > 0 && entry.state === 'pending') {
+        if (waitMs > 0 && entry.state === 'pending' && !closed) {
           const seenStep = query.seenStep;
           const rawPercent =
             query.seenPercent !== undefined ? Number.parseFloat(query.seenPercent) : undefined;
@@ -219,7 +228,7 @@ export function createDispatchManager(
                 resolve();
               };
               const listener = () => {
-                if (!isUnchanged() || entry.state !== 'pending') {
+                if (closed || !isUnchanged() || entry.state !== 'pending') {
                   settle();
                 }
               };
@@ -289,6 +298,7 @@ export function createDispatchManager(
   };
 
   return {
+    close,
     sweepSettled,
     registerDispatchRoutes,
   };

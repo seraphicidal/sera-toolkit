@@ -91,6 +91,11 @@ export async function buildServer(engine: SeraEngine): Promise<FastifyInstance> 
 
   app.server.headersTimeout = 15_000;
 
+  let closing = false;
+  app.addHook('preClose', async () => {
+    closing = true;
+  });
+
   app.addHook('onRequest', (request, reply, done) => {
     if (
       request.routeOptions.url !== '/internal/extraction/:taskId/file' &&
@@ -141,6 +146,7 @@ export async function buildServer(engine: SeraEngine): Promise<FastifyInstance> 
   });
 
   app.addHook('onSend', async (request, reply, payload) => {
+    if (closing) void reply.header('connection', 'close');
     void reply.header('x-content-type-options', 'nosniff');
     void reply.header('referrer-policy', 'no-referrer');
     void reply.header('x-frame-options', 'DENY');
@@ -211,6 +217,7 @@ export async function buildServer(engine: SeraEngine): Promise<FastifyInstance> 
       },
       'request',
     );
+    if (closing) app.server.closeIdleConnections?.();
     done();
   });
 

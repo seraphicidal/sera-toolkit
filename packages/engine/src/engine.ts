@@ -368,6 +368,7 @@ export class SeraEngine {
     await this.resolver.close().catch(() => undefined);
     await this.registry.close().catch(() => undefined);
     await this.denylist.flush().catch(() => undefined);
+    this.extractionNodes.close();
     (this.remote as { close?: () => void } | undefined)?.close?.();
   }
 }

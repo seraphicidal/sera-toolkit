@@ -111,9 +111,17 @@ export function registerExtractionNodeRoutes(
     uploads.sweepIdle(now);
   }, 30_000);
   sweep.unref();
+  let closing = false;
+  rootApp.addHook('preClose', async () => {
+    closing = true;
+    dispatchManager.close();
+    extractionNodes.close();
+  });
   rootApp.addHook('onClose', async () => {
     clearInterval(sweep);
     unsubscribeTaskCleanup();
+    dispatchManager.close();
+    extractionNodes.close();
   });
 
   void rootApp.register(async (app) => {
@@ -225,6 +233,7 @@ export function registerExtractionNodeRoutes(
       );
       if (!wasHealthy) engine.resetHealthCache();
       const task = await claimPromise;
+      if (!task && closing) return reply.status(204).send();
 
       const manifestHash = task
         ? (updates.peekManifestHash?.() ??

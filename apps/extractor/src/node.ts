@@ -398,6 +398,7 @@ export class ExtractionNode {
   private async claim(
     acceptKinds: readonly ('resolve' | 'job')[],
   ): Promise<RemoteTask | undefined> {
+    if (this.stopping || this.stopController.signal.aborted) return undefined;
     const controller = new AbortController();
     this.claimAbort = controller;
     const startedAt = Date.now();
@@ -415,7 +416,7 @@ export class ExtractionNode {
           ...(acceptKinds.length === 1 ? { acceptKinds } : {}),
         },
         CLAIM_TIMEOUT_MS,
-        controller.signal,
+        AbortSignal.any([this.stopController.signal, controller.signal]),
       );
       if (response.status === 204) {
         await response.body?.cancel().catch(() => undefined);

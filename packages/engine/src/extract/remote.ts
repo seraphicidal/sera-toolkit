@@ -135,6 +135,7 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
   >();
   private readonly unclaimedTimeoutMs: number;
   private readonly primaryGraceMs: number;
+  private closed = false;
 
   constructor(
     private readonly logger: Logger,
@@ -253,6 +254,16 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
   isNodeHealthy(nodeId: string): boolean {
     const node = this.nodes.get(nodeId);
     return node !== undefined && Date.now() - node.seen < this.staleAfterMs;
+  }
+
+  close(): void {
+    this.closed = true;
+    while (this.waiting.length > 0) {
+      const waiter = this.waiting.pop()!;
+      clearTimeout(waiter.timer);
+      waiter.cleanup?.();
+      waiter.resolve(undefined);
+    }
   }
 
   unregister(nodeId: string): boolean {
@@ -510,7 +521,7 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
     metadata?: NodeMetadata,
     signal?: AbortSignal,
   ): Promise<RemoteTask | undefined> {
-    if (signal?.aborted) {
+    if (this.closed || signal?.aborted) {
       return Promise.resolve(undefined);
     }
     const node = this.register(nodeId, providers, capacity, networkClass, features, metadata);
