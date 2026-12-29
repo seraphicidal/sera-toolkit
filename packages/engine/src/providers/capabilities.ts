@@ -1,6 +1,6 @@
 import type { ProviderCapabilities } from '@sera/contracts/types';
 
-export const DEFAULT_CAPABILITIES: ProviderCapabilities = {
+const DEFAULT_CAPABILITIES: ProviderCapabilities = {
   video: true,
   image: false,
   audio: false,

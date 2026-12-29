@@ -133,10 +133,12 @@ export class BlueskyProvider extends YtdlpProvider {
     const items: ResolvedItem[] = images
       .slice(0, context.config.maxItemsPerJob)
       .map((image, index) => {
-        let pathExt = '';
+        let pathExt: string;
         try {
           pathExt = urlExtension(new URL(image.fullsize)) ?? '';
-        } catch {}
+        } catch {
+          pathExt = '';
+        }
         const suffixExt = /@([a-z0-9]+)(?:[?#]|$)/i.exec(image.fullsize)?.[1] ?? '';
         const detected = normalizeContainer('', suffixExt || pathExt || 'jpg');
         const container = detected === 'bin' ? 'jpg' : detected;

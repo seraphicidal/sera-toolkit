@@ -15,7 +15,9 @@ import dev.sera.toolkit.model.SeraJson
 import dev.sera.toolkit.model.ServiceInfo
 import dev.sera.toolkit.model.SseJobEvent
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
@@ -73,6 +75,7 @@ class SeraApiClient(
     private val maxObserveDurationMs: Long = DEFAULT_MAX_OBSERVE_DURATION_MS,
     private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
     private val serviceInfoCacheTtlMs: Long = DEFAULT_SERVICE_INFO_CACHE_TTL_MS,
+    private val resolveCacheTtlCapMs: Long = DEFAULT_RESOLVE_CACHE_TTL_CAP_MS,
 ) {
     constructor(
         httpClient: OkHttpClient,
@@ -85,6 +88,7 @@ class SeraApiClient(
         maxObserveDurationMs: Long = DEFAULT_MAX_OBSERVE_DURATION_MS,
         nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
         serviceInfoCacheTtlMs: Long = DEFAULT_SERVICE_INFO_CACHE_TTL_MS,
+        resolveCacheTtlCapMs: Long = DEFAULT_RESOLVE_CACHE_TTL_CAP_MS,
     ) : this(
         httpClientProvider = { httpClient },
         ioDispatcher = ioDispatcher,
@@ -96,11 +100,17 @@ class SeraApiClient(
         maxObserveDurationMs = maxObserveDurationMs,
         nowMillis = nowMillis,
         serviceInfoCacheTtlMs = serviceInfoCacheTtlMs,
+        resolveCacheTtlCapMs = resolveCacheTtlCapMs,
     )
 
     private data class CachedServiceInfo(
         val value: ServiceInfo,
         val cachedAtMonoMs: Long,
+    )
+
+    private data class CachedMediaInfo(
+        val value: MediaInfo,
+        val expiresAtMonoMs: Long,
     )
 
     private val httpClientLazy = lazy(httpClientProvider)
@@ -115,6 +125,12 @@ class SeraApiClient(
     }
 
     private val serviceInfoCache = ConcurrentHashMap<String, CachedServiceInfo>()
+    private val resolveCache = object : LinkedHashMap<String, CachedMediaInfo>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedMediaInfo>?): Boolean {
+            return size > MAX_RESOLVE_CACHE_ENTRIES
+        }
+    }
+    private val inFlightResolves = ConcurrentHashMap<String, CompletableDeferred<MediaInfo>>()
 
     private val json = SeraJson
 
@@ -142,6 +158,20 @@ class SeraApiClient(
         } else {
             val normalized = parseBaseUrlOrNull(baseUrl) ?: return
             serviceInfoCache.remove(normalized)
+        }
+    }
+
+    fun invalidateResolveCache(baseUrl: String? = null) {
+        if (baseUrl == null) {
+            synchronized(resolveCache) { resolveCache.clear() }
+            inFlightResolves.clear()
+        } else {
+            val normalized = parseBaseUrlOrNull(baseUrl) ?: return
+            val prefix = "$normalized\u0000"
+            synchronized(resolveCache) {
+                resolveCache.keys.removeAll { it.startsWith(prefix) }
+            }
+            inFlightResolves.keys.removeAll { it.startsWith(prefix) }
         }
     }
 
@@ -183,13 +213,120 @@ class SeraApiClient(
         return loaded
     }
 
-    suspend fun resolveMedia(baseUrl: String, url: String): MediaInfo {
+    private fun resolveCacheKey(normalizedBase: String, url: String): String =
+        "$normalizedBase\u0000${url.trim()}"
+
+    private fun lookupResolveCache(key: String): MediaInfo? {
+        if (resolveCacheTtlCapMs <= 0L) return null
+        val now = nowMillis()
+        return synchronized(resolveCache) {
+            val entry = resolveCache[key] ?: return@synchronized null
+            if (now < entry.expiresAtMonoMs) {
+                entry.value
+            } else {
+                resolveCache.remove(key)
+                null
+            }
+        }
+    }
+
+    private fun storeResolveCache(key: String, info: MediaInfo) {
+        if (resolveCacheTtlCapMs <= 0L) return
+        val halfServerTtlMs = if (info.expiresIn > 0L) {
+            info.expiresIn * 500L
+        } else {
+            DEFAULT_RESOLVE_FALLBACK_TTL_MS
+        }
+        val ttlMs = halfServerTtlMs.coerceIn(1_000L, resolveCacheTtlCapMs)
+        val expiresAt = nowMillis() + ttlMs
+        synchronized(resolveCache) {
+            resolveCache[key] = CachedMediaInfo(value = info, expiresAtMonoMs = expiresAt)
+        }
+    }
+
+    private suspend fun fetchMediaInfoNetwork(normalizedBase: String, url: String): MediaInfo {
         val body = json.encodeToString(ResolveRequest(url = url)).toRequestBody(jsonMediaType)
         val request = Request.Builder()
-            .url("${requireBaseUrl(baseUrl)}/api/media/info")
+            .url("$normalizedBase/api/media/info")
             .post(body)
             .build()
         return executeJson(request)
+    }
+
+    fun prefetchMedia(
+        baseUrl: String,
+        url: String,
+        scope: CoroutineScope,
+    ): kotlinx.coroutines.Job? {
+        if (resolveCacheTtlCapMs <= 0L) return null
+        val normalizedBase = if (baseUrl.isBlank()) {
+            DEFAULT_SERVER_URL
+        } else {
+            parseBaseUrlOrNull(baseUrl) ?: return null
+        }
+        val cleanUrl = url.trim()
+        if (cleanUrl.isEmpty()) return null
+        val key = resolveCacheKey(normalizedBase, cleanUrl)
+        if (lookupResolveCache(key) != null) return null
+        val deferred = CompletableDeferred<MediaInfo>()
+        if (inFlightResolves.putIfAbsent(key, deferred) != null) return null
+        return scope.launch(ioDispatcher) {
+            try {
+                val loaded = fetchMediaInfoNetwork(normalizedBase, cleanUrl)
+                storeResolveCache(key, loaded)
+                deferred.complete(loaded)
+            } catch (e: CancellationException) {
+                deferred.cancel(e)
+                throw e
+            } catch (t: Throwable) {
+                deferred.completeExceptionally(t)
+            } finally {
+                inFlightResolves.remove(key, deferred)
+            }
+        }
+    }
+
+    suspend fun resolveMedia(
+        baseUrl: String,
+        url: String,
+        forceRefresh: Boolean = false,
+    ): MediaInfo {
+        val normalizedBase = requireBaseUrl(baseUrl)
+        val cleanUrl = url.trim()
+        val key = resolveCacheKey(normalizedBase, cleanUrl)
+        if (!forceRefresh && resolveCacheTtlCapMs > 0L) {
+            lookupResolveCache(key)?.let { return it }
+            val existing = inFlightResolves[key]
+            if (existing != null && !existing.isCancelled) {
+                try {
+                    return existing.await()
+                } catch (e: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                }
+            }
+        }
+        val ownDeferred = if (!forceRefresh && resolveCacheTtlCapMs > 0L) {
+            val created = CompletableDeferred<MediaInfo>()
+            if (inFlightResolves.putIfAbsent(key, created) == null) created else null
+        } else {
+            null
+        }
+        return try {
+            val loaded = fetchMediaInfoNetwork(normalizedBase, cleanUrl)
+            storeResolveCache(key, loaded)
+            ownDeferred?.complete(loaded)
+            loaded
+        } catch (e: CancellationException) {
+            ownDeferred?.cancel(e)
+            throw e
+        } catch (t: Throwable) {
+            ownDeferred?.completeExceptionally(t)
+            throw t
+        } finally {
+            if (ownDeferred != null) {
+                inFlightResolves.remove(key, ownDeferred)
+            }
+        }
     }
 
     suspend fun createJob(baseUrl: String, createRequest: CreateJobRequest): Job {
@@ -292,7 +429,7 @@ class SeraApiClient(
                 } else {
                     next
                 }
-            }!!
+            } ?: next
         }
 
         fun finishStream() {
@@ -572,7 +709,8 @@ class SeraApiClient(
                                     }
                                     onDecoded(decoded)
                                     HttpJsonOutcome.Success(decoded)
-                                } catch (_: Exception) {
+                                } catch (e: Exception) {
+                                    if (e is CancellationException) throw e
                                     HttpJsonOutcome.Error(
                                         SeraApiException(
                                             apiError = JobError(
@@ -629,6 +767,9 @@ class SeraApiClient(
         const val DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES = 12
         const val DEFAULT_MAX_OBSERVE_DURATION_MS = 30L * 60L * 1_000L
         const val DEFAULT_SERVICE_INFO_CACHE_TTL_MS = 60_000L
+        const val DEFAULT_RESOLVE_CACHE_TTL_CAP_MS = 120_000L
+        private const val DEFAULT_RESOLVE_FALLBACK_TTL_MS = 30_000L
+        private const val MAX_RESOLVE_CACHE_ENTRIES = 20
         private const val MAX_SERVICE_INFO_CACHE_ENTRIES = 16
         private const val HTTP_CACHE_MAX_BYTES = 10L * 1024L * 1024L
         private const val MAX_POLL_INTERVAL_MS = 2_000L

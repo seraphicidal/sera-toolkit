@@ -84,12 +84,21 @@ export class YouTubeProvider extends YtdlpProvider {
       },
     ];
 
+    const altAnswers = context.hasResidentialFallback
+      ? (['FORMAT_UNAVAILABLE'] as const)
+      : ([
+          'FORMAT_UNAVAILABLE',
+          'PO_TOKEN_REQUIRED',
+          'BOT_DETECTION',
+          'DATACENTER_BLOCKED',
+        ] as const);
+
     for (const client of ALTERNATE_CLIENTS) {
       if (configured === client) continue;
       ladder.push({
         id: `ytdlp:${client}`,
         label: `the extractor, asking as ${client}`,
-        answers: ['FORMAT_UNAVAILABLE', 'PO_TOKEN_REQUIRED', 'BOT_DETECTION', 'DATACENTER_BLOCKED'],
+        answers: altAnswers,
         run: (target, ctx) =>
           this.runExtractor(target, { ...ctx, config: withPlayerClient(ctx.config, client) }),
       });

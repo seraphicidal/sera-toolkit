@@ -8,6 +8,7 @@ import dev.sera.node.model.ResolvedMedia
 import dev.sera.node.model.ResolvedPlan
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 private val TIKTOK_PHOTO_PATH_REGEX = Regex("""^/(@[^/]+)/photo/(\d+)""")
@@ -116,7 +117,7 @@ class VimeoExtractor(
         val match = VIMEO_ID_REGEX.find(httpsUrl.encodedPath) ?: return normalizeUrl(httpsUrl)
         val videoId = match.groupValues[1]
         val hash = match.groupValues[2].takeIf { it.isNotEmpty() } ?: httpsUrl.queryParameter("h")
-        val embedBuilder = "https://player.vimeo.com/video/$videoId".toHttpUrlOrNull()!!.newBuilder()
+        val embedBuilder = "https://player.vimeo.com/video/$videoId".toHttpUrl().newBuilder()
         if (!hash.isNullOrBlank()) embedBuilder.setQueryParameter("h", hash)
         return normalizeUrl(embedBuilder.build())
     }
@@ -217,7 +218,7 @@ class DailymotionExtractor(
         if (stripWww(httpsUrl.host.lowercase()) == "dai.ly") {
             val id = httpsUrl.pathSegments.firstOrNull { it.isNotEmpty() }
             if (id != null) {
-                val target = "https://www.dailymotion.com/video/".toHttpUrlOrNull()!!
+                val target = "https://www.dailymotion.com/video/".toHttpUrl()
                     .newBuilder()
                     .addPathSegment(id)
                     .build()
@@ -411,7 +412,7 @@ class ThreadsExtractor(
                 detail = "threads: no post code in ${url.encodedPath}",
             )
         val embedPath = if (ref.user != null) "/@${ref.user}/post/${ref.code}/embed" else "/t/${ref.code}/embed"
-        val embedUrl = "https://www.threads.com$embedPath".toHttpUrlOrNull()!!
+        val embedUrl = "https://www.threads.com$embedPath".toHttpUrl()
         val response = httpFetcher.fetchText(
             url = embedUrl,
             maxBytes = 2L * 1024L * 1024L,

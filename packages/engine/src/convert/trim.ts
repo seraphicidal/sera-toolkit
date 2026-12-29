@@ -5,9 +5,9 @@ import { seraError } from '../errors.js';
 import { run } from '../util/spawn.js';
 import { probe, type FfmpegOptions } from './ffmpeg.js';
 
-export const KEYFRAME_TOLERANCE_SECONDS = 0.25;
+const KEYFRAME_TOLERANCE_SECONDS = 0.25;
 
-export interface TrimMediaRequest extends FfmpegOptions {
+interface TrimMediaRequest extends FfmpegOptions {
   readonly input: string;
   readonly output: string;
   readonly range: TrimRange;

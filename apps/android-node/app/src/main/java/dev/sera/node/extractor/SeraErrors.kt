@@ -258,12 +258,6 @@ fun classifyFailure(error: Throwable): FailureClass {
     return FAILURE_BY_CODE[sera.code] ?: FailureClass.EXTRACTOR_BUG
 }
 
-fun isEgressProblem(failure: FailureClass): Boolean =
-    failure == FailureClass.DATACENTER_BLOCKED ||
-        failure == FailureClass.BOT_DETECTION ||
-        failure == FailureClass.PO_TOKEN_REQUIRED ||
-        failure == FailureClass.CDN_DOWNLOAD_FAILURE
-
 fun isDefinitive(failure: FailureClass): Boolean =
     failure == FailureClass.PRIVATE_CONTENT ||
         failure == FailureClass.AGE_RESTRICTED ||

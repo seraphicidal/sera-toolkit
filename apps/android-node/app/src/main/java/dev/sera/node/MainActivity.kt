@@ -16,6 +16,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,6 +63,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -76,11 +78,11 @@ import dev.sera.node.ui.theme.SeraNodeTheme
 import dev.sera.node.ui.theme.isSeraDarkTheme
 import kotlinx.coroutines.delay
 
-private enum class NodeTab(val label: String, val icon: ImageVector) {
-    STATUS("Status", Icons.Rounded.Dashboard),
-    TRACKER("Tracker", Icons.Rounded.Public),
-    LOGS("Logs", Icons.Rounded.Terminal),
-    SETTINGS("Settings", Icons.Rounded.Settings),
+private enum class NodeTab(@StringRes val labelRes: Int, val icon: ImageVector) {
+    STATUS(R.string.tab_status, Icons.Rounded.Dashboard),
+    TRACKER(R.string.tab_tracker, Icons.Rounded.Public),
+    LOGS(R.string.tab_logs, Icons.Rounded.Terminal),
+    SETTINGS(R.string.tab_settings, Icons.Rounded.Settings),
 }
 
 class MainActivity : ComponentActivity() {
@@ -116,7 +118,7 @@ class MainActivity : ComponentActivity() {
                         }.onSuccess {
                             viewModel.notifyMessage(confirmation)
                         }.onFailure {
-                            viewModel.notifyMessage("Could not access clipboard")
+                            viewModel.notifyMessage(getString(R.string.msg_clipboard_error))
                         }
                     },
                     onReadClipboard = {
@@ -164,6 +166,14 @@ private fun NodeAppShell(
     val currentTab = NodeTab.entries.firstOrNull { it.name == selectedTabName } ?: NodeTab.STATUS
     val snackbarHostState = remember { SnackbarHostState() }
 
+    val batterySettingsError = stringResource(R.string.msg_battery_settings_error)
+    val unknownAppsError = stringResource(R.string.msg_unknown_apps_error)
+    val updateInstallerError = stringResource(R.string.msg_update_installer_error)
+    val clipLabelTracker = stringResource(R.string.clip_label_tracker)
+    val msgTrackerCopied = stringResource(R.string.msg_tracker_copied)
+    val clipLabelLogs = stringResource(R.string.clip_label_logs)
+    val msgLogsCopied = stringResource(R.string.msg_logs_copied)
+
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) {
@@ -186,10 +196,15 @@ private fun NodeAppShell(
 
     val topBarContent: @Composable () -> Unit = {
         Column {
+            val currentTabLabel = stringResource(currentTab.labelRes)
             TopAppBar(
                 title = {
                     Text(
-                        text = if (currentTab == NodeTab.STATUS) "SERA Node" else "SERA Node • ${currentTab.label}",
+                        text = if (currentTab == NodeTab.STATUS) {
+                            stringResource(R.string.app_name)
+                        } else {
+                            stringResource(R.string.topbar_tab_title, currentTabLabel)
+                        },
                         style = MaterialTheme.typography.titleLarge,
                     )
                 },
@@ -212,14 +227,14 @@ private fun NodeAppShell(
                         onLaunchIntent(
                             viewModel.batteryOptimizationIntent(),
                             viewModel.fallbackBatteryOptimizationIntent(),
-                            "Unable to open battery optimization settings on this device",
+                            batterySettingsError,
                         )
                     },
                     onRequestInstallUnknownApps = {
                         onLaunchIntent(
                             viewModel.installUnknownAppsIntent(),
                             null,
-                            "Unable to open Install Unknown Apps settings",
+                            unknownAppsError,
                         )
                     },
                     onRequestNotificationPermission = {
@@ -231,7 +246,7 @@ private fun NodeAppShell(
                         onLaunchIntent(
                             intent,
                             null,
-                            "Unable to launch app update installer",
+                            updateInstallerError,
                         )
                     },
                 )
@@ -239,14 +254,14 @@ private fun NodeAppShell(
                 NodeTab.TRACKER -> TrackerTab(
                     viewModel = viewModel,
                     onCopyActivity = { text ->
-                        onCopyText("SERA Request Tracker", text, "Request tracker copied to clipboard")
+                        onCopyText(clipLabelTracker, text, msgTrackerCopied)
                     },
                 )
 
                 NodeTab.LOGS -> LogsTab(
                     viewModel = viewModel,
                     onCopyLogs = { text ->
-                        onCopyText("SERA Node Logs", text, "Logs copied to clipboard")
+                        onCopyText(clipLabelLogs, text, msgLogsCopied)
                     },
                 )
 
@@ -275,11 +290,12 @@ private fun NodeAppShell(
             ) {
                 Spacer(modifier = Modifier.weight(1f))
                 NodeTab.entries.forEach { tab ->
+                    val label = stringResource(tab.labelRes)
                     NavigationRailItem(
                         selected = currentTab == tab,
                         onClick = { selectedTabName = tab.name },
-                        icon = { Icon(tab.icon, contentDescription = tab.label) },
-                        label = { Text(tab.label) },
+                        icon = { Icon(tab.icon, contentDescription = label) },
+                        label = { Text(label) },
                     )
                 }
                 Spacer(modifier = Modifier.weight(1f))
@@ -308,11 +324,12 @@ private fun NodeAppShell(
                     HorizontalDivider(color = palette.line)
                     NavigationBar(containerColor = palette.surface) {
                         NodeTab.entries.forEach { tab ->
+                            val label = stringResource(tab.labelRes)
                             NavigationBarItem(
                                 selected = currentTab == tab,
                                 onClick = { selectedTabName = tab.name },
-                                icon = { Icon(tab.icon, contentDescription = tab.label) },
-                                label = { Text(tab.label) },
+                                icon = { Icon(tab.icon, contentDescription = label) },
+                                label = { Text(label) },
                             )
                         }
                     }

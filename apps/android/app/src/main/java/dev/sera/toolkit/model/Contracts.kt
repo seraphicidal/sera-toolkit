@@ -1,7 +1,5 @@
 package dev.sera.toolkit.model
 
-import kotlinx.serialization.EncodeDefault
-import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -19,7 +17,7 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlin.math.roundToLong
 
-const val SERA_APP_VERSION = "2.0.2"
+const val SERA_APP_VERSION = "2.0.3"
 
 val SeraJson: Json = Json {
     ignoreUnknownKeys = true
@@ -182,25 +180,6 @@ enum class SubtitleFormat(val wireValue: String, val label: String) {
     SRT("srt", "SRT file"),
     @SerialName("vtt")
     VTT("vtt", "VTT file"),
-}
-
-object LegalReportCategorySerializer : FallbackEnumSerializer<LegalReportCategory>(
-    serialName = "dev.sera.toolkit.model.LegalReportCategory",
-    values = LegalReportCategory.entries,
-    wireValue = { it.wireValue },
-    fallback = LegalReportCategory.OTHER,
-)
-
-@Serializable(with = LegalReportCategorySerializer::class)
-enum class LegalReportCategory(val wireValue: String, val label: String) {
-    @SerialName("copyright")
-    COPYRIGHT("copyright", "Copyright Infringement"),
-    @SerialName("malware")
-    MALWARE("malware", "Malware / Security Threat"),
-    @SerialName("illegal_content")
-    ILLEGAL_CONTENT("illegal_content", "Illegal Content"),
-    @SerialName("other")
-    OTHER("other", "Other Policy Violation"),
 }
 
 object ProviderStatusSerializer : FallbackEnumSerializer<ProviderStatus>(
@@ -492,27 +471,6 @@ data class HealthReport(
 @Serializable
 data class ApiErrorBody(
     val error: JobError,
-)
-
-@OptIn(ExperimentalSerializationApi::class)
-@Serializable
-data class LegalReportRequest(
-    val targetUrl: String,
-    val category: LegalReportCategory,
-    val explanation: String,
-    val notifierName: String,
-    val notifierOrganization: String? = null,
-    val notifierEmail: String,
-    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
-    val goodFaithConfirmed: Boolean = true,
-)
-
-@Serializable
-data class LegalReportResponse(
-    val reportId: String,
-    val receivedAt: String,
-    val status: String,
-    val mitigated: Boolean? = null,
 )
 
 object ErrorCodes {

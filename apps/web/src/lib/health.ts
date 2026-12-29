@@ -11,7 +11,7 @@ export interface HealthState {
 export type HealthObservation =
   { readonly ok: true; readonly report: HealthReport } | { readonly ok: false };
 
-export const FAILURES_BEFORE_DOWN = 2;
+const FAILURES_BEFORE_DOWN = 2;
 
 export const initialHealth: HealthState = { light: 'unknown', failures: 0 };
 
@@ -42,7 +42,7 @@ export function isHealthReport(body: unknown): body is HealthReport {
   });
 }
 
-export interface HealthLine {
+interface HealthLine {
   readonly label: string;
   readonly ok: boolean;
   readonly note: string;

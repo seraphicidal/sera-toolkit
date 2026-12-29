@@ -271,7 +271,6 @@ val DEFAULT_INSTAGRAM_CDN_HOSTS = listOf(
 
 private val INSTAGRAM_SHORTCODE_REGEX = Regex("""^/(?:([^/]+)/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)(?:/|$)""", RegexOption.IGNORE_CASE)
 private val INSTAGRAM_SHARE_PATH_REGEX = Regex("""^/share(?:/|$)""", RegexOption.IGNORE_CASE)
-private val INSTAGRAM_REEL_PATH_REGEX = Regex("""^/(?:[^/]+/)?(?:reel|reels|tv)/[A-Za-z0-9_-]+(?:/|$)""", RegexOption.IGNORE_CASE)
 private val INSTAGRAM_STORY_ID_REGEX = Regex("""^/stories/[^/]+/(\d+)(?:/|$)""", RegexOption.IGNORE_CASE)
 private val MASTODON_STATUS_PATH_REGEX = Regex("""^/(@[^/]+/\d+|users/[^/]+/statuses/\d+)/?$""")
 private val GDRIVE_PATH_ID_REGEX = Regex("""/(?:file|document|presentation|spreadsheets)/d/([a-zA-Z0-9_-]{6,})""", RegexOption.IGNORE_CASE)
@@ -730,9 +729,6 @@ fun normalizeInstagramUrl(url: HttpUrl): HttpUrl =
 
 fun isInstagramSharePath(url: HttpUrl): Boolean =
     INSTAGRAM_SHARE_PATH_REGEX.containsMatchIn(url.encodedPath)
-
-fun isInstagramReelPath(url: HttpUrl): Boolean =
-    INSTAGRAM_REEL_PATH_REGEX.containsMatchIn(url.encodedPath)
 
 fun instagramStoryMediaId(url: HttpUrl): String? =
     INSTAGRAM_STORY_ID_REGEX.find(url.encodedPath)?.groupValues?.get(1)

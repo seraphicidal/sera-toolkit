@@ -6,10 +6,11 @@ import { confineToHttp } from '../security/egress.js';
 import { scrubCredentials } from '../security/url.js';
 import { run } from '../util/spawn.js';
 import type { YtdlpInfo } from './ytdlp-types.js';
+import { closeYtdlpWorkers, dumpInfoViaWarmWorker } from './ytdlp-worker.js';
 
-export { scrubCredentials };
+export { closeYtdlpWorkers, scrubCredentials };
 
-export interface YtdlpOptions {
+interface YtdlpOptions {
   readonly binary: string;
   readonly ffmpegPath?: string;
   readonly proxy?: string;
@@ -23,7 +24,7 @@ export interface YtdlpOptions {
   readonly headers?: FetchHeaders;
 }
 
-export interface DownloadRequest extends YtdlpOptions {
+interface DownloadRequest extends YtdlpOptions {
   readonly url: string;
   readonly format: string;
   readonly workdir: string;
@@ -57,7 +58,7 @@ export function sectionArgs(sections: NonNullable<DownloadRequest['sections']>):
   ];
 }
 
-export interface YtdlpProgress {
+interface YtdlpProgress {
   readonly percent: number;
   readonly bytesDownloaded: number;
   readonly bytesTotal?: number;
@@ -116,7 +117,9 @@ export function ytdlpNoProxy(
     try {
       const parsed = new URL(rawUrl);
       if (parsed.hostname) hosts.add(parsed.hostname);
-    } catch {}
+    } catch {
+      continue;
+    }
   }
   if (!hosts.size) return undefined;
   const existing = (process.env.NO_PROXY ?? process.env.no_proxy ?? '')
@@ -300,25 +303,38 @@ export async function dumpInfo(
   args.push('--dump-single-json', '--', url);
 
   const env = ytdlpEnv(options);
-  const result = await run(options.binary, {
+  const warmOutcome = await dumpInfoViaWarmWorker(options.binary, {
     args,
+    url,
     timeoutMs: options.timeoutMs,
-    captureStdout: true,
-    maxStdoutBytes: 16 * 1024 * 1024,
     ...(env ? { env } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   });
 
-  if (result.code !== 0) throw classifyYtdlpFailure(result.stderrTail, result.code);
-
   let parsed: YtdlpInfo;
-  try {
-    parsed = JSON.parse(result.stdout) as YtdlpInfo;
-  } catch (cause) {
-    throw seraError('PROVIDER_UNAVAILABLE', {
-      detail: 'yt-dlp produced unparseable JSON',
-      cause,
+  if (warmOutcome.used) {
+    if (!warmOutcome.ok) throw classifyYtdlpFailure(warmOutcome.stderr, warmOutcome.code);
+    parsed = warmOutcome.info;
+  } else {
+    const result = await run(options.binary, {
+      args,
+      timeoutMs: options.timeoutMs,
+      captureStdout: true,
+      maxStdoutBytes: 16 * 1024 * 1024,
+      ...(env ? { env } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
     });
+
+    if (result.code !== 0) throw classifyYtdlpFailure(result.stderrTail, result.code);
+
+    try {
+      parsed = JSON.parse(result.stdout) as YtdlpInfo;
+    } catch (cause) {
+      throw seraError('PROVIDER_UNAVAILABLE', {
+        detail: 'yt-dlp produced unparseable JSON',
+        cause,
+      });
+    }
   }
   assertNotDrmProtected(parsed);
   if (!options.flatPlaylist) {
@@ -514,7 +530,7 @@ export function subtitleArgs(track: { readonly lang: string; readonly auto: bool
   return [track.auto ? '--write-auto-subs' : '--write-subs', '--sub-langs', track.lang];
 }
 
-export interface SubtitleDownloadRequest extends YtdlpOptions {
+interface SubtitleDownloadRequest extends YtdlpOptions {
   readonly url: string;
   readonly workdir: string;
   readonly lang: string;

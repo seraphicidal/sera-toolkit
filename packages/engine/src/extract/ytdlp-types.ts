@@ -6,7 +6,7 @@ export interface YtdlpThumbnail {
   readonly id?: string;
 }
 
-export interface YtdlpFragment {
+interface YtdlpFragment {
   readonly url?: string;
   readonly duration?: number | null;
 }
@@ -41,7 +41,7 @@ export interface YtdlpFormat {
   readonly resolution?: string | null;
 }
 
-export type YtdlpEntryType = 'video' | 'playlist' | 'multi_video' | 'url' | 'url_transparent';
+type YtdlpEntryType = 'video' | 'playlist' | 'multi_video' | 'url' | 'url_transparent';
 
 export interface YtdlpInfo {
   readonly id?: string;

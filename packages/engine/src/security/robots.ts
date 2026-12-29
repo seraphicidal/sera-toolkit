@@ -3,7 +3,7 @@ import type { ProviderContext } from '../providers/types.js';
 import { InFlightCoalescer } from '../util/coalesce.js';
 import { hostMatchesAny, parseUserUrl } from './url.js';
 
-export interface RobotsRules {
+interface RobotsRules {
   readonly groups: readonly { readonly allow: string[]; readonly disallow: string[] }[];
 }
 

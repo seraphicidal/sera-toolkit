@@ -1,7 +1,9 @@
 import { rm, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { seraError } from '../errors.js';
+import { TAGGABLE_AUDIO_EXTENSIONS } from '../util/media-constants.js';
 import { run } from '../util/spawn.js';
+import { prepareAudioMetadataFile, type AudioTags } from './tags.js';
 
 export interface FfmpegOptions {
   readonly ffmpegPath: string;
@@ -150,6 +152,12 @@ export type ConversionSpec =
   | { readonly kind: 'gif'; readonly fps?: number; readonly maxWidth?: number }
   | { readonly kind: 'video'; readonly container: 'mp4' | 'webm' };
 
+export interface AudioTaggingInput {
+  readonly tags: AudioTags;
+  readonly coverPath?: string;
+  readonly scratchDir: string;
+}
+
 export interface ConvertRequest extends FfmpegOptions {
   readonly input: string;
   readonly output: string;
@@ -157,6 +165,7 @@ export interface ConvertRequest extends FfmpegOptions {
   readonly durationSeconds?: number;
   readonly maxOutputBytes?: number;
   readonly threads?: number;
+  readonly audioTagging?: AudioTaggingInput;
   readonly onProgress?: (percent: number) => void;
 }
 
@@ -180,25 +189,35 @@ const COPYABLE_AUDIO: Record<string, readonly string[]> = {
   wav: [],
 };
 
-function audioArgs(
+function audioCodecArgs(
   spec: Extract<ConversionSpec, { kind: 'audio' }>,
   sourceAudioCodec: string | undefined,
+  includeVn: boolean,
 ): string[] {
   const canCopy = (COPYABLE_AUDIO[spec.container] ?? []).includes(sourceAudioCodec ?? '');
-  if (canCopy) return ['-vn', '-c:a', 'copy'];
+  if (canCopy) return includeVn ? ['-vn', '-c:a', 'copy'] : ['-c:a', 'copy'];
 
   const encoder = AUDIO_ENCODERS[spec.container];
   if (!encoder)
     throw seraError('CONVERSION_FAILED', { detail: `no encoder for ${spec.container}` });
 
-  const args = ['-vn', '-c:a', encoder.codec, ...(encoder.extra ?? [])];
+  const args = [...(includeVn ? ['-vn'] : []), '-c:a', encoder.codec, ...(encoder.extra ?? [])];
   if (spec.bitrateKbps && spec.container !== 'wav' && spec.container !== 'flac') {
     args.push('-b:a', `${spec.bitrateKbps}k`);
   }
   return args;
 }
 
-export function buildArgs(request: ConvertRequest, source: ProbeResult): string[] {
+interface PreparedAudioTagArgs {
+  readonly metadataPath: string;
+  readonly attachPicturePath?: string;
+}
+
+export function buildArgs(
+  request: ConvertRequest,
+  source: ProbeResult,
+  preparedTag?: PreparedAudioTagArgs,
+): string[] {
   const args = [
     '-hide_banner',
     '-nostdin',
@@ -209,6 +228,8 @@ export function buildArgs(request: ConvertRequest, source: ProbeResult): string[
     'file,pipe,data',
     '-i',
     request.input,
+    ...(preparedTag ? ['-i', preparedTag.metadataPath] : []),
+    ...(preparedTag?.attachPicturePath ? ['-i', preparedTag.attachPicturePath] : []),
     '-threads',
     String(request.threads ?? 2),
     '-max_muxing_queue_size',
@@ -217,10 +238,37 @@ export function buildArgs(request: ConvertRequest, source: ProbeResult): string[
 
   switch (request.spec.kind) {
     case 'audio':
-      args.push(...audioArgs(request.spec, source.audio?.codec));
-      args.push('-map_metadata', '0');
-      if (request.spec.container === 'mp3') {
-        args.push('-id3v2_version', '3');
+      if (preparedTag) {
+        args.push('-map', '0:a');
+        if (preparedTag.attachPicturePath) {
+          args.push('-map', '2:v');
+        }
+        args.push(
+          ...audioCodecArgs(request.spec, source.audio?.codec, !preparedTag.attachPicturePath),
+        );
+        if (preparedTag.attachPicturePath) {
+          args.push(
+            '-c:v',
+            'copy',
+            '-disposition:v',
+            'attached_pic',
+            '-metadata:s:v',
+            'title=Cover',
+          );
+        }
+        args.push('-map_metadata', '1');
+        if (request.spec.container === 'mp3') {
+          args.push('-id3v2_version', '3');
+        }
+        if (request.spec.container === 'm4a') {
+          args.push('-movflags', '+faststart');
+        }
+      } else {
+        args.push(...audioCodecArgs(request.spec, source.audio?.codec, true));
+        args.push('-map_metadata', '0');
+        if (request.spec.container === 'mp3') {
+          args.push('-id3v2_version', '3');
+        }
       }
       break;
 
@@ -359,7 +407,22 @@ export async function convert(request: ConvertRequest): Promise<void> {
     }
   };
 
-  const args = buildArgs(request, source);
+  let preparedTag: PreparedAudioTagArgs | undefined;
+  if (
+    request.spec.kind === 'audio' &&
+    request.audioTagging &&
+    TAGGABLE_AUDIO_EXTENSIONS.has(request.spec.container)
+  ) {
+    preparedTag = await prepareAudioMetadataFile({
+      extension: request.spec.container,
+      tags: request.audioTagging.tags,
+      ...(request.audioTagging.coverPath ? { coverPath: request.audioTagging.coverPath } : {}),
+      scratchDir: request.audioTagging.scratchDir,
+      options: request,
+    }).catch(() => undefined);
+  }
+
+  const args = buildArgs(request, source, preparedTag);
   const result = await run(request.ffmpegPath, {
     args,
     cwd: dirname(request.output),
@@ -393,6 +456,65 @@ export async function convert(request: ConvertRequest): Promise<void> {
     }
   }
   request.onProgress?.(100);
+}
+
+export async function muxStreams(request: {
+  readonly videoPath: string;
+  readonly audioPath: string;
+  readonly output: string;
+  readonly container: string;
+  readonly ffmpegPath: string;
+  readonly timeoutMs: number;
+  readonly maxOutputBytes?: number;
+  readonly threads?: number;
+  readonly signal?: AbortSignal;
+}): Promise<void> {
+  const args = [
+    '-hide_banner',
+    '-nostdin',
+    '-loglevel',
+    'error',
+    '-y',
+    '-protocol_whitelist',
+    'file,pipe,data',
+    '-i',
+    request.videoPath,
+    '-i',
+    request.audioPath,
+    '-threads',
+    String(request.threads ?? 2),
+    '-map',
+    '0:v:0',
+    '-map',
+    '1:a:0',
+    '-c',
+    'copy',
+    ...(request.container === 'mp4' || request.container === 'mov'
+      ? ['-movflags', '+faststart']
+      : []),
+    ...(request.maxOutputBytes ? ['-fs', String(request.maxOutputBytes + 1)] : []),
+    request.output,
+  ];
+  const result = await run(request.ffmpegPath, {
+    args,
+    cwd: dirname(request.output),
+    timeoutMs: request.timeoutMs,
+    ...(request.signal ? { signal: request.signal } : {}),
+  });
+  if (result.code !== 0) {
+    throw seraError('CONVERSION_FAILED', {
+      detail: `ffmpeg mux exit ${result.code}: ${result.stderrTail.slice(-500)}`,
+    });
+  }
+  if (request.maxOutputBytes) {
+    const written = await stat(request.output).catch(() => undefined);
+    if (written && written.size >= request.maxOutputBytes) {
+      await rm(request.output, { force: true }).catch(() => undefined);
+      throw seraError('TOO_LARGE', {
+        detail: `ffmpeg mux hit size ceiling (${written.size} bytes >= ${request.maxOutputBytes})`,
+      });
+    }
+  }
 }
 
 const ffmpegVersionCache = new Map<string, { version: string; expiresAt: number }>();

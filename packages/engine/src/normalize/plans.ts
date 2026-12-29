@@ -86,11 +86,21 @@ function makeVideoPlan(input: VideoPlanInput): DownloadPlan {
     sizeDetail(total, approximate),
   );
 
+  const directProgressiveUrl =
+    !audio &&
+    video.hasAudio &&
+    video.url &&
+    (video.protocol === 'https' || video.protocol === 'http') &&
+    normalizeContainer(video.ext, container) === container
+      ? video.url
+      : undefined;
+
   return {
     kind: 'video',
     container,
     label: qualityLabel(video.height, video.width),
     ...(detail ? { detail } : {}),
+    ...(directProgressiveUrl ? { directUrl: directProgressiveUrl } : {}),
     ...(video.width ? { width: video.width } : {}),
     ...(video.height ? { height: video.height } : {}),
     ...(video.fps ? { fps: video.fps } : {}),
@@ -100,7 +110,11 @@ function makeVideoPlan(input: VideoPlanInput): DownloadPlan {
     ...(total !== undefined && approximate ? { filesizeIsApproximate: true } : {}),
     requiresConversion: false,
     recommended: input.recommended,
-    fetch: { via: 'ytdlp', selector, ...(audio ? { merge: container } : {}) },
+    fetch: {
+      via: 'ytdlp',
+      selector,
+      ...(audio ? { merge: container } : {}),
+    },
   };
 }
 
@@ -425,7 +439,7 @@ export function buildGifPlans(
   return plans;
 }
 
-export function applyRecommendations(plans: readonly DownloadPlan[]): DownloadPlan[] {
+function applyRecommendations(plans: readonly DownloadPlan[]): DownloadPlan[] {
   const claimed = new Set<string>();
   return plans.map((plan) => {
     if (plan.recommended && !claimed.has(plan.kind)) {

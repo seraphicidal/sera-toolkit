@@ -5,11 +5,11 @@ import { MonitorIcon, MoonIcon, SunIcon } from './icons';
 import { cx, stepRadio } from '@/lib/format';
 import { THEME_STORAGE_KEY } from '@/lib/theme-script';
 
-export type ThemePreference = 'system' | 'light' | 'dark';
+type ThemePreference = 'system' | 'light' | 'dark';
 
 const STORAGE_KEY = THEME_STORAGE_KEY;
 
-export function applyTheme(preference: ThemePreference): void {
+function applyTheme(preference: ThemePreference): void {
   const root = document.documentElement;
   if (preference === 'system') {
     const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
@@ -43,7 +43,9 @@ function readStoredTheme(): ThemePreference {
 function writeStoredTheme(value: ThemePreference): void {
   try {
     localStorage.setItem(STORAGE_KEY, value);
-  } catch {}
+  } catch {
+    return;
+  }
 }
 
 export function ThemeToggle() {

@@ -2,13 +2,13 @@ import type { LookupAddress } from 'node:dns';
 import type { Readable, Transform } from 'node:stream';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import { Agent, buildConnector, request, type Dispatcher } from 'undici';
-import { seraError } from '../errors.js';
+import { seraError, SeraError } from '../errors.js';
 import { lookupCachedDnsCallback } from './dns-cache.js';
 import { isIpLiteral, isPublicAddress } from './ip.js';
 
 const permissiveDispatchers = new WeakSet<Dispatcher>();
 
-export class BlockedAddressError extends Error {
+class BlockedAddressError extends Error {
   constructor(hostname: string) {
     super(`refusing to connect to ${hostname}: no public address`);
     this.name = 'BlockedAddressError';
@@ -45,7 +45,7 @@ function guardedLookup(
   });
 }
 
-export interface SafeHttpOptions {
+interface SafeHttpOptions {
   readonly allowPrivateAddresses?: boolean;
   readonly connectTimeoutMs?: number;
   readonly headersTimeoutMs?: number;
@@ -72,7 +72,7 @@ export function createSafeDispatcher(options: SafeHttpOptions = {}): Dispatcher 
   return agent;
 }
 
-export const DEFAULT_HEADERS: Readonly<Record<string, string>> = {
+const DEFAULT_HEADERS: Readonly<Record<string, string>> = {
   'user-agent':
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
   'accept-language': 'en-US,en;q=0.9',
@@ -109,7 +109,7 @@ export function parseContentEncodings(contentEncoding: string | undefined): stri
     .filter((part) => part.length > 0 && part !== 'identity');
 }
 
-export interface SafeFetchOptions {
+interface SafeFetchOptions {
   readonly dispatcher: Dispatcher;
   readonly method?: 'GET' | 'HEAD';
   readonly timeoutMs?: number;
@@ -140,20 +140,21 @@ export interface OpenResponse {
 const DISCARD_DRAIN_LIMIT_BYTES = 8192;
 
 interface DumpableBody {
-  dump?: (options?: { limit?: number; signal?: AbortSignal }) => Promise<void>;
+  dump: (options?: { limit?: number; signal?: AbortSignal }) => Promise<void>;
+}
+
+function isDumpableBody(body: Readable): body is Readable & DumpableBody {
+  return 'dump' in body && typeof body.dump === 'function';
 }
 
 export function discard(body: Readable, options?: { readonly drain?: boolean }): void {
   if (!body) return;
   body.on?.('error', () => undefined);
-  if (options?.drain !== false) {
-    const dumpable = body as unknown as DumpableBody;
-    if (typeof dumpable.dump === 'function') {
-      void dumpable.dump({ limit: DISCARD_DRAIN_LIMIT_BYTES }).catch(() => {
-        if (!body.destroyed) body.destroy?.();
-      });
-      return;
-    }
+  if (options?.drain !== false && isDumpableBody(body)) {
+    void body.dump({ limit: DISCARD_DRAIN_LIMIT_BYTES }).catch(() => {
+      if (!body.destroyed) body.destroy?.();
+    });
+    return;
   }
   body.destroy?.();
 }
@@ -217,7 +218,10 @@ export async function safeOpen(url: URL, options: SafeFetchOptions): Promise<Ope
       });
     } catch (cause) {
       if (isBlockedAddress(cause)) throw seraError('BLOCKED_ADDRESS', { cause });
-      if (options.signal?.aborted) throw seraError('CANCELLED', { cause });
+      if (options.signal?.aborted) {
+        if (options.signal.reason instanceof SeraError) throw options.signal.reason;
+        throw seraError('CANCELLED', { cause });
+      }
       if (signal.aborted) throw seraError('TIMEOUT', { cause });
       if (hasErrorCode(cause, 'ENOTFOUND')) {
         throw seraError('INVALID_URL', {
@@ -412,7 +416,10 @@ export async function safeFetch(url: URL, options: SafeFetchOptions): Promise<Sa
   } catch (cause) {
     for (const s of streamsToClean) discard(s);
     if (cause instanceof Error && cause.name === 'SeraError') throw cause;
-    if (options.signal?.aborted) throw seraError('CANCELLED', { cause });
+    if (options.signal?.aborted) {
+      if (options.signal.reason instanceof SeraError) throw options.signal.reason;
+      throw seraError('CANCELLED', { cause });
+    }
     if (cause instanceof Error && (cause.name === 'TimeoutError' || cause.name === 'AbortError')) {
       throw seraError('TIMEOUT', { cause });
     }
@@ -469,8 +476,20 @@ function describe(error: unknown): string {
   return String(error);
 }
 
+export interface BoundedJsonResponse {
+  readonly headers: { get(name: string): string | null };
+  readonly body: {
+    getReader(): {
+      read(): Promise<{ done: boolean; value?: Uint8Array }>;
+      cancel(): Promise<unknown>;
+    };
+    cancel(): Promise<unknown>;
+  } | null;
+  text(): Promise<string>;
+}
+
 export async function readBoundedJson<T>(
-  response: Response,
+  response: BoundedJsonResponse,
   maxBytes = 16 * 1024 * 1024,
   errorDetail = 'invalid JSON response',
   errorCode: 'PROVIDER_UNAVAILABLE' | 'INTERNAL' = 'PROVIDER_UNAVAILABLE',
@@ -481,8 +500,7 @@ export async function readBoundedJson<T>(
     throw seraError(errorCode, { detail: `${errorDetail}: payload exceeds ${maxBytes} bytes` });
   }
   try {
-    const reader = response.body?.getReader() as
-      ReadableStreamDefaultReader<Uint8Array> | undefined;
+    const reader = response.body?.getReader();
     if (!reader) {
       const text = await response.text();
       if (Buffer.byteLength(text, 'utf8') > maxBytes) {
@@ -495,6 +513,7 @@ export async function readBoundedJson<T>(
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      if (!value) continue;
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => undefined);

@@ -6,6 +6,7 @@ import {
   stripWww,
   urlExtension,
 } from '../security/url.js';
+import { AUDIO_EXTENSIONS } from '../util/media-constants.js';
 import {
   discoverMedia,
   type DiscoveredEmbed,
@@ -38,6 +39,7 @@ export type EmbedFetchText = (
   options?: {
     readonly headers?: Readonly<Record<string, string>>;
     readonly keepCookies?: boolean;
+    readonly timeoutMs?: number;
   },
 ) => Promise<{ body: string; url: string }>;
 
@@ -51,6 +53,8 @@ export interface ResolveEmbedsOptions {
   readonly maxEmbedsPerPage?: number;
   readonly maxTotalFetches?: number;
   readonly maxBytes?: number;
+  readonly timeoutMs?: number;
+  readonly concurrency?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -85,6 +89,8 @@ const DEFAULT_MAX_DEPTH = 2;
 const DEFAULT_MAX_EMBEDS_PER_PAGE = 5;
 const DEFAULT_MAX_TOTAL_FETCHES = 10;
 const DEFAULT_MAX_BYTES = 1024 * 1024;
+const DEFAULT_EMBED_TIMEOUT_MS = 8_000;
+const DEFAULT_EMBED_CONCURRENCY = 3;
 
 const DIRECT_EMBED_MEDIA_EXTS = new Set([
   'm3u8',
@@ -102,7 +108,7 @@ const DIRECT_EMBED_MEDIA_EXTS = new Set([
   'flac',
 ]);
 
-const AUDIO_EXTS = new Set(['mp3', 'm4a', 'aac', 'ogg', 'opus', 'wav', 'flac']);
+const AUDIO_EXTS = AUDIO_EXTENSIONS;
 
 function unwrapHostParam(
   url: URL,
@@ -692,6 +698,9 @@ export async function resolveEmbeddedMedia(
   const maxEmbedsPerPage = Math.max(1, options.maxEmbedsPerPage ?? DEFAULT_MAX_EMBEDS_PER_PAGE);
   const maxTotalFetches = Math.max(0, options.maxTotalFetches ?? DEFAULT_MAX_TOTAL_FETCHES);
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+  const budgetMs = Math.max(500, options.timeoutMs ?? DEFAULT_EMBED_TIMEOUT_MS);
+  const concurrency = Math.max(1, Math.min(6, options.concurrency ?? DEFAULT_EMBED_CONCURRENCY));
+  const deadline = Date.now() + budgetMs;
 
   const visited = new Set<string>([normalizeVisitedKey(pageUrl)]);
   const visitedUrls: string[] = [];
@@ -705,6 +714,8 @@ export async function resolveEmbeddedMedia(
   let title: string | undefined;
   let author: string | undefined;
   let thumbnail: string | undefined;
+
+  const remainingMs = (): number => Math.max(0, deadline - Date.now());
 
   const addMedia = (item: DiscoveredMedia): void => {
     const validated = validateEmbedUrl(item.url, options);
@@ -741,6 +752,169 @@ export async function resolveEmbeddedMedia(
     });
   };
 
+  interface FetchTask {
+    readonly candidate: DiscoveredEmbed;
+    readonly validatedUrl: URL;
+    readonly key: string;
+    readonly isOembed: boolean;
+  }
+
+  interface FetchOutcome {
+    readonly media: DiscoveredMedia[];
+    readonly delegated: {
+      readonly classification: EmbedClassification;
+      readonly originalUrl: string;
+      readonly source: DiscoveredEmbedSource;
+      readonly parentUrl: URL;
+      readonly title?: string;
+    }[];
+    readonly nextCandidates?: {
+      readonly embeds: readonly DiscoveredEmbed[];
+      readonly parentUrl: URL;
+    };
+    readonly drmProtected: boolean;
+    readonly title?: string;
+    readonly author?: string;
+    readonly thumbnail?: string;
+  }
+
+  const runFetchTask = async (
+    task: FetchTask,
+    parentUrl: URL,
+  ): Promise<FetchOutcome | undefined> => {
+    if (options.signal?.aborted) throw seraError('CANCELLED');
+    const leftMs = remainingMs();
+    if (leftMs <= 0) return undefined;
+
+    if (options.checkRobots) {
+      try {
+        await options.checkRobots(task.validatedUrl);
+      } catch (error) {
+        if (error instanceof SeraError && error.code === 'CANCELLED') throw error;
+        return undefined;
+      }
+    }
+
+    if (options.signal?.aborted) throw seraError('CANCELLED');
+    if (fetchCount >= maxTotalFetches) return undefined;
+    const fetchLeftMs = remainingMs();
+    if (fetchLeftMs <= 0) return undefined;
+
+    fetchCount += 1;
+    visitedUrls.push(task.validatedUrl.toString());
+
+    const parentReferer = sanitizeReferer(parentUrl);
+    let response: { body: string; url: string };
+    let capTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const fetchPromise = options.fetchText(task.validatedUrl, maxBytes, {
+        headers: { referer: parentReferer },
+        timeoutMs: fetchLeftMs,
+      });
+      const raced = await Promise.race([
+        fetchPromise.then((value) => ({ timedOut: false as const, value })),
+        new Promise<{ readonly timedOut: true }>((resolve) => {
+          capTimer = setTimeout(() => resolve({ timedOut: true }), fetchLeftMs);
+          capTimer.unref();
+        }),
+      ]);
+      if (raced.timedOut) {
+        void fetchPromise.catch(() => undefined);
+        return undefined;
+      }
+      response = raced.value;
+    } catch (error) {
+      if (error instanceof SeraError && error.code === 'CANCELLED') throw error;
+      return undefined;
+    } finally {
+      if (capTimer) clearTimeout(capTimer);
+    }
+
+    const finalUrl = validateEmbedUrl(response.url || task.validatedUrl, options);
+    if (!finalUrl) return undefined;
+
+    if (
+      options.checkRobots &&
+      (finalUrl.origin !== task.validatedUrl.origin ||
+        finalUrl.pathname !== task.validatedUrl.pathname ||
+        finalUrl.search !== task.validatedUrl.search)
+    ) {
+      try {
+        await options.checkRobots(finalUrl);
+      } catch (error) {
+        if (error instanceof SeraError && error.code === 'CANCELLED') throw error;
+        return undefined;
+      }
+    }
+
+    const finalKey = normalizeVisitedKey(finalUrl);
+    if (finalKey !== task.key) {
+      if (visited.has(finalKey)) return undefined;
+      visited.add(finalKey);
+    }
+
+    if (task.isOembed) {
+      const parsedOembed = parseOembedJson(response.body, finalUrl, parentUrl);
+      if (!parsedOembed) return undefined;
+      return {
+        media: [...parsedOembed.media],
+        delegated: [],
+        drmProtected: false,
+        ...(parsedOembed.title ? { title: parsedOembed.title } : {}),
+        ...(parsedOembed.author ? { author: parsedOembed.author } : {}),
+        ...(parsedOembed.thumbnail ? { thumbnail: parsedOembed.thumbnail } : {}),
+        ...(parsedOembed.embeds.length > 0
+          ? { nextCandidates: { embeds: parsedOembed.embeds, parentUrl } }
+          : {}),
+      };
+    }
+
+    const classifiedAfterRedirect = classifyEmbedUrl(finalUrl);
+    if (classifiedAfterRedirect.kind !== 'generic') {
+      return {
+        media: [],
+        delegated: [
+          {
+            classification: classifiedAfterRedirect,
+            originalUrl: finalUrl.toString(),
+            source: task.candidate.source,
+            parentUrl,
+            ...(task.candidate.title ? { title: task.candidate.title } : {}),
+          },
+        ],
+        drmProtected: false,
+      };
+    }
+
+    const discovered = discoverMedia(response.body, finalUrl);
+    const iframeReferer = sanitizeReferer(finalUrl);
+    const iframeHeaders: DiscoveredHeaders = { referer: iframeReferer };
+    const media: DiscoveredMedia[] = [];
+    for (const item of discovered.media) {
+      if (item.kind === 'video' || item.kind === 'audio' || item.kind === 'gif') {
+        media.push({
+          ...item,
+          source: 'iframe',
+          referer: iframeReferer,
+          headers: iframeHeaders,
+        });
+      }
+    }
+    return {
+      media,
+      delegated: [],
+      drmProtected: Boolean(discovered.drmProtected),
+      ...(discovered.title ? { title: discovered.title } : {}),
+      ...(discovered.author && discovered.author !== finalUrl.hostname
+        ? { author: discovered.author }
+        : {}),
+      ...(discovered.thumbnail ? { thumbnail: discovered.thumbnail } : {}),
+      ...(discovered.embeds.length > 0
+        ? { nextCandidates: { embeds: discovered.embeds, parentUrl: finalUrl } }
+        : {}),
+    };
+  };
+
   const processCandidates = async (
     candidates: readonly DiscoveredEmbed[],
     parentUrl: URL,
@@ -752,6 +926,7 @@ export async function resolveEmbeddedMedia(
 
     const ordered = prioritizeEmbeds(candidates);
     let processedAtLevel = 0;
+    const fetchTasks: FetchTask[] = [];
 
     for (const candidate of ordered) {
       if (processedAtLevel >= maxEmbedsPerPage) break;
@@ -804,116 +979,90 @@ export async function resolveEmbeddedMedia(
         }
       }
 
-      if (depth >= maxDepth || fetchCount >= maxTotalFetches) {
+      if (depth >= maxDepth || fetchCount >= maxTotalFetches || remainingMs() <= 0) {
         continue;
       }
 
       visited.add(key);
       processedAtLevel += 1;
+      fetchTasks.push({ candidate, validatedUrl, key, isOembed });
+    }
 
-      if (options.checkRobots) {
-        try {
-          await options.checkRobots(validatedUrl);
-        } catch (error) {
-          if (error instanceof SeraError && error.code === 'CANCELLED') throw error;
-          continue;
-        }
-      }
+    if (!fetchTasks.length) return;
 
-      fetchCount += 1;
-      visitedUrls.push(validatedUrl.toString());
-
-      const parentReferer = sanitizeReferer(parentUrl);
-      let response: { body: string; url: string };
+    const outcomes = new Array<FetchOutcome | undefined>(fetchTasks.length);
+    const originLocks = new Map<string, Promise<void>>();
+    const withOriginLock = async <T>(origin: string, fn: () => Promise<T>): Promise<T> => {
+      const previous = originLocks.get(origin) ?? Promise.resolve();
+      let release!: () => void;
+      const next = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const tail = previous.then(() => next);
+      originLocks.set(origin, tail);
+      await previous;
       try {
-        response = await options.fetchText(validatedUrl, maxBytes, {
-          headers: { referer: parentReferer },
-        });
-      } catch (error) {
-        if (error instanceof SeraError && error.code === 'CANCELLED') throw error;
-        continue;
-      }
-
-      const finalUrl = validateEmbedUrl(response.url || validatedUrl, options);
-      if (!finalUrl) continue;
-
-      if (
-        options.checkRobots &&
-        (finalUrl.origin !== validatedUrl.origin ||
-          finalUrl.pathname !== validatedUrl.pathname ||
-          finalUrl.search !== validatedUrl.search)
-      ) {
-        try {
-          await options.checkRobots(finalUrl);
-        } catch (error) {
-          if (error instanceof SeraError && error.code === 'CANCELLED') throw error;
-          continue;
+        return await fn();
+      } finally {
+        release();
+        if (originLocks.get(origin) === tail) {
+          originLocks.delete(origin);
         }
       }
-
-      const finalKey = normalizeVisitedKey(finalUrl);
-      if (finalKey !== key) {
-        if (visited.has(finalKey)) continue;
-        visited.add(finalKey);
-      }
-
-      if (isOembed) {
-        const parsedOembed = parseOembedJson(response.body, finalUrl, parentUrl);
-        if (!parsedOembed) continue;
-        if (!title && parsedOembed.title) title = parsedOembed.title;
-        if (!author && parsedOembed.author) author = parsedOembed.author;
-        if (!thumbnail && parsedOembed.thumbnail) {
-          const validThumb = validateEmbedUrl(parsedOembed.thumbnail, options);
-          if (validThumb) thumbnail = validThumb.toString();
+    };
+    let cursor = 0;
+    let firstFatal: unknown;
+    const workerCount = Math.min(concurrency, fetchTasks.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        for (;;) {
+          if (firstFatal !== undefined) return;
+          const idx = cursor;
+          cursor += 1;
+          if (idx >= fetchTasks.length) return;
+          const task = fetchTasks[idx]!;
+          try {
+            outcomes[idx] = await withOriginLock(task.validatedUrl.origin, () =>
+              runFetchTask(task, parentUrl),
+            );
+          } catch (error) {
+            firstFatal ??= error;
+            return;
+          }
         }
-        for (const item of parsedOembed.media) {
-          addMedia(item);
-        }
-        if (parsedOembed.embeds.length > 0) {
-          await processCandidates(parsedOembed.embeds, parentUrl, depth + 1);
-        }
-        continue;
-      }
+      }),
+    );
+    if (firstFatal !== undefined) {
+      throw firstFatal instanceof Error ? firstFatal : SeraError.from(firstFatal);
+    }
 
-      const classifiedAfterRedirect = classifyEmbedUrl(finalUrl);
-      if (classifiedAfterRedirect.kind !== 'generic') {
-        addDelegated(
-          classifiedAfterRedirect,
-          finalUrl.toString(),
-          candidate.source,
-          parentUrl,
-          candidate.title,
-        );
-        continue;
-      }
-
-      const discovered = discoverMedia(response.body, finalUrl);
-      if (!title && discovered.title) title = discovered.title;
-      if (!author && discovered.author && discovered.author !== finalUrl.hostname) {
-        author = discovered.author;
-      }
-      if (!thumbnail && discovered.thumbnail) {
-        const validThumb = validateEmbedUrl(discovered.thumbnail, options);
+    const nestedRounds: { readonly embeds: readonly DiscoveredEmbed[]; readonly parentUrl: URL }[] =
+      [];
+    for (const outcome of outcomes) {
+      if (!outcome) continue;
+      if (!title && outcome.title) title = outcome.title;
+      if (!author && outcome.author) author = outcome.author;
+      if (!thumbnail && outcome.thumbnail) {
+        const validThumb = validateEmbedUrl(outcome.thumbnail, options);
         if (validThumb) thumbnail = validThumb.toString();
       }
-      if (discovered.drmProtected) sawDrm = true;
-
-      const iframeReferer = sanitizeReferer(finalUrl);
-      const iframeHeaders: DiscoveredHeaders = { referer: iframeReferer };
-      for (const item of discovered.media) {
-        if (item.kind === 'video' || item.kind === 'audio' || item.kind === 'gif') {
-          addMedia({
-            ...item,
-            source: 'iframe',
-            referer: iframeReferer,
-            headers: iframeHeaders,
-          });
-        }
+      if (outcome.drmProtected) sawDrm = true;
+      for (const item of outcome.media) addMedia(item);
+      for (const entry of outcome.delegated) {
+        addDelegated(
+          entry.classification,
+          entry.originalUrl,
+          entry.source,
+          entry.parentUrl,
+          entry.title,
+        );
       }
+      if (outcome.nextCandidates) nestedRounds.push(outcome.nextCandidates);
+    }
 
-      if (discovered.embeds.length > 0) {
-        await processCandidates(discovered.embeds, finalUrl, depth + 1);
-      }
+    for (const round of nestedRounds) {
+      if (remainingMs() <= 0) break;
+      await processCandidates(round.embeds, round.parentUrl, depth + 1);
     }
   };
 

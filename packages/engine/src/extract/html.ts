@@ -1,7 +1,31 @@
 import * as cheerio from 'cheerio';
 import type { MediaKind } from '@sera/contracts/types';
-import { hostMatchesAny, MEDIA_EXTENSIONS, urlExtension } from '../security/url.js';
-import { decodeHtmlEntities, nonEmpty } from '../util/format.js';
+import { urlExtension } from '../security/url.js';
+import { nonEmpty } from '../util/format.js';
+import {
+  absoluteUrl,
+  detectStaticDrm,
+  DYNAMIC_PLAYER_HINT_REGEX,
+  EMBED_CONFIG_KEY_NAMES,
+  evaluateScriptUrl,
+  extractAuthorFromLd,
+  extractStringList,
+  extractThumbnailFromLd,
+  isJunkEmbedUrl,
+  JSON_LD_MEDIA_TYPES,
+  KEYED_SCRIPT_EMBED_REGEX,
+  KEYED_SCRIPT_MEDIA_REGEX,
+  kindFromUrl,
+  looksLikeMediaAttrValue,
+  MEDIA_CONFIG_KEY_NAMES,
+  normalizeSchemaType,
+  OG_VIDEO_MEDIA_EXTENSIONS,
+  parsePositiveInt,
+  SKIPPED_SCRIPT_TYPES,
+  unescapeScriptUrl,
+  UNKEYED_SCRIPT_URL_REGEX,
+  type ScriptCandidate,
+} from './html-scripts.js';
 
 export interface DiscoveredHeaders {
   readonly referer?: string;
@@ -53,6 +77,7 @@ export interface PageMedia {
   readonly author?: string;
   readonly thumbnail?: string;
   readonly drmProtected?: boolean;
+  readonly isPlainImageArticle?: boolean;
   readonly media: readonly DiscoveredMedia[];
   readonly embeds: readonly DiscoveredEmbed[];
 }
@@ -80,138 +105,6 @@ const EMBED_SOURCE_RANK: Record<DiscoveredEmbedSource, number> = {
   embed: 5,
   object: 6,
 };
-
-const IMAGE_EXTENSIONS = new Set([
-  'jpg',
-  'jpeg',
-  'png',
-  'webp',
-  'avif',
-  'bmp',
-  'tif',
-  'tiff',
-  'heic',
-  'svg',
-  'ico',
-]);
-
-const AUDIO_EXTENSIONS = new Set(['mp3', 'm4a', 'aac', 'opus', 'ogg', 'oga', 'wav', 'flac', 'wma']);
-
-const SCRIPT_VIDEO_EXTENSIONS = new Set(['m3u8', 'mpd', 'mp4', 'webm', 'm4v', 'mov', 'mkv', 'ogv']);
-
-const OG_VIDEO_MEDIA_EXTENSIONS = new Set([
-  ...SCRIPT_VIDEO_EXTENSIONS,
-  ...AUDIO_EXTENSIONS,
-  'avi',
-  'flv',
-]);
-
-const SCRIPT_MANIFEST_EXTENSIONS = new Set(['m3u8', 'mpd']);
-
-const NON_MEDIA_EXTENSIONS = new Set([
-  'js',
-  'mjs',
-  'cjs',
-  'css',
-  'html',
-  'htm',
-  'xhtml',
-  'php',
-  'asp',
-  'aspx',
-  'jsp',
-  'json',
-  'xml',
-  'txt',
-  'woff',
-  'woff2',
-  'ttf',
-  'otf',
-  'eot',
-  'map',
-  'swf',
-  'pdf',
-  'zip',
-  'gz',
-  'tar',
-  'rar',
-  '7z',
-  'jpg',
-  'jpeg',
-  'png',
-  'gif',
-  'webp',
-  'avif',
-  'svg',
-  'ico',
-  'bmp',
-]);
-
-const JUNK_MEDIA_HOSTS = new Set([
-  'schema.org',
-  'w3.org',
-  'google-analytics.com',
-  'googletagmanager.com',
-  'googlesyndication.com',
-  'doubleclick.net',
-  'googleadservices.com',
-  'imasdk.googleapis.com',
-  'connect.facebook.net',
-  'facebook.net',
-  'scorecardresearch.com',
-  'quantserve.com',
-  'adnxs.com',
-  'adsrvr.org',
-  'taboola.com',
-  'outbrain.com',
-  'criteo.com',
-  'pubmatic.com',
-  'rubiconproject.com',
-  'openx.net',
-  'amazon-adsystem.com',
-  'moatads.com',
-  'omtrdc.net',
-  'demdex.net',
-  'newrelic.com',
-  'nr-data.net',
-  'sentry.io',
-  'hotjar.com',
-  'segment.io',
-  'segment.com',
-  'mixpanel.com',
-  'amplitude.com',
-  'branch.io',
-  'chartbeat.com',
-  'parsely.com',
-  'cookielaw.org',
-  'onetrust.com',
-]);
-
-const JUNK_EMBED_HOSTS = new Set([
-  ...JUNK_MEDIA_HOSTS,
-  'recaptcha.net',
-  'hcaptcha.com',
-  'challenges.cloudflare.com',
-  'disqus.com',
-  'stripe.com',
-  'js.stripe.com',
-  'paypal.com',
-  'accounts.google.com',
-  'cookiebot.com',
-  'consent.cookiebot.com',
-  'intercom.io',
-  'widget.intercom.io',
-  'zendesk.com',
-  'drift.com',
-  'tawk.to',
-  'crisp.chat',
-]);
-
-const JUNK_PATH_PATTERN =
-  /(?:^|\/)(?:ads?|adserver|advert|preroll|midroll|postroll|vast|vpaid|beacon|pixel|analytics|telemetry|metrics|tracking|collect|spacer|blank|thumb|thumbnail|thumbnails|poster|posters|sprite|sprites|storyboard|favicon)(?:\/|\.|\?|-|_|$)/i;
-
-const JUNK_EMBED_PATH_PATTERN =
-  /(?:^|\/)(?:recaptcha|hcaptcha|turnstile|captcha|cookie|consent|gdpr|privacy|login|signin|oauth|checkout|payment|chat|support|like\.php|share_button|follow_button|tr)(?:\/|\.|\?|$)/i;
 
 const LAZY_MEDIA_ATTRS: readonly {
   readonly attr: string;
@@ -246,128 +139,6 @@ const IFRAME_SRC_ATTRS = [
   'data-embed-src',
   'data-iframe-src',
 ] as const;
-
-const MANIFEST_KEY_NAMES = new Set([
-  'hls',
-  'hlsurl',
-  'hls_url',
-  'm3u8',
-  'm3u8url',
-  'm3u8_url',
-  'dash',
-  'dashurl',
-  'dash_url',
-  'mpd',
-  'mpdurl',
-  'mpd_url',
-  'manifesturl',
-  'manifest_url',
-  'playlisturl',
-  'playlist_url',
-]);
-
-const STREAM_KEY_NAMES = new Set([
-  ...MANIFEST_KEY_NAMES,
-  'stream',
-  'streamurl',
-  'stream_url',
-  'playbackurl',
-  'playback_url',
-]);
-
-const MEDIA_CONFIG_KEY_NAMES = new Set([
-  ...STREAM_KEY_NAMES,
-  'file',
-  'src',
-  'source',
-  'sources',
-  'videourl',
-  'video_url',
-  'videosrc',
-  'video_src',
-  'contenturl',
-  'content_url',
-  'mediaurl',
-  'media_url',
-  'mp4',
-  'mp4url',
-  'mp4_url',
-  'webm',
-  'webmurl',
-  'webm_url',
-  'audiourl',
-  'audio_url',
-]);
-
-const EMBED_CONFIG_KEY_NAMES = new Set([
-  'embedurl',
-  'embed_url',
-  'iframeurl',
-  'iframe_url',
-  'playerurl',
-  'player_url',
-]);
-
-const JSON_LD_MEDIA_TYPES = new Set([
-  'VideoObject',
-  'AudioObject',
-  'MediaObject',
-  'Clip',
-  'BroadcastEvent',
-  'MusicVideoObject',
-  'Movie',
-  'Episode',
-  'TVEpisode',
-  'PodcastEpisode',
-]);
-
-const SKIPPED_SCRIPT_TYPES = new Set([
-  'application/ld+json',
-  'text/css',
-  'text/html',
-  'importmap',
-  'speculationrules',
-  'text/template',
-  'text/x-template',
-]);
-
-const KEYED_SCRIPT_MEDIA_REGEX =
-  /\b(file|src|source|hls|hlsUrl|hls_url|dash|dashUrl|dash_url|stream|streamUrl|stream_url|playbackUrl|playback_url|videoUrl|video_url|videoSrc|video_src|contentUrl|content_url|manifestUrl|manifest_url|playlistUrl|playlist_url|m3u8|m3u8Url|m3u8_url|mpd|mpdUrl|mpd_url|mp4|mp4Url|mp4_url|webm|webmUrl|webm_url|audioUrl|audio_url|mediaUrl|media_url)\b["']?\s*[:=]\s*(["'])([^"'\r\n<>]{4,2048})\2/gi;
-
-const KEYED_SCRIPT_EMBED_REGEX =
-  /\b(embedUrl|embed_url|iframeUrl|iframe_url|playerUrl|player_url)\b["']?\s*[:=]\s*(["'])(https?(?::|\\u003[aA])(?:\\\\\/|\\\/|\/|\\u002[fF]|\\x2[fF]){2}[^"'\r\n<>]{4,2048})\2/gi;
-
-const UNKEYED_SCRIPT_URL_REGEX =
-  /(["'])(https?(?::|\\u003[aA])(?:\\\\\/|\\\/|\/|\\u002[fF]|\\x2[fF]){2}[^"'\r\n<>]{4,2048})\1/gi;
-
-const DRM_ACTIVE_EME_CALL_REGEX =
-  /\brequestMediaKeySystemAccess\s*\(\s*["'](?:com\.widevine\.alpha|com\.microsoft\.playready(?:\.[a-z0-9._-]+)?|com\.apple\.fps(?:\.[a-z0-9._-]+)?|org\.w3\.clearkey)["']/i;
-
-const DRM_SERVER_MAP_REGEX =
-  /["'](?:com\.widevine\.alpha|com\.microsoft\.playready(?:\.[a-z0-9._-]+)?|com\.apple\.fps(?:\.[a-z0-9._-]+)?)["']\s*:\s*(?:["']https?:\/\/|\{)/i;
-
-const DRM_FAIRPLAY_SKD_REGEX = /["']skd:\/\/[^"'\s<>]{3,512}["']/i;
-
-const DRM_UUID_URN_REGEX =
-  /["']urn:uuid:(?:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed|9a04f079-9840-4286-ab92-e65be0885f95|94ce86fb-07ff-4f43-adb8-93d2fa968ca2)["']/i;
-
-const DRM_EXPLICIT_LICENSE_CONFIG_REGEX =
-  /["']?(?:licenseServer|laUrl|widevineLicenseUrl|playreadyLicenseUrl|fairplayCertificateUrl|drmLicenseUrl|drm_license_url)["']?\s*[:=]\s*["']https?:\/\//i;
-
-const DRM_GENERIC_LICENSE_URL_REGEX =
-  /["']?(?:licenseUrl|license_url)["']?\s*[:=]\s*["'](https?:\/\/[^"'\s<>]{4,512})["']/gi;
-
-const NON_DRM_LICENSE_HOSTS = new Set([
-  'creativecommons.org',
-  'opensource.org',
-  'spdx.org',
-  'gnu.org',
-  'apache.org',
-  'choosealicense.com',
-  'github.com',
-  'mozilla.org',
-  'wikipedia.org',
-]);
 
 const MAX_SCRIPT_LENGTH = 512 * 1024;
 const MAX_JSON_SCRIPT_LENGTH = 1024 * 1024;
@@ -404,324 +175,6 @@ interface JsonLdNode {
   trailer?: unknown;
 }
 
-interface ScriptCandidate {
-  readonly url: string;
-  readonly kind: MediaKind;
-  readonly mimeType?: string;
-  readonly score: number;
-}
-
-function isLoopbackHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  return lower === 'localhost' || lower === '127.0.0.1' || lower === '[::1]' || lower === '::1';
-}
-
-function hasControlOrTemplateChars(value: string): boolean {
-  if (value.includes('${') || value.includes('{{') || value.includes('}}')) return true;
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f || (code >= 0x80 && code <= 0x9f)) return true;
-    if (value[i] === '<' || value[i] === '>' || value[i] === '"' || value[i] === "'") return true;
-  }
-  return false;
-}
-
-function absolute(candidate: string | undefined, base: URL): string | undefined {
-  if (!candidate) return undefined;
-  const trimmed = candidate.trim();
-  if (!trimmed || hasControlOrTemplateChars(trimmed)) return undefined;
-  const lower = trimmed.toLowerCase();
-  if (
-    lower.startsWith('data:') ||
-    lower.startsWith('blob:') ||
-    lower.startsWith('javascript:') ||
-    lower.startsWith('vbscript:') ||
-    lower.startsWith('mailto:') ||
-    lower.startsWith('about:')
-  ) {
-    return undefined;
-  }
-  try {
-    const resolved = new URL(trimmed, base);
-    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return undefined;
-    if (resolved.username || resolved.password) return undefined;
-    const isStandardPort =
-      resolved.port === '' || resolved.port === '80' || resolved.port === '443';
-    const isSamePort = resolved.port === base.port;
-    const isLocalTestPair =
-      base.port !== '' && isLoopbackHost(base.hostname) && isLoopbackHost(resolved.hostname);
-    if (!isStandardPort && !isSamePort && !isLocalTestPair) {
-      return undefined;
-    }
-    return resolved.toString();
-  } catch {
-    return undefined;
-  }
-}
-
-function kindFromUrl(url: string, hint: MediaKind, mimeType?: string): MediaKind {
-  try {
-    const extension = urlExtension(new URL(url));
-    if (extension && MEDIA_EXTENSIONS.has(extension)) {
-      if (extension === 'gif') return 'gif';
-      if (IMAGE_EXTENSIONS.has(extension)) return 'image';
-      if (AUDIO_EXTENSIONS.has(extension)) return 'audio';
-      return 'video';
-    }
-  } catch {}
-  if (mimeType) {
-    const lower = mimeType.toLowerCase();
-    if (lower.startsWith('audio/')) return 'audio';
-    if (lower.startsWith('image/gif')) return 'gif';
-    if (lower.startsWith('image/')) return 'image';
-    if (lower.startsWith('video/') || lower.includes('mpegurl') || lower.includes('dash+xml')) {
-      return 'video';
-    }
-  }
-  return hint;
-}
-
-function parsePositiveInt(value: unknown): number | undefined {
-  if (typeof value === 'number') {
-    return Number.isFinite(value) && value > 0 ? Math.round(value) : undefined;
-  }
-  if (typeof value === 'string') {
-    const num = Number(value.trim());
-    return Number.isFinite(num) && num > 0 ? Math.round(num) : undefined;
-  }
-  if (value && typeof value === 'object' && 'value' in value) {
-    return parsePositiveInt((value as { value?: unknown }).value);
-  }
-  return undefined;
-}
-
-function unescapeScriptUrl(raw: string): string {
-  const unescaped = raw
-    .replace(/\\\\\//g, '/')
-    .replace(/\\\//g, '/')
-    .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)))
-    .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
-  return decodeHtmlEntities(unescaped).trim();
-}
-
-function isPlayableExtension(ext: string | undefined): boolean {
-  if (!ext) return false;
-  return SCRIPT_VIDEO_EXTENSIONS.has(ext) || AUDIO_EXTENSIONS.has(ext);
-}
-
-function looksLikeMediaAttrValue(raw: string, strictValue: boolean): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 2048 || /\s/.test(trimmed)) return false;
-  const hasHttpPrefix =
-    /^https?:\/\//i.test(trimmed) || trimmed.startsWith('//') || trimmed.startsWith('/');
-  const hasRelativePrefix = trimmed.startsWith('./') || trimmed.startsWith('../');
-  const extMatch = /\.([a-z0-9]{2,5})(?:[?#]|$)/i.exec(trimmed);
-  const ext = extMatch?.[1]?.toLowerCase();
-  if (strictValue) {
-    if (ext && NON_MEDIA_EXTENSIONS.has(ext)) return false;
-    return isPlayableExtension(ext) || (/^https?:\/\//i.test(trimmed) && !ext);
-  }
-  if (ext && NON_MEDIA_EXTENSIONS.has(ext)) return false;
-  return hasHttpPrefix || hasRelativePrefix || isPlayableExtension(ext);
-}
-
-function isJunkMediaUrl(urlStr: string): boolean {
-  try {
-    const parsed = new URL(urlStr);
-    if (hostMatchesAny(parsed.hostname, JUNK_MEDIA_HOSTS)) return true;
-    const ext = urlExtension(parsed);
-    if (ext && NON_MEDIA_EXTENSIONS.has(ext)) return true;
-    if (JUNK_PATH_PATTERN.test(parsed.pathname)) return true;
-    return false;
-  } catch {
-    return true;
-  }
-}
-
-function isJunkEmbedUrl(urlStr: string): boolean {
-  try {
-    const parsed = new URL(urlStr);
-    if (hostMatchesAny(parsed.hostname, JUNK_EMBED_HOSTS)) return true;
-    const ext = urlExtension(parsed);
-    if (ext === 'swf') return true;
-    if (JUNK_EMBED_PATH_PATTERN.test(parsed.pathname)) return true;
-    return false;
-  } catch {
-    return true;
-  }
-}
-
-function mimeHintForKey(key: string, ext: string | undefined): string | undefined {
-  if (ext === 'm3u8') return 'application/vnd.apple.mpegurl';
-  if (ext === 'mpd') return 'application/dash+xml';
-  const lower = key.toLowerCase();
-  if (lower.includes('hls') || lower.includes('m3u8')) return 'application/vnd.apple.mpegurl';
-  if (lower.includes('dash') || lower.includes('mpd')) return 'application/dash+xml';
-  if (lower.includes('mp4')) return 'video/mp4';
-  if (lower.includes('webm')) return 'video/webm';
-  return undefined;
-}
-
-function looksLikeStreamingPath(url: URL): boolean {
-  const combined = `${url.pathname}${url.search}`.toLowerCase();
-  return (
-    combined.includes('/hls/') ||
-    combined.includes('/dash/') ||
-    combined.includes('format=m3u8') ||
-    combined.includes('format=mpd') ||
-    combined.includes('.ism/') ||
-    combined.includes('/manifest') ||
-    combined.includes('/playlist')
-  );
-}
-
-function evaluateScriptUrl(
-  rawCandidate: string,
-  key: string | undefined,
-  pageUrl: URL,
-  explicitMime?: string,
-): ScriptCandidate | undefined {
-  const unescaped = unescapeScriptUrl(rawCandidate);
-  if (!unescaped || /\s/.test(unescaped)) return undefined;
-  if (!key && !/^https?:\/\//i.test(unescaped)) return undefined;
-  const resolved = absolute(unescaped, pageUrl);
-  if (!resolved || isJunkMediaUrl(resolved)) return undefined;
-
-  let parsed: URL;
-  try {
-    parsed = new URL(resolved);
-  } catch {
-    return undefined;
-  }
-
-  const ext = urlExtension(parsed);
-  if (ext && NON_MEDIA_EXTENSIONS.has(ext)) return undefined;
-
-  const lowerKey = key?.toLowerCase();
-  const isManifestExt = Boolean(ext && SCRIPT_MANIFEST_EXTENSIONS.has(ext));
-  const isVideoExt = Boolean(ext && SCRIPT_VIDEO_EXTENSIONS.has(ext));
-  const isAudioExt = Boolean(ext && AUDIO_EXTENSIONS.has(ext));
-  const hasMediaMime = Boolean(
-    explicitMime &&
-    (explicitMime.toLowerCase().startsWith('video/') ||
-      explicitMime.toLowerCase().startsWith('audio/') ||
-      explicitMime.toLowerCase().includes('mpegurl') ||
-      explicitMime.toLowerCase().includes('dash+xml')),
-  );
-
-  if (lowerKey) {
-    const isManifestKey = MANIFEST_KEY_NAMES.has(lowerKey);
-    const isStreamKey = STREAM_KEY_NAMES.has(lowerKey);
-    const acceptExtensionless =
-      !ext && (isManifestKey || isStreamKey || hasMediaMime || looksLikeStreamingPath(parsed));
-    if (!isVideoExt && !isAudioExt && !acceptExtensionless) return undefined;
-
-    const mimeType = explicitMime ?? mimeHintForKey(lowerKey, ext);
-    const hint: MediaKind =
-      isAudioExt || lowerKey.includes('audio') ? 'audio' : kindFromUrl(resolved, 'video', mimeType);
-    const score = isManifestExt || isManifestKey ? 0 : 1;
-    return {
-      url: resolved,
-      kind: hint,
-      ...(mimeType ? { mimeType } : {}),
-      score,
-    };
-  }
-
-  if (!isVideoExt && !isAudioExt) return undefined;
-  const mimeType =
-    ext === 'm3u8'
-      ? 'application/vnd.apple.mpegurl'
-      : ext === 'mpd'
-        ? 'application/dash+xml'
-        : undefined;
-  return {
-    url: resolved,
-    kind: isAudioExt ? 'audio' : 'video',
-    ...(mimeType ? { mimeType } : {}),
-    score: isManifestExt ? 2 : 3,
-  };
-}
-
-function normalizeSchemaType(raw: unknown): string[] {
-  const list = Array.isArray(raw) ? raw : [raw];
-  const out: string[] = [];
-  for (const item of list) {
-    if (typeof item !== 'string') continue;
-    const stripped = item.replace(/^https?:\/\/schema\.org\//i, '').trim();
-    if (stripped) out.push(stripped);
-  }
-  return out;
-}
-
-function extractStringList(value: unknown): string[] {
-  if (typeof value === 'string') return [value];
-  if (Array.isArray(value)) {
-    return value.filter((entry): entry is string => typeof entry === 'string');
-  }
-  return [];
-}
-
-function extractThumbnailFromLd(value: unknown): string | undefined {
-  if (typeof value === 'string') return value;
-  if (Array.isArray(value)) {
-    for (const entry of value) {
-      const found = extractThumbnailFromLd(entry);
-      if (found) return found;
-    }
-    return undefined;
-  }
-  if (value && typeof value === 'object') {
-    const obj = value as { url?: unknown; contentUrl?: unknown };
-    if (typeof obj.url === 'string') return obj.url;
-    if (typeof obj.contentUrl === 'string') return obj.contentUrl;
-  }
-  return undefined;
-}
-
-function extractAuthorFromLd(value: unknown): string | undefined {
-  if (typeof value === 'string' && value.trim()) return value.trim();
-  if (Array.isArray(value)) {
-    for (const entry of value) {
-      const found = extractAuthorFromLd(entry);
-      if (found) return found;
-    }
-    return undefined;
-  }
-  if (value && typeof value === 'object' && 'name' in value) {
-    const name = (value as { name?: unknown }).name;
-    if (typeof name === 'string' && name.trim()) return name.trim();
-  }
-  return undefined;
-}
-
-function detectStaticDrm(scripts: readonly string[]): boolean {
-  for (const text of scripts) {
-    if (
-      DRM_ACTIVE_EME_CALL_REGEX.test(text) ||
-      DRM_SERVER_MAP_REGEX.test(text) ||
-      DRM_FAIRPLAY_SKD_REGEX.test(text) ||
-      DRM_UUID_URN_REGEX.test(text) ||
-      DRM_EXPLICIT_LICENSE_CONFIG_REGEX.test(text)
-    ) {
-      return true;
-    }
-    DRM_GENERIC_LICENSE_URL_REGEX.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = DRM_GENERIC_LICENSE_URL_REGEX.exec(text)) !== null) {
-      const candidate = match[1];
-      if (!candidate) continue;
-      try {
-        const parsed = new URL(candidate);
-        if (!hostMatchesAny(parsed.hostname, NON_DRM_LICENSE_HOSTS)) {
-          return true;
-        }
-      } catch {}
-    }
-  }
-  return false;
-}
-
 export function discoverMedia(html: string, pageUrl: URL): PageMedia {
   const $ = cheerio.load(html);
   const found: DiscoveredMedia[] = [];
@@ -734,7 +187,7 @@ export function discoverMedia(html: string, pageUrl: URL): PageMedia {
 
   const setFallbackThumb = (raw: string | undefined): void => {
     if (fallbackThumbnail) return;
-    const resolved = absolute(raw, pageUrl);
+    const resolved = absoluteUrl(raw, pageUrl);
     if (resolved) fallbackThumbnail = resolved;
   };
 
@@ -744,7 +197,7 @@ export function discoverMedia(html: string, pageUrl: URL): PageMedia {
     hint: MediaKind,
     extra: { width?: number; height?: number; mimeType?: string } = {},
   ): void => {
-    const url = absolute(rawUrl, pageUrl);
+    const url = absoluteUrl(rawUrl, pageUrl);
     if (!url || seen.has(url)) return;
     seen.add(url);
     found.push({
@@ -764,7 +217,7 @@ export function discoverMedia(html: string, pageUrl: URL): PageMedia {
     source: DiscoveredEmbedSource,
     extra: { width?: number; height?: number; title?: string; isOembed?: boolean } = {},
   ): void => {
-    const url = absolute(rawUrl, pageUrl);
+    const url = absoluteUrl(rawUrl, pageUrl);
     if (!url || seenEmbeds.has(url)) return;
     if (!extra.isOembed && isJunkEmbedUrl(url)) return;
     seenEmbeds.add(url);
@@ -875,12 +328,14 @@ export function discoverMedia(html: string, pageUrl: URL): PageMedia {
     );
 
     for (const candidateUrl of block.urls) {
-      const resolved = absolute(candidateUrl, pageUrl);
+      const resolved = absoluteUrl(candidateUrl, pageUrl);
       if (!resolved) continue;
       let ext: string | undefined;
       try {
         ext = urlExtension(new URL(resolved));
-      } catch {}
+      } catch {
+        ext = undefined;
+      }
       const hasMediaExt = Boolean(ext && OG_VIDEO_MEDIA_EXTENSIONS.has(ext));
       if (!hasExplicitMediaMime && !hasMediaExt) {
         addEmbed(resolved, 'og:video', {
@@ -1076,12 +531,15 @@ export function discoverMedia(html: string, pageUrl: URL): PageMedia {
   $('script[type="application/ld+json"]').each((_, element) => {
     const raw = $(element).contents().text();
     if (!raw || raw.length > MAX_SCRIPT_LENGTH) return;
+    let parsed: unknown;
     try {
-      const parsed: unknown = JSON.parse(raw);
-      for (const node of Array.isArray(parsed) ? parsed : [parsed]) {
-        if (node && typeof node === 'object') jsonLd.push(node as JsonLdNode);
-      }
-    } catch {}
+      parsed = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    for (const node of Array.isArray(parsed) ? parsed : [parsed]) {
+      if (node && typeof node === 'object') jsonLd.push(node as JsonLdNode);
+    }
   });
 
   let ldVisited = 0;
@@ -1111,7 +569,6 @@ export function discoverMedia(html: string, pageUrl: URL): PageMedia {
     }
 
     ldAuthor ??= extractAuthorFromLd(node.author);
-
     setFallbackThumb(extractThumbnailFromLd(node.thumbnailUrl));
 
     if (isMediaType && !isImageOnly) {
@@ -1168,6 +625,7 @@ export function discoverMedia(html: string, pageUrl: URL): PageMedia {
   const scriptCandidates: ScriptCandidate[] = [];
   const seenScriptUrls = new Set<string>();
   const inlineScripts: string[] = [];
+  const externalScriptSrcs: string[] = [];
   let totalScriptBytes = 0;
 
   const pushScriptCandidate = (candidate: ScriptCandidate | undefined): void => {
@@ -1250,9 +708,13 @@ export function discoverMedia(html: string, pageUrl: URL): PageMedia {
   };
 
   $('script').each((_, element) => {
-    if (totalScriptBytes >= MAX_TOTAL_SCRIPT_BYTES) return;
     const node = $(element);
-    if (node.attr('src')) return;
+    const srcAttr = node.attr('src');
+    if (srcAttr) {
+      externalScriptSrcs.push(srcAttr);
+      return;
+    }
+    if (totalScriptBytes >= MAX_TOTAL_SCRIPT_BYTES) return;
     const rawType = (node.attr('type') ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
     if (rawType && SKIPPED_SCRIPT_TYPES.has(rawType)) return;
     const id = node.attr('id') ?? '';
@@ -1278,11 +740,18 @@ export function discoverMedia(html: string, pageUrl: URL): PageMedia {
     inlineScripts.push(text);
 
     if (isJsonScript) {
+      let parsed: unknown;
+      let validJson: boolean;
       try {
-        const parsed: unknown = JSON.parse(text);
+        parsed = JSON.parse(text);
+        validJson = true;
+      } catch {
+        validJson = false;
+      }
+      if (validJson) {
         walkJsonPayload(parsed);
         return;
-      } catch {}
+      }
     }
 
     KEYED_SCRIPT_MEDIA_REGEX.lastIndex = 0;
@@ -1398,10 +867,31 @@ export function discoverMedia(html: string, pageUrl: URL): PageMedia {
   const siteName = meta('og:site_name');
   const author = meta('author') ?? ldAuthor ?? siteName ?? pageUrl.hostname;
   const thumbnail =
-    absolute(meta('og:image:secure_url') ?? meta('og:image'), pageUrl) ?? fallbackThumbnail;
+    absoluteUrl(meta('og:image:secure_url') ?? meta('og:image'), pageUrl) ?? fallbackThumbnail;
 
   const hasPlayableMedia = found.some((item) => item.kind === 'video' || item.kind === 'audio');
+  const hasStaticImages = found.some((item) => item.kind === 'image' || item.kind === 'gif');
   const drmProtected = !hasPlayableMedia && detectStaticDrm(inlineScripts);
+  const ogType = (meta('og:type') ?? '').trim().toLowerCase();
+  const hasSpaMount =
+    $('#root, #app, #__next, #__nuxt, [data-reactroot], [ng-app], app-root').length > 0;
+  const hasMediaElements = $('video, audio, video-js, canvas').length > 0;
+  const hasPlayerHints =
+    inlineScripts.some((script) => DYNAMIC_PLAYER_HINT_REGEX.test(script)) ||
+    externalScriptSrcs.some((src) => DYNAMIC_PLAYER_HINT_REGEX.test(src));
+  const hasNoScripts = inlineScripts.length === 0 && externalScriptSrcs.length === 0;
+  const articleTextLen = $('article, main, p').text().trim().length;
+  const isPlainImageArticle =
+    hasStaticImages &&
+    !hasPlayableMedia &&
+    embeds.length === 0 &&
+    !drmProtected &&
+    !hasSpaMount &&
+    !hasMediaElements &&
+    !hasPlayerHints &&
+    !ogType.startsWith('video') &&
+    !ogType.startsWith('music') &&
+    (hasNoScripts || (ogType === 'article' && articleTextLen >= 120));
 
   const finalTitle = title ?? ldTitle;
   return {
@@ -1411,6 +901,7 @@ export function discoverMedia(html: string, pageUrl: URL): PageMedia {
     ...(author ? { author } : {}),
     ...(thumbnail ? { thumbnail } : {}),
     ...(drmProtected ? { drmProtected: true } : {}),
+    ...(isPlainImageArticle ? { isPlainImageArticle: true } : {}),
     media: found.sort((a, b) => SOURCE_RANK[a.source] - SOURCE_RANK[b.source]),
     embeds: embeds.sort((a, b) => EMBED_SOURCE_RANK[a.source] - EMBED_SOURCE_RANK[b.source]),
   };

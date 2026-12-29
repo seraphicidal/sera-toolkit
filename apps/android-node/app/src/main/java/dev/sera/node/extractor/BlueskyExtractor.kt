@@ -10,6 +10,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.concurrent.ConcurrentHashMap
 
@@ -236,8 +237,8 @@ class BlueskyExtractor(
         }
         if (images.isEmpty()) throw original
 
-        val items = images.take(context.maxItemsPerJob).mapIndexed { index, image ->
-            val fullsize = image.fullsize!!
+        val items = images.take(context.maxItemsPerJob).mapIndexedNotNull { index, image ->
+            val fullsize = image.fullsize ?: return@mapIndexedNotNull null
             val parsedFull = fullsize.toHttpUrlOrNull()
             val pathExt = parsedFull?.let { urlExtension(it) }.orEmpty()
             val suffixExt = BLUESKY_SUFFIX_EXT_REGEX.find(fullsize)?.groupValues?.get(1).orEmpty()
@@ -296,7 +297,7 @@ class BlueskyExtractor(
         handleCache[key]?.let { entry ->
             if (entry.expiresAtMs > now) return entry.did
         }
-        val endpoint = "https://public.api.bsky.app/xrpc/com.atproto.identity.resolveHandle".toHttpUrlOrNull()!!
+        val endpoint = "https://public.api.bsky.app/xrpc/com.atproto.identity.resolveHandle".toHttpUrl()
             .newBuilder()
             .addQueryParameter("handle", handle)
             .build()
@@ -322,7 +323,7 @@ class BlueskyExtractor(
         rkey: String,
         context: ExtractionExecutionContext,
     ): BlueskyPost {
-        val endpoint = "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread".toHttpUrlOrNull()!!
+        val endpoint = "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread".toHttpUrl()
             .newBuilder()
             .addQueryParameter("uri", "at://$did/app.bsky.feed.post/$rkey")
             .addQueryParameter("depth", "0")

@@ -9,7 +9,7 @@ export interface CanaryCase {
   };
 }
 
-export interface CanaryResult {
+interface CanaryResult {
   readonly source: string;
   readonly label: string;
   readonly ok: boolean;
@@ -19,7 +19,7 @@ export interface CanaryResult {
   readonly bytes?: number;
 }
 
-export interface CanaryOptions {
+interface CanaryOptions {
   readonly apiUrl: string;
   readonly token: string;
   readonly cases: readonly CanaryCase[];

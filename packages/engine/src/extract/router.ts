@@ -11,6 +11,7 @@ export interface ResolveContext {
   readonly activityId?: string;
   readonly requester?: TaskRequester;
   readonly referer?: string;
+  readonly hasResidentialFallback?: boolean;
   readonly onHandledBy?: (nodeId: string) => void;
 }
 
@@ -58,12 +59,15 @@ export interface ExtractionOutcome {
   readonly resolvedAt?: number;
 }
 
-export interface RouterDependencies {
+interface RouterDependencies {
   readonly primary: ExtractionBackend;
   readonly logger: Logger;
   readonly fallbacks: () => readonly ExtractionBackend[];
   readonly capabilitiesOf: (providerId: string) => ProviderCapabilities | undefined;
   readonly preferRemote?: boolean;
+  readonly circuitBreakerBaseMs?: number;
+  readonly circuitBreakerMaxMs?: number;
+  readonly now?: () => number;
   readonly authenticated?: (providerId: string) => ExtractionBackend | undefined;
   readonly lastResort?: (
     url: URL,
@@ -76,8 +80,58 @@ export interface RouterDependencies {
   >;
 }
 
+interface EgressCircuitState {
+  openedUntil: number;
+  streak: number;
+  probing: boolean;
+}
+
+const DEFAULT_BREAKER_BASE_MS = 5 * 60_000;
+const DEFAULT_BREAKER_MAX_MS = 15 * 60_000;
+
 export class ExtractionRouter {
-  constructor(private readonly deps: RouterDependencies) {}
+  private readonly egressBreaker = new Map<string, EgressCircuitState>();
+  private readonly breakerBaseMs: number;
+  private readonly breakerMaxMs: number;
+  private readonly now: () => number;
+
+  constructor(private readonly deps: RouterDependencies) {
+    this.breakerBaseMs = Math.max(0, deps.circuitBreakerBaseMs ?? DEFAULT_BREAKER_BASE_MS);
+    this.breakerMaxMs = Math.max(
+      this.breakerBaseMs,
+      deps.circuitBreakerMaxMs ?? DEFAULT_BREAKER_MAX_MS,
+    );
+    this.now = deps.now ?? Date.now;
+  }
+
+  private recordPrimarySuccess(providerId: string): void {
+    this.egressBreaker.delete(providerId);
+  }
+
+  private recordPrimaryEgressFailure(providerId: string): void {
+    if (this.breakerBaseMs <= 0) return;
+    const prev = this.egressBreaker.get(providerId);
+    const streak = (prev?.streak ?? 0) + 1;
+    const durationMs = Math.min(this.breakerMaxMs, this.breakerBaseMs * 2 ** (streak - 1));
+    this.egressBreaker.set(providerId, {
+      openedUntil: this.now() + durationMs,
+      streak,
+      probing: false,
+    });
+  }
+
+  private shouldBypassPrimaryForCircuit(providerId: string): {
+    readonly bypass: boolean;
+    readonly isProbe: boolean;
+  } {
+    if (this.breakerBaseMs <= 0) return { bypass: false, isProbe: false };
+    const entry = this.egressBreaker.get(providerId);
+    if (!entry) return { bypass: false, isProbe: false };
+    if (this.now() < entry.openedUntil) return { bypass: true, isProbe: false };
+    if (entry.probing) return { bypass: true, isProbe: false };
+    entry.probing = true;
+    return { bypass: false, isProbe: true };
+  }
 
   describe(): {
     id: string;
@@ -95,11 +149,14 @@ export class ExtractionRouter {
     }));
   }
 
-  private plan(providerId: string, url?: URL): ExtractionBackend[] {
+  private plan(
+    providerId: string,
+    url?: URL,
+  ): { readonly chain: ExtractionBackend[]; readonly isCircuitProbe: boolean } {
     const { primary } = this.deps;
     const capabilities = this.deps.capabilitiesOf(providerId);
 
-    if (!capabilities?.residentialFallback) return [primary];
+    if (!capabilities?.residentialFallback) return { chain: [primary], isCircuitProbe: false };
 
     const remote = this.deps
       .fallbacks()
@@ -113,20 +170,30 @@ export class ExtractionRouter {
       )
       .sort((a, b) => NETWORK_RANK[a.networkClass] - NETWORK_RANK[b.networkClass]);
 
-    if (!remote.length) return [primary];
+    if (!remote.length) return { chain: [primary], isCircuitProbe: false };
 
     const isCloudCommunityPost =
       providerId === 'youtube' && url !== undefined && parseYoutubeCommunityUrl(url) !== undefined;
     const supportsCloud = capabilities.cloudExtraction || isCloudCommunityPost;
+    const hasNonDatacenterRemote = remote.some((backend) => backend.networkClass !== 'datacenter');
 
-    const preferRemote =
-      this.deps.preferRemote === false
-        ? !supportsCloud &&
-          primary.networkClass === 'datacenter' &&
-          remote.some((backend) => backend.networkClass !== 'datacenter')
-        : true;
+    if (this.deps.preferRemote !== false) {
+      return { chain: [...remote, primary], isCircuitProbe: false };
+    }
 
-    return preferRemote ? [...remote, primary] : [primary, ...remote];
+    if (!supportsCloud && primary.networkClass === 'datacenter' && hasNonDatacenterRemote) {
+      return { chain: [...remote, primary], isCircuitProbe: false };
+    }
+
+    if (hasNonDatacenterRemote) {
+      const circuit = this.shouldBypassPrimaryForCircuit(providerId);
+      if (circuit.bypass) {
+        return { chain: [...remote, primary], isCircuitProbe: false };
+      }
+      return { chain: [primary, ...remote], isCircuitProbe: circuit.isProbe };
+    }
+
+    return { chain: [primary, ...remote], isCircuitProbe: false };
   }
 
   private shouldEscalate(
@@ -264,185 +331,213 @@ export class ExtractionRouter {
     context?: ResolveContext,
   ): Promise<ExtractionOutcome> {
     const { logger } = this.deps;
-    const chain = this.plan(providerId, url);
+    const { chain, isCircuitProbe } = this.plan(providerId, url);
+    const hasResidentialFallback = chain.some(
+      (backend) => backend.kind === 'remote' && backend.networkClass === 'residential',
+    );
+    let primarySawEgressFailure = false;
 
     let firstError: unknown;
     let firstFailure: FailureClass | undefined;
     let firstHandledBy: string | undefined;
 
-    for (const [index, backend] of chain.entries()) {
-      if (signal?.aborted) throw seraError('CANCELLED');
-      let handledBy: string | undefined = backend.kind === 'local' ? 'server' : undefined;
-      const backendContext: ResolveContext = {
-        ...(context?.activityId ? { activityId: context.activityId } : {}),
-        ...(context?.requester ? { requester: context.requester } : {}),
-        ...(context?.referer ? { referer: context.referer } : {}),
-        onHandledBy: (nodeId) => {
-          handledBy = nodeId;
-          context?.onHandledBy?.(nodeId);
-        },
-      };
-      if (backend.kind === 'local') {
-        context?.onHandledBy?.('server');
-      }
-      try {
-        const outcome = await backend.resolve(url, providerId, signal, backendContext);
-        const media = 'media' in outcome ? outcome.media : outcome;
-        const rawInfoJson = 'rawInfoJson' in outcome ? outcome.rawInfoJson : undefined;
-        const rawInfoUrl = 'rawInfoUrl' in outcome ? outcome.rawInfoUrl : undefined;
-        if (media.metadata?.degraded) {
-          try {
-            const upgraded = await this.withAccount(
-              url,
-              providerId,
-              'LOGIN_REQUIRED',
-              signal,
-              context,
-            );
-            if (upgraded && !upgraded.media.metadata?.degraded) {
-              return {
-                media: upgraded.media,
-                backend: upgraded.backend,
-                ...(upgraded.handledBy ? { handledBy: upgraded.handledBy } : {}),
-                networkClass: upgraded.networkClass,
-                remote: true,
-                fallbackUsed: true,
-                attempts: index + 2,
-                ...(firstFailure ? { firstFailure } : {}),
-                ...(upgraded.rawInfoJson ? { rawInfoJson: upgraded.rawInfoJson } : {}),
-                ...(upgraded.rawInfoUrl ? { rawInfoUrl: upgraded.rawInfoUrl } : {}),
-                resolvedAt: Date.now(),
-              };
-            }
-          } catch (upgradeError) {
-            rethrowIfCancelled(upgradeError, signal);
-          }
-          if (handledBy) {
-            context?.onHandledBy?.(handledBy);
-          }
+    try {
+      for (const [index, backend] of chain.entries()) {
+        if (signal?.aborted) throw seraError('CANCELLED');
+        let handledBy: string | undefined = backend.kind === 'local' ? 'server' : undefined;
+        const backendContext: ResolveContext = {
+          ...(context?.activityId ? { activityId: context.activityId } : {}),
+          ...(context?.requester ? { requester: context.requester } : {}),
+          ...(context?.referer ? { referer: context.referer } : {}),
+          ...(backend.kind === 'local' && hasResidentialFallback
+            ? { hasResidentialFallback: true }
+            : {}),
+          onHandledBy: (nodeId) => {
+            handledBy = nodeId;
+            context?.onHandledBy?.(nodeId);
+          },
+        };
+        if (backend.kind === 'local') {
+          context?.onHandledBy?.('server');
         }
-        if (index > 0) {
-          logger.info(
-            {
-              provider: providerId,
+        try {
+          const outcome = await backend.resolve(url, providerId, signal, backendContext);
+          if (backend.kind === 'local') {
+            this.recordPrimarySuccess(providerId);
+          } else if (primarySawEgressFailure) {
+            this.recordPrimaryEgressFailure(providerId);
+          }
+          const media = 'media' in outcome ? outcome.media : outcome;
+          const rawInfoJson = 'rawInfoJson' in outcome ? outcome.rawInfoJson : undefined;
+          const rawInfoUrl = 'rawInfoUrl' in outcome ? outcome.rawInfoUrl : undefined;
+          if (media.metadata?.degraded) {
+            try {
+              const upgraded = await this.withAccount(
+                url,
+                providerId,
+                'LOGIN_REQUIRED',
+                signal,
+                context,
+              );
+              if (upgraded && !upgraded.media.metadata?.degraded) {
+                return {
+                  media: upgraded.media,
+                  backend: upgraded.backend,
+                  ...(upgraded.handledBy ? { handledBy: upgraded.handledBy } : {}),
+                  networkClass: upgraded.networkClass,
+                  remote: true,
+                  fallbackUsed: true,
+                  attempts: index + 2,
+                  ...(firstFailure ? { firstFailure } : {}),
+                  ...(upgraded.rawInfoJson ? { rawInfoJson: upgraded.rawInfoJson } : {}),
+                  ...(upgraded.rawInfoUrl ? { rawInfoUrl: upgraded.rawInfoUrl } : {}),
+                  resolvedAt: Date.now(),
+                };
+              }
+            } catch (upgradeError) {
+              rethrowIfCancelled(upgradeError, signal);
+            }
+            if (handledBy) {
+              context?.onHandledBy?.(handledBy);
+            }
+          }
+          if (index > 0) {
+            logger.info(
+              {
+                provider: providerId,
+                backend: backend.id,
+                networkClass: backend.networkClass,
+                firstFailure,
+                fallbackUsed: true,
+                items: media.items.length,
+              },
+              'extraction succeeded on a fallback backend',
+            );
+            return {
+              media,
               backend: backend.id,
+              ...(handledBy ? { handledBy } : {}),
               networkClass: backend.networkClass,
-              firstFailure,
+              remote: backend.kind === 'remote',
               fallbackUsed: true,
-              items: media.items.length,
-            },
-            'extraction succeeded on a fallback backend',
-          );
+              attempts: index + 1,
+              ...(firstFailure ? { firstFailure } : {}),
+              ...(rawInfoJson ? { rawInfoJson } : {}),
+              ...(rawInfoUrl ? { rawInfoUrl } : {}),
+              resolvedAt: Date.now(),
+            };
+          }
           return {
             media,
             backend: backend.id,
             ...(handledBy ? { handledBy } : {}),
             networkClass: backend.networkClass,
             remote: backend.kind === 'remote',
-            fallbackUsed: true,
-            attempts: index + 1,
-            ...(firstFailure ? { firstFailure } : {}),
+            fallbackUsed: false,
+            attempts: 1,
             ...(rawInfoJson ? { rawInfoJson } : {}),
             ...(rawInfoUrl ? { rawInfoUrl } : {}),
             resolvedAt: Date.now(),
           };
-        }
-        return {
-          media,
-          backend: backend.id,
-          ...(handledBy ? { handledBy } : {}),
-          networkClass: backend.networkClass,
-          remote: backend.kind === 'remote',
-          fallbackUsed: false,
-          attempts: 1,
-          ...(rawInfoJson ? { rawInfoJson } : {}),
-          ...(rawInfoUrl ? { rawInfoUrl } : {}),
-          resolvedAt: Date.now(),
-        };
-      } catch (error) {
-        rethrowIfCancelled(error, signal);
-        const failure = classifyFailure(error);
-        const errorCode = SeraError.from(error).code;
-        if (index === 0) {
-          firstError = error;
-          firstFailure = failure;
-          firstHandledBy = handledBy;
-        }
-
-        const next = chain[index + 1];
-        if (!next || !this.shouldEscalate(failure, backend, next, errorCode)) {
-          const signedIn = await this.withAccount(url, providerId, failure, signal, context);
-          if (signedIn) {
-            return {
-              media: signedIn.media,
-              backend: signedIn.backend,
-              ...(signedIn.handledBy ? { handledBy: signedIn.handledBy } : {}),
-              networkClass: signedIn.networkClass,
-              remote: true,
-              fallbackUsed: true,
-              attempts: index + 2,
-              ...(firstFailure ? { firstFailure } : {}),
-              ...(signedIn.rawInfoJson ? { rawInfoJson: signedIn.rawInfoJson } : {}),
-              ...(signedIn.rawInfoUrl ? { rawInfoUrl: signedIn.rawInfoUrl } : {}),
-              resolvedAt: Date.now(),
-            };
+        } catch (error) {
+          rethrowIfCancelled(error, signal);
+          const failure = classifyFailure(error);
+          const errorCode = SeraError.from(error).code;
+          if (
+            backend.kind === 'local' &&
+            (isEgressProblem(failure) ||
+              (failure === 'STREAM_403' && backend.networkClass !== 'residential'))
+          ) {
+            primarySawEgressFailure = true;
           }
-          const salvaged = await this.lastResort(url, providerId, failure, signal, context);
-          if (salvaged) {
-            context?.onHandledBy?.('server');
+          if (index === 0) {
+            firstError = error;
+            firstFailure = failure;
+            firstHandledBy = handledBy;
+          }
+
+          const next = chain[index + 1];
+          if (!next || !this.shouldEscalate(failure, backend, next, errorCode)) {
+            const signedIn = await this.withAccount(url, providerId, failure, signal, context);
+            if (signedIn) {
+              return {
+                media: signedIn.media,
+                backend: signedIn.backend,
+                ...(signedIn.handledBy ? { handledBy: signedIn.handledBy } : {}),
+                networkClass: signedIn.networkClass,
+                remote: true,
+                fallbackUsed: true,
+                attempts: index + 2,
+                ...(firstFailure ? { firstFailure } : {}),
+                ...(signedIn.rawInfoJson ? { rawInfoJson: signedIn.rawInfoJson } : {}),
+                ...(signedIn.rawInfoUrl ? { rawInfoUrl: signedIn.rawInfoUrl } : {}),
+                resolvedAt: Date.now(),
+              };
+            }
+            const salvaged = await this.lastResort(url, providerId, failure, signal, context);
+            if (salvaged) {
+              context?.onHandledBy?.('server');
+              logger.info(
+                {
+                  provider: providerId,
+                  backend: 'degraded',
+                  firstFailure,
+                  fallbackUsed: true,
+                  items: salvaged.media.items.length,
+                },
+                'every backend refused; returning a lesser public representation',
+              );
+              return {
+                media: salvaged.media,
+                backend: 'degraded',
+                handledBy: 'server',
+                networkClass: backend.networkClass,
+                remote: false,
+                fallbackUsed: true,
+                attempts: index + 2,
+                ...(firstFailure ? { firstFailure } : {}),
+                ...(salvaged.rawInfoJson ? { rawInfoJson: salvaged.rawInfoJson } : {}),
+                ...(salvaged.rawInfoUrl ? { rawInfoUrl: salvaged.rawInfoUrl } : {}),
+                resolvedAt: Date.now(),
+              };
+            }
+
             logger.info(
               {
                 provider: providerId,
-                backend: 'degraded',
-                firstFailure,
-                fallbackUsed: true,
-                items: salvaged.media.items.length,
+                backend: backend.id,
+                networkClass: backend.networkClass,
+                failureClass: failure,
+                fallbackUsed: index > 0,
+                fallbackAvailable: chain.length > 1,
               },
-              'every backend refused; returning a lesser public representation',
+              'extraction failed with no useful alternative',
             );
-            return {
-              media: salvaged.media,
-              backend: 'degraded',
-              handledBy: 'server',
-              networkClass: backend.networkClass,
-              remote: false,
-              fallbackUsed: true,
-              attempts: index + 2,
-              ...(firstFailure ? { firstFailure } : {}),
-              ...(salvaged.rawInfoJson ? { rawInfoJson: salvaged.rawInfoJson } : {}),
-              ...(salvaged.rawInfoUrl ? { rawInfoUrl: salvaged.rawInfoUrl } : {}),
-              resolvedAt: Date.now(),
-            };
+            const reportCurrent = isDefinitive(failure);
+            if (!reportCurrent && index > 0 && firstHandledBy && firstHandledBy !== handledBy) {
+              context?.onHandledBy?.(firstHandledBy);
+            }
+            throw SeraError.from(reportCurrent ? error : (firstError ?? error));
           }
 
-          logger.info(
+          logger.warn(
             {
               provider: providerId,
               backend: backend.id,
               networkClass: backend.networkClass,
               failureClass: failure,
-              fallbackUsed: index > 0,
-              fallbackAvailable: chain.length > 1,
+              escalatingTo: next.id,
             },
-            'extraction failed with no useful alternative',
+            'extraction failed, escalating to another network',
           );
-          const reportCurrent = isDefinitive(failure);
-          if (!reportCurrent && index > 0 && firstHandledBy && firstHandledBy !== handledBy) {
-            context?.onHandledBy?.(firstHandledBy);
-          }
-          throw SeraError.from(reportCurrent ? error : (firstError ?? error));
         }
-
-        logger.warn(
-          {
-            provider: providerId,
-            backend: backend.id,
-            networkClass: backend.networkClass,
-            failureClass: failure,
-            escalatingTo: next.id,
-          },
-          'extraction failed, escalating to another network',
-        );
+      }
+    } finally {
+      if (isCircuitProbe) {
+        const entry = this.egressBreaker.get(providerId);
+        if (entry?.probing) {
+          entry.probing = false;
+        }
       }
     }
 

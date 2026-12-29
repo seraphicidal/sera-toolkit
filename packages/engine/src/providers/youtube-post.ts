@@ -32,7 +32,7 @@ export {
 
 const YOUTUBE_POST_MAX_HTML_BYTES = 4 * 1024 * 1024;
 const HEAD_PROBE_CONCURRENCY = 10;
-const HEAD_PROBE_TIMEOUT_MS = 3_000;
+const HEAD_PROBE_TIMEOUT_MS = 1_200;
 
 export const YOUTUBE_POST_HEADERS: Readonly<Record<string, string>> = {
   'user-agent':
@@ -95,7 +95,9 @@ function imageItemId(url: string, index: number, postId?: string): string {
     const segment = parsed.pathname.split('/').filter(Boolean).pop() ?? '';
     const token = segment.split('=')[0]?.slice(0, 32);
     if (token) return safePostId ? `${safePostId}-${index}-${token}` : `${index}-${token}`;
-  } catch {}
+  } catch {
+    return safePostId ? `${safePostId}-${index}` : `post-item-${index}`;
+  }
   return safePostId ? `${safePostId}-${index}` : `post-item-${index}`;
 }
 
@@ -166,10 +168,12 @@ async function resolveImageCandidate(
     }
   }
 
-  let ext = '';
+  let ext: string;
   try {
     ext = urlExtension(new URL(downloadUrl)) ?? '';
-  } catch {}
+  } catch {
+    ext = '';
+  }
 
   const isRealGif = contentType === 'image/gif' || (!contentType && image.isAnimatedHint);
   const isAnimatedWebp = contentType === 'image/webp' && image.isAnimatedHint;
@@ -333,7 +337,7 @@ async function resolveSinglePost(
     const capped = post.images
       .slice(0, context.config.maxItemsPerJob)
       .map((image) => ({ image, ...(post.postId ? { postId: post.postId } : {}) }));
-    const items = await resolveImagesBounded(capped, context);
+    const items = await resolveImagesBounded(capped, context, capped.length > 1);
     if (!items.length) {
       throw seraError('MEDIA_UNAVAILABLE', {
         message: 'Could not read the media attached to this YouTube post.',
@@ -503,7 +507,7 @@ export async function resolveYoutubeCommunity(
   }
 
   if (imageEntries.length > 0) {
-    const items = await resolveImagesBounded(imageEntries, context, imageEntries.length > 4);
+    const items = await resolveImagesBounded(imageEntries, context, true);
     if (items.length > 0) {
       const author = page.channelTitle ?? page.posts[0]?.author;
       const authorUrl = page.channelUrl ?? page.posts[0]?.authorUrl;

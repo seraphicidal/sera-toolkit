@@ -65,6 +65,19 @@ private data class RawFfprobeOutput(
 class AndroidMediaExecutor(
     private val toolsManager: SeraToolsManager,
 ) : MediaCommandExecutor {
+    private val warmWorkerPool = YtdlpWarmWorkerPool(
+        pythonBinaryProvider = { toolsManager.libPythonFile },
+        ytdlpZipProvider = { toolsManager.ytdlpBinaryFile },
+        envProvider = { toolsManager.buildPythonProcessEnv() },
+    )
+
+    init {
+        toolsManager.onYtdlpSwappedListener = { warmWorkerPool.closeAll() }
+    }
+
+    fun close() {
+        warmWorkerPool.closeAll()
+    }
 
     override suspend fun dumpInfo(url: String, options: YtdlpProbeOptions): ParsedYtdlpOutput {
         withContext(Dispatchers.IO) {
@@ -73,10 +86,16 @@ class AndroidMediaExecutor(
         toolsManager.ensureReady()
         val runtimePaths = YtdlpRuntimePaths(
             ffmpegLocation = null,
-            quickjsPath = null,
+            quickjsPath = toolsManager.quickjsPath(),
             ejsCacheDir = toolsManager.ejsCacheDir,
         )
         val args = YtdlpCommandBuilder.buildDumpInfoArgs(url, options, runtimePaths)
+        warmWorkerPool.tryDumpInfo(
+            url = url,
+            cliArgs = args,
+            timeoutMs = options.timeoutMs,
+            isCancelled = options.isCancelled,
+        )?.let { return it }
         val request = buildRequestFromArgs(args)
         val response = executeYtdlp(
             request = request,
@@ -94,7 +113,7 @@ class AndroidMediaExecutor(
         toolsManager.ensureReady()
         val runtimePaths = YtdlpRuntimePaths(
             ffmpegLocation = null,
-            quickjsPath = null,
+            quickjsPath = toolsManager.quickjsPath(),
             ejsCacheDir = toolsManager.ejsCacheDir,
         )
         val args = YtdlpCommandBuilder.buildDownloadArgs(options, runtimePaths)
@@ -134,7 +153,7 @@ class AndroidMediaExecutor(
         toolsManager.ensureReady()
         val runtimePaths = YtdlpRuntimePaths(
             ffmpegLocation = null,
-            quickjsPath = null,
+            quickjsPath = toolsManager.quickjsPath(),
             ejsCacheDir = toolsManager.ejsCacheDir,
         )
         val args = YtdlpCommandBuilder.buildSubtitleArgs(options, runtimePaths)
@@ -194,6 +213,7 @@ class AndroidMediaExecutor(
         val parsed = try {
             SeraJson.decodeFromString(RawFfprobeOutput.serializer(), result.stdout)
         } catch (cause: Exception) {
+            if (cause is CancellationException) throw cause
             throw seraError(SeraErrorCode.CONVERSION_FAILED, detail = "unparseable ffprobe output", cause = cause)
         }
         val videoStream = parsed.streams?.firstOrNull {

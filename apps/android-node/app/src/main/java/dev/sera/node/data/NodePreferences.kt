@@ -1,6 +1,7 @@
 package dev.sera.node.data
 
 import android.content.Context
+import androidx.compose.runtime.Immutable
 import androidx.datastore.core.DataStore
 import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
@@ -12,6 +13,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dev.sera.node.extractor.ALL_OTHER_PROVIDER_IDS
+import dev.sera.shared.SharedServerUrlValidator
 import dev.sera.node.model.NodeRole
 import dev.sera.node.model.NodeRuntimeConfig
 import dev.sera.node.model.ProviderHotConfig
@@ -42,6 +44,7 @@ enum class ThemePreference(val storageValue: String, val label: String) {
     }
 }
 
+@Immutable
 data class NodeSettings(
     val apiBaseUrl: String = "",
     val nodeToken: String = "",
@@ -110,42 +113,15 @@ data class NodeSettings(
     companion object {
         const val DEFAULT_GITHUB_REPO = "seraphicidal/sera-toolkit"
 
-        private fun isLocalHostPrefix(lower: String): Boolean {
-            return lower.startsWith("localhost") ||
-                lower.startsWith("127.0.0.1") ||
-                lower.startsWith("10.0.2.2") ||
-                lower.startsWith("[::1]")
-        }
+        fun normalizeBaseUrl(raw: String): String =
+            SharedServerUrlValidator.normalizeUrlWithDefaultScheme(raw, stripApiSuffix = true)
 
-        fun normalizeBaseUrl(raw: String): String {
-            var cleaned = raw.trim().trimEnd('/')
-            if (cleaned.isEmpty()) return ""
-            if (!cleaned.startsWith("http://", ignoreCase = true) &&
-                !cleaned.startsWith("https://", ignoreCase = true)
-            ) {
-                val lower = cleaned.lowercase()
-                cleaned = if (isLocalHostPrefix(lower)) "http://$cleaned" else "https://$cleaned"
-            }
-            if (cleaned.endsWith("/api", ignoreCase = true)) {
-                cleaned = cleaned.dropLast(4).trimEnd('/')
-            }
-            return cleaned
-        }
-
-        fun normalizePotProviderUrl(raw: String): String {
-            var cleaned = raw.trim().trimEnd('/')
-            if (cleaned.isEmpty()) return ""
-            if (!cleaned.startsWith("http://", ignoreCase = true) &&
-                !cleaned.startsWith("https://", ignoreCase = true)
-            ) {
-                val lower = cleaned.lowercase()
-                cleaned = if (isLocalHostPrefix(lower)) "http://$cleaned" else "https://$cleaned"
-            }
-            return cleaned
-        }
+        fun normalizePotProviderUrl(raw: String): String =
+            SharedServerUrlValidator.normalizeUrlWithDefaultScheme(raw, stripApiSuffix = false)
     }
 }
 
+@Immutable
 data class NodeSettingsDraft(
     val apiBaseUrl: String = "",
     val nodeToken: String = "",

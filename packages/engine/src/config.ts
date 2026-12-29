@@ -181,7 +181,7 @@ export const envSchema = z.object({
   SERA_ALLOW_PRIVATE_ADDRESSES: booleanish.default(false),
 });
 
-export type RawEnv = z.infer<typeof envSchema>;
+type RawEnv = z.infer<typeof envSchema>;
 
 export interface EngineConfig {
   readonly nodeEnv: 'development' | 'test' | 'production';

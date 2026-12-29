@@ -1,6 +1,5 @@
 package dev.sera.node.data
 
-import android.os.Build
 import dev.sera.node.extractor.runCatchingCancellable
 import dev.sera.node.model.AcceptedResponse
 import dev.sera.node.model.AndroidAppUpdateInfo
@@ -18,17 +17,9 @@ import dev.sera.node.model.SeraJson
 import dev.sera.node.model.TaskActivityEntry
 import dev.sera.node.model.TaskActivityResponse
 import dev.sera.node.model.YtdlpUpdateInfo
-import dev.sera.node.model.isValidTaskId
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType
@@ -37,7 +28,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
 import okio.BufferedSink
 import java.io.File
 import java.io.FileInputStream
@@ -49,93 +39,12 @@ import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
-import kotlin.coroutines.resumeWithException
-
-class FatalAuthException(val statusCode: Int) :
-    IOException("Extraction node authentication rejected ($statusCode)")
-
-class ApiStatusException(
-    val statusCode: Int,
-    val bodyText: String,
-    val retryAfterSeconds: Long? = null,
-) : IOException("API returned HTTP $statusCode${if (bodyText.isNotBlank()) ": $bodyText" else ""}")
-
-class TaskCancelledException : IOException("Task cancelled by server")
-
-class NonRetryableUploadException(val statusCode: Int, message: String) : IOException(message)
-
-class UploadOffsetMismatchException(val receivedBytes: Long) :
-    IOException("Upload offset exceeded server received bytes ($receivedBytes)")
-
-class ActivityEndpointUnavailableException :
-    IOException("Server does not expose /internal/extraction/activity yet")
-
-sealed interface ClaimOutcome {
-    data class Task(val task: RemoteTask, val manifestHash: String?) : ClaimOutcome
-    data class NoTask(val elapsedMs: Long, val manifestHash: String?) : ClaimOutcome
-}
-
-sealed interface ConnectionTestResult {
-    data class Success(
-        val latencyMs: Long,
-        val message: String,
-        val manifestHash: String? = null,
-    ) : ConnectionTestResult
-
-    data class AuthRejected(
-        val statusCode: Int,
-        val message: String,
-    ) : ConnectionTestResult
-
-    data class Failure(
-        val message: String,
-    ) : ConnectionTestResult
-}
-
-@Serializable
-private data class GithubReleaseResponse(
-    val tag_name: String = "",
-    val draft: Boolean = false,
-    val prerelease: Boolean = false,
-    val body: String? = null,
-    val assets: List<GithubAsset> = emptyList(),
-)
-
-@Serializable
-private data class GithubAndroidManifestAsset(
-    val versionCode: Int,
-    val versionName: String,
-    val sha256: String,
-    val apkUrl: String? = null,
-    val assetName: String? = null,
-    val releaseNotes: String? = null,
-    val minVersionCode: Int? = null,
-)
-
-@Serializable
-private data class GithubAsset(
-    val name: String = "",
-    val browser_download_url: String = "",
-)
-
-@Serializable
-private data class ToolsManifestJson(
-    val ytdlp: ToolsManifestYtdlp? = null,
-)
-
-@Serializable
-private data class ToolsManifestYtdlp(
-    val version: String = "",
-    val repo: String = "yt-dlp/yt-dlp",
-    val checksumAsset: String = "SHA2-256SUMS",
-    val assets: Map<String, String> = emptyMap(),
-)
 
 class SeraNodeApiClient(
     baseHttpClient: OkHttpClient,
-    private val githubApiBaseUrl: String = "https://api.github.com",
-    private val githubRawBaseUrl: String = "https://raw.githubusercontent.com",
-    private val githubWebBaseUrl: String = "https://github.com",
+    githubApiBaseUrl: String = "https://api.github.com",
+    githubRawBaseUrl: String = "https://raw.githubusercontent.com",
+    githubWebBaseUrl: String = "https://github.com",
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val octetStreamMediaType = "application/octet-stream".toMediaType()
@@ -181,6 +90,13 @@ class SeraNodeApiClient(
         .callTimeout(12, TimeUnit.SECONDS)
         .build()
 
+    private val githubClient = SeraNodeGithubClient(
+        apiClient = apiClient,
+        githubApiBaseUrl = githubApiBaseUrl,
+        githubRawBaseUrl = githubRawBaseUrl,
+        githubWebBaseUrl = githubWebBaseUrl,
+    )
+
     suspend fun testConnection(
         baseUrl: String,
         token: String,
@@ -189,7 +105,7 @@ class SeraNodeApiClient(
         val url = buildEndpointUrl(baseUrl, "/internal/extraction/updates/manifest")
         val parsedUrl = url.toHttpUrlOrNull()
             ?: return ConnectionTestResult.Failure("Invalid server URL")
-        val authHeader = runCatching { bearerHeader(token) }.getOrElse {
+        val authHeader = runCatching { formatBearerHeader(token) }.getOrElse {
             return ConnectionTestResult.Failure("Invalid node token")
         }
         val request = Request.Builder()
@@ -199,7 +115,7 @@ class SeraNodeApiClient(
             .build()
         val startedNs = System.nanoTime()
         return try {
-            executeCall(testClient.newCall(request)) { res ->
+            executeOkHttpCall(testClient.newCall(request)) { res ->
                 val latencyMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
                 when (res.code) {
                     401 -> ConnectionTestResult.AuthRejected(
@@ -225,7 +141,7 @@ class SeraNodeApiClient(
                             !serverNodeId.equals("legacy", ignoreCase = true) &&
                             serverNodeId != cleanExpectedId
                         ) {
-                            return@executeCall ConnectionTestResult.AuthRejected(
+                            return@executeOkHttpCall ConnectionTestResult.AuthRejected(
                                 statusCode = 403,
                                 message = "Node ID \"$cleanExpectedId\" does not match token identity \"$serverNodeId\".",
                             )
@@ -261,7 +177,7 @@ class SeraNodeApiClient(
         val body = SeraJson.encodeToString(requestPayload).toRequestBody(jsonMediaType)
         val request = Request.Builder()
             .url(url)
-            .header("Authorization", bearerHeader(token))
+            .header("Authorization", formatBearerHeader(token))
             .post(body)
             .build()
 
@@ -269,7 +185,7 @@ class SeraNodeApiClient(
         val call = claimClient.newCall(request)
         onActiveCall(call)
         return try {
-            executeCall(call) { res ->
+            executeOkHttpCall(call) { res ->
                 val elapsedMs = System.currentTimeMillis() - startedAt
                 val manifestHash = res.header("X-Sera-Manifest-Hash")?.trim()?.ifEmpty { null }
                 when (res.code) {
@@ -301,12 +217,12 @@ class SeraNodeApiClient(
         val body = SeraJson.encodeToString(DisconnectRequest(nodeId = nodeId)).toRequestBody(jsonMediaType)
         val request = Request.Builder()
             .url(url)
-            .header("Authorization", bearerHeader(token))
+            .header("Authorization", formatBearerHeader(token))
             .post(body)
             .build()
 
         runCatchingCancellable {
-            executeCall(testClient.newCall(request)) { }
+            executeOkHttpCall(testClient.newCall(request)) { }
         }
     }
 
@@ -316,16 +232,16 @@ class SeraNodeApiClient(
         taskId: String,
         progress: ProgressRequest,
     ): ProgressResponse {
-        val safeTaskId = requireValidTaskId(taskId)
+        val safeTaskId = requireValidNodeTaskId(taskId)
         val url = buildEndpointUrl(baseUrl, "/internal/extraction/$safeTaskId/progress")
         val body = SeraJson.encodeToString(progress).toRequestBody(jsonMediaType)
         val request = Request.Builder()
             .url(url)
-            .header("Authorization", bearerHeader(token))
+            .header("Authorization", formatBearerHeader(token))
             .post(body)
             .build()
 
-        return executeCall(apiClient.newCall(request)) { res ->
+        return executeOkHttpCall(apiClient.newCall(request)) { res ->
             when (res.code) {
                 401, 403 -> throw FatalAuthException(res.code)
                 in 200..299 -> {
@@ -348,16 +264,16 @@ class SeraNodeApiClient(
         taskId: String,
         media: ResolvedMedia,
     ): AcceptedResponse {
-        val safeTaskId = requireValidTaskId(taskId)
+        val safeTaskId = requireValidNodeTaskId(taskId)
         val url = buildEndpointUrl(baseUrl, "/internal/extraction/$safeTaskId/resolved")
         val body = SeraJson.encodeToString(ResolvedBody(media)).toRequestBody(jsonMediaType)
         val request = Request.Builder()
             .url(url)
-            .header("Authorization", bearerHeader(token))
+            .header("Authorization", formatBearerHeader(token))
             .post(body)
             .build()
 
-        return executeCall(apiClient.newCall(request)) { res ->
+        return executeOkHttpCall(apiClient.newCall(request)) { res ->
             when (res.code) {
                 401, 403 -> throw FatalAuthException(res.code)
                 in 200..299 -> {
@@ -384,7 +300,7 @@ class SeraNodeApiClient(
         taskId: String,
         fileName: String,
     ): FileUploadStatusResponse {
-        val safeTaskId = requireValidTaskId(taskId)
+        val safeTaskId = requireValidNodeTaskId(taskId)
         val endpoint = buildEndpointUrl(baseUrl, "/internal/extraction/$safeTaskId/file")
             .toHttpUrlOrNull()
             ?.newBuilder()
@@ -394,11 +310,11 @@ class SeraNodeApiClient(
 
         val request = Request.Builder()
             .url(endpoint)
-            .header("Authorization", bearerHeader(token))
+            .header("Authorization", formatBearerHeader(token))
             .get()
             .build()
 
-        return executeCall(apiClient.newCall(request)) { res ->
+        return executeOkHttpCall(apiClient.newCall(request)) { res ->
             when (res.code) {
                 401, 403 -> throw FatalAuthException(res.code)
                 in 200..299 -> {
@@ -421,7 +337,7 @@ class SeraNodeApiClient(
         offsetBytes: Long = 0L,
         onBytesDelta: (Long) -> Unit = {},
     ): AcceptedResponse {
-        val safeTaskId = requireValidTaskId(taskId)
+        val safeTaskId = requireValidNodeTaskId(taskId)
         val totalSize = file.length()
         val safeOffset = offsetBytes.coerceIn(0L, totalSize)
         val remainingBytes = (totalSize - safeOffset).coerceAtLeast(0L)
@@ -462,13 +378,13 @@ class SeraNodeApiClient(
 
         val reqBuilder = Request.Builder()
             .url(endpoint)
-            .header("Authorization", bearerHeader(token))
+            .header("Authorization", formatBearerHeader(token))
         if (safeOffset > 0L && totalSize > safeOffset) {
             reqBuilder.header("Content-Range", "bytes $safeOffset-${totalSize - 1}/$totalSize")
         }
         val request = reqBuilder.post(streamingBody).build()
 
-        return executeCall(uploadClient.newCall(request)) { res ->
+        return executeOkHttpCall(uploadClient.newCall(request)) { res ->
             when (res.code) {
                 409 -> {
                     val raw = res.body?.string().orEmpty()
@@ -516,16 +432,16 @@ class SeraNodeApiClient(
         token: String,
         taskId: String,
     ): AcceptedResponse {
-        val safeTaskId = requireValidTaskId(taskId)
+        val safeTaskId = requireValidNodeTaskId(taskId)
         val url = buildEndpointUrl(baseUrl, "/internal/extraction/$safeTaskId/complete")
         val body = "{}".toRequestBody(jsonMediaType)
         val request = Request.Builder()
             .url(url)
-            .header("Authorization", bearerHeader(token))
+            .header("Authorization", formatBearerHeader(token))
             .post(body)
             .build()
 
-        return executeCall(apiClient.newCall(request)) { res ->
+        return executeOkHttpCall(apiClient.newCall(request)) { res ->
             when (res.code) {
                 401, 403 -> throw FatalAuthException(res.code)
                 in 200..299 -> {
@@ -552,16 +468,16 @@ class SeraNodeApiClient(
         taskId: String,
         failure: FailedRequest,
     ) {
-        val safeTaskId = requireValidTaskId(taskId)
+        val safeTaskId = requireValidNodeTaskId(taskId)
         val url = buildEndpointUrl(baseUrl, "/internal/extraction/$safeTaskId/failed")
         val body = SeraJson.encodeToString(failure).toRequestBody(jsonMediaType)
         val request = Request.Builder()
             .url(url)
-            .header("Authorization", bearerHeader(token))
+            .header("Authorization", formatBearerHeader(token))
             .post(body)
             .build()
 
-        executeCall(apiClient.newCall(request)) { res ->
+        executeOkHttpCall(apiClient.newCall(request)) { res ->
             if (res.code == 401 || res.code == 403) throw FatalAuthException(res.code)
             if (!res.isSuccessful) {
                 throw ApiStatusException(res.code, res.body?.string().orEmpty().take(300))
@@ -583,11 +499,11 @@ class SeraNodeApiClient(
             ?: throw IllegalArgumentException("Invalid API URL: $baseUrl")
         val request = Request.Builder()
             .url(url)
-            .header("Authorization", bearerHeader(token))
+            .header("Authorization", formatBearerHeader(token))
             .get()
             .build()
 
-        return executeCall(apiClient.newCall(request)) { res ->
+        return executeOkHttpCall(apiClient.newCall(request)) { res ->
             when (res.code) {
                 401, 403 -> throw FatalAuthException(res.code)
                 404 -> throw ActivityEndpointUnavailableException()
@@ -615,11 +531,11 @@ class SeraNodeApiClient(
         val url = buildEndpointUrl(baseUrl, "/internal/extraction/activity")
         val request = Request.Builder()
             .url(url)
-            .header("Authorization", bearerHeader(token))
+            .header("Authorization", formatBearerHeader(token))
             .delete()
             .build()
 
-        return executeCall(apiClient.newCall(request)) { res ->
+        return executeOkHttpCall(apiClient.newCall(request)) { res ->
             when (res.code) {
                 401, 403 -> throw FatalAuthException(res.code)
                 404 -> false
@@ -640,11 +556,11 @@ class SeraNodeApiClient(
         val url = buildEndpointUrl(baseUrl, "/internal/extraction/updates/manifest")
         val request = Request.Builder()
             .url(url)
-            .header("Authorization", bearerHeader(token))
+            .header("Authorization", formatBearerHeader(token))
             .get()
             .build()
 
-        return executeCall(apiClient.newCall(request)) { res ->
+        return executeOkHttpCall(apiClient.newCall(request)) { res ->
             when (res.code) {
                 401, 403 -> throw FatalAuthException(res.code)
                 in 200..299 -> {
@@ -660,302 +576,20 @@ class SeraNodeApiClient(
         }
     }
 
-    suspend fun fetchGithubLatestAndroidUpdate(repo: String): AndroidAppUpdateInfo? {
-        val cleanRepo = sanitizeGithubRepo(repo) ?: return null
+    suspend fun fetchGithubLatestAndroidUpdate(repo: String): AndroidAppUpdateInfo? =
+        githubClient.fetchLatestAndroidUpdate(repo)
 
-        val latestUrl = "${githubApiBaseUrl.trimEnd('/')}/repos/$cleanRepo/releases/latest"
-        val latestRelease = executeCall(
-            apiClient.newCall(
-                Request.Builder()
-                    .url(latestUrl)
-                    .header("Accept", "application/vnd.github+json")
-                    .get()
-                    .build(),
-            ),
-        ) { res ->
-            if (!res.isSuccessful) return@executeCall null
-            val raw = res.body?.string().orEmpty()
-            runCatching { SeraJson.decodeFromString<GithubReleaseResponse>(raw) }.getOrNull()
-        }
-        if (latestRelease != null && !latestRelease.draft && !latestRelease.prerelease) {
-            extractAndroidUpdateFromRelease(latestRelease)?.let { return it }
-        }
+    suspend fun fetchGithubYtdlpManifest(repo: String): YtdlpUpdateInfo? =
+        githubClient.fetchYtdlpManifest(repo)
 
-        val listUrl = "${githubApiBaseUrl.trimEnd('/')}/repos/$cleanRepo/releases?per_page=50"
-        val releases = executeCall(
-            apiClient.newCall(
-                Request.Builder()
-                    .url(listUrl)
-                    .header("Accept", "application/vnd.github+json")
-                    .get()
-                    .build(),
-            ),
-        ) { res ->
-            if (!res.isSuccessful) return@executeCall emptyList()
-            val raw = res.body?.string().orEmpty()
-            runCatching { SeraJson.decodeFromString<List<GithubReleaseResponse>>(raw) }.getOrDefault(emptyList())
-        }
-        for (release in releases) {
-            if (release.draft || release.prerelease) continue
-            extractAndroidUpdateFromRelease(release)?.let { return it }
-        }
-        return null
-    }
-
-    private fun isAndroidNodeApkName(name: String): Boolean {
-        val lower = name.lowercase()
-        return lower.endsWith(".apk") && (lower.contains("sera-node") || lower.contains("android-node"))
-    }
-
-    private fun supportsArm64Abi(): Boolean = runCatching {
-        Build.SUPPORTED_ABIS?.any { it.equals("arm64-v8a", ignoreCase = true) } == true
-    }.getOrDefault(false)
-
-    private fun selectBestApkAsset(
-        assets: List<GithubAsset>,
-        preferArm64: Boolean,
-        requireNodePrefix: Boolean,
-    ): GithubAsset? {
-        val candidates = assets.filter {
-            if (requireNodePrefix) isAndroidNodeApkName(it.name) else it.name.endsWith(".apk", ignoreCase = true)
-        }
-        if (candidates.isEmpty()) return null
-        return if (preferArm64) {
-            candidates.firstOrNull { it.name.contains("arm64", ignoreCase = true) }
-                ?: candidates.firstOrNull()
-        } else {
-            candidates.firstOrNull { it.name.contains("universal", ignoreCase = true) }
-                ?: candidates.firstOrNull { !it.name.contains("arm64", ignoreCase = true) }
-                ?: candidates.firstOrNull()
-        }
-    }
-
-    private suspend fun extractAndroidUpdateFromRelease(release: GithubReleaseResponse): AndroidAppUpdateInfo? {
-        val preferArm64 = supportsArm64Abi()
-        val manifestAsset = release.assets.firstOrNull {
-            it.name.equals("android-node-manifest.json", ignoreCase = true)
-        }
-        if (manifestAsset != null && isTrustedGithubUrl(manifestAsset.browser_download_url)) {
-            val parsed = executeCall(
-                apiClient.newCall(Request.Builder().url(manifestAsset.browser_download_url).get().build()),
-            ) { res ->
-                if (!res.isSuccessful) return@executeCall null
-                val raw = res.body?.string().orEmpty()
-                runCatching { SeraJson.decodeFromString<GithubAndroidManifestAsset>(raw) }.getOrNull()
-            }
-            if (parsed != null && parsed.versionCode > 0 && SHA256_REGEX.matches(parsed.sha256.trim())) {
-                val apkAsset = (parsed.assetName?.let { target ->
-                    release.assets.firstOrNull { it.name == target }
-                }) ?: selectBestApkAsset(release.assets, preferArm64 = preferArm64, requireNodePrefix = true)
-                    ?: selectBestApkAsset(release.assets, preferArm64 = preferArm64, requireNodePrefix = false)
-                val resolvedApkUrl = parsed.apkUrl?.takeIf { it.isNotBlank() } ?: apkAsset?.browser_download_url
-                if (!resolvedApkUrl.isNullOrBlank() && isTrustedGithubUrl(resolvedApkUrl)) {
-                    return AndroidAppUpdateInfo(
-                        versionCode = parsed.versionCode,
-                        versionName = parsed.versionName,
-                        sha256 = parsed.sha256.trim().lowercase(),
-                        apkUrl = resolvedApkUrl,
-                        proxyPath = "",
-                        releaseNotes = parsed.releaseNotes ?: release.body?.take(1000),
-                        minVersionCode = parsed.minVersionCode,
-                    )
-                }
-            }
-        }
-
-        val apkAsset = selectBestApkAsset(
-            release.assets,
-            preferArm64 = preferArm64,
-            requireNodePrefix = true,
-        ) ?: return null
-        if (!isTrustedGithubUrl(apkAsset.browser_download_url)) return null
-
-        val checksumAsset = release.assets.firstOrNull {
-            it.name.equals("${apkAsset.name}.sha256", ignoreCase = true) ||
-                it.name.equals("SHA256SUMS", ignoreCase = true) ||
-                it.name.equals("SHA2-256SUMS", ignoreCase = true)
-        } ?: return null
-        if (!isTrustedGithubUrl(checksumAsset.browser_download_url)) return null
-
-        val sha256 = fetchSha256ForAsset(checksumAsset.browser_download_url, apkAsset.name) ?: return null
-        val versionCode = parseVersionCodeFromTag(release.tag_name) ?: return null
-        val versionName = release.tag_name
-            .removePrefix("android-node-v")
-            .removePrefix("v")
-            .substringBefore('+')
-            .ifBlank { release.tag_name }
-        return AndroidAppUpdateInfo(
-            versionCode = versionCode,
-            versionName = versionName,
-            sha256 = sha256,
-            apkUrl = apkAsset.browser_download_url,
-            proxyPath = "",
-            releaseNotes = release.body?.take(1000),
-            minVersionCode = null,
-        )
-    }
-
-    suspend fun fetchGithubYtdlpManifest(repo: String): YtdlpUpdateInfo? {
-        val cleanRepo = sanitizeGithubRepo(repo) ?: return null
-        val url = "${githubRawBaseUrl.trimEnd('/')}/$cleanRepo/main/scripts/tools.manifest.json"
-        val parsed = executeCall(apiClient.newCall(Request.Builder().url(url).get().build())) { res ->
-            if (!res.isSuccessful) return@executeCall null
-            val raw = res.body?.string().orEmpty()
-            runCatching { SeraJson.decodeFromString<ToolsManifestJson>(raw) }.getOrNull()
-        }?.ytdlp ?: return null
-
-        val parsedRepo = sanitizeGithubRepo(parsed.repo) ?: return null
-        val parsedVersion = sanitizeGithubSegment(parsed.version) ?: return null
-        val parsedChecksumAsset = sanitizeGithubAssetName(parsed.checksumAsset) ?: return null
-        val assetName = sanitizeGithubAssetName(parsed.assets["android-arm64"] ?: "yt-dlp") ?: return null
-        val checksumUrl =
-            "${githubWebBaseUrl.trimEnd('/')}/$parsedRepo/releases/download/$parsedVersion/$parsedChecksumAsset"
-        val sha256 = fetchSha256ForAsset(checksumUrl, assetName) ?: return null
-        val downloadUrl =
-            "${githubWebBaseUrl.trimEnd('/')}/$parsedRepo/releases/download/$parsedVersion/$assetName"
-        return YtdlpUpdateInfo(
-            version = parsedVersion,
-            assetName = assetName,
-            sha256 = sha256,
-            url = downloadUrl,
-            proxyPath = "/internal/extraction/updates/ytdlp",
-        )
-    }
-
-    internal fun isTrustedGithubUrl(rawUrl: String): Boolean {
-        val parsed = rawUrl.trim().toHttpUrlOrNull() ?: return false
-        if (parsed.encodedUsername.isNotEmpty() || parsed.encodedPassword.isNotEmpty()) return false
-        if (parsed.scheme == "https") {
-            val host = parsed.host.lowercase()
-            if (parsed.port == 443 && host in TRUSTED_GITHUB_HOSTS) return true
-            if (matchesBaseOrigin(parsed, githubWebBaseUrl) || matchesBaseOrigin(parsed, githubApiBaseUrl)) {
-                return true
-            }
-            if (parsed.port == 443) {
-                val webHost = githubWebBaseUrl.trim().toHttpUrlOrNull()?.host?.lowercase()
-                val apiHost = githubApiBaseUrl.trim().toHttpUrlOrNull()?.host?.lowercase()
-                return host == webHost || host == apiHost
-            }
-            return false
-        }
-        if (parsed.scheme != "http") return false
-        return matchesBaseOrigin(parsed, githubWebBaseUrl) || matchesBaseOrigin(parsed, githubApiBaseUrl)
-    }
-
-    private fun matchesBaseOrigin(url: HttpUrl, baseUrl: String): Boolean {
-        val base = baseUrl.trim().toHttpUrlOrNull() ?: return false
-        return url.scheme == base.scheme &&
-            url.host.equals(base.host, ignoreCase = true) &&
-            url.port == base.port
-    }
-
-    private suspend fun fetchSha256ForAsset(checksumUrl: String, assetName: String): String? {
-        val body = executeCall(apiClient.newCall(Request.Builder().url(checksumUrl).get().build())) { res ->
-            if (!res.isSuccessful) null else res.body?.string()
-        } ?: return null
-        return parseChecksumLine(body, assetName)
-    }
-
-    private suspend inline fun <T> executeCall(
-        call: Call,
-        crossinline block: suspend (Response) -> T,
-    ): T = withContext(Dispatchers.IO) {
-        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) {
-                call.cancel()
-            }
-        }
-        try {
-            val response = awaitCall(call)
-            response.use { res ->
-                block(res)
-            }
-        } finally {
-            cancelHandle?.dispose()
-        }
-    }
-
-    @OptIn(ExperimentalCoroutinesApi::class)
-    private suspend fun awaitCall(call: Call): Response {
-        return suspendCancellableCoroutine { cont ->
-            cont.invokeOnCancellation {
-                call.cancel()
-            }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    if (!cont.isCancelled) {
-                        cont.resumeWithException(e)
-                    }
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    if (!cont.isActive) {
-                        response.close()
-                        return
-                    }
-                    cont.resume(response) { _, res, _ ->
-                        res.close()
-                    }
-                }
-            })
-        }
-    }
+    internal fun isTrustedGithubUrl(rawUrl: String): Boolean =
+        githubClient.isTrustedGithubUrl(rawUrl)
 
     companion object {
-        private val TRUSTED_GITHUB_HOSTS = setOf(
-            "github.com",
-            "objects.githubusercontent.com",
-            "release-assets.githubusercontent.com",
-            "raw.githubusercontent.com",
-        )
-        private val VALID_GITHUB_REPO = Regex("^[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}$")
-        private val VALID_GITHUB_SEGMENT = Regex("^[A-Za-z0-9._+-]{1,64}$")
-        private val VALID_GITHUB_ASSET = Regex("^[A-Za-z0-9._-]{1,128}$")
-        private val SHA256_REGEX = Regex("^[a-fA-F0-9]{64}$")
         private val LOWER_SHA256_REGEX = Regex("^[a-f0-9]{64}$")
         private val WHITESPACE_REGEX = Regex("\\s+")
         private val TAG_BUILD_SUFFIX_REGEX = Regex("\\+(\\d+)$")
         private val TAG_EXPLICIT_BUILD_REGEX = Regex("^(?:build|code)[-_]?(\\d+)$", RegexOption.IGNORE_CASE)
-
-        private fun requireValidTaskId(taskId: String): String {
-            val cleaned = taskId.trim()
-            if (!isValidTaskId(cleaned)) {
-                throw IllegalArgumentException("Invalid task id")
-            }
-            return cleaned
-        }
-
-        private fun bearerHeader(token: String): String {
-            val trimmed = token.trim()
-            if (trimmed.isEmpty() || trimmed.any { it.code < 0x21 || it.code > 0x7E }) {
-                throw IllegalArgumentException("Invalid authorization token")
-            }
-            return "Bearer $trimmed"
-        }
-
-        private fun sanitizeGithubRepo(repo: String): String? {
-            val clean = repo.trim().trim('/')
-            if (!VALID_GITHUB_REPO.matches(clean)) return null
-            val parts = clean.split('/')
-            if (parts.any { it == "." || it == ".." }) return null
-            return clean
-        }
-
-        private fun sanitizeGithubSegment(segment: String): String? {
-            val clean = segment.trim()
-            if (!VALID_GITHUB_SEGMENT.matches(clean) || clean == "." || clean == ".." || clean.contains("..")) {
-                return null
-            }
-            return clean
-        }
-
-        private fun sanitizeGithubAssetName(name: String): String? {
-            val clean = name.trim()
-            if (!VALID_GITHUB_ASSET.matches(clean) || clean == "." || clean == ".." || clean.contains("..")) {
-                return null
-            }
-            return clean
-        }
 
         fun isLoopbackHost(host: String): Boolean {
             val lower = host.trim().trim('[', ']').lowercase()

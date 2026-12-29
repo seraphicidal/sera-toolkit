@@ -488,6 +488,10 @@ function textContent(element: XmlElement): string {
   return out.trim();
 }
 
+function isXmlNode(value: unknown): value is XmlNode {
+  return typeof value === 'object' && value !== null;
+}
+
 function resolveChildBaseUrl(element: XmlElement, parentBase: URL): URL {
   const baseEl = childElements(element, 'baseurl')[0];
   if (!baseEl) return parentBase;
@@ -498,7 +502,9 @@ function resolveChildBaseUrl(element: XmlElement, parentBase: URL): URL {
     if (resolved.protocol === 'http:' || resolved.protocol === 'https:') {
       return resolved;
     }
-  } catch {}
+  } catch {
+    return parentBase;
+  }
   return parentBase;
 }
 
@@ -586,8 +592,8 @@ function collectContentProtections(container: XmlElement, systems: Set<string>):
 export function parseDashManifest(xml: string, baseUrl: URL | string): ManifestInspection {
   const base = toUrl(baseUrl);
   const $ = cheerio.load(xml, { xml: true });
-  const root = $.root()[0] as unknown as XmlNode | undefined;
-  const mpd = root ? childElements(root, 'mpd')[0] : undefined;
+  const rawRoot: unknown = $.root()[0];
+  const mpd = isXmlNode(rawRoot) ? childElements(rawRoot, 'mpd')[0] : undefined;
 
   const variants: ManifestVariant[] = [];
   const audioTracks: ManifestAudioTrack[] = [];

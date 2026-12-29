@@ -15,6 +15,7 @@ export default defineConfig(
     '.data/**',
     'apps/android/**',
     'apps/android-node/**',
+    'packages/android-shared/**',
     'apps/web/next-env.d.ts',
   ]),
 

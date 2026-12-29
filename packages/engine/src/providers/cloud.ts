@@ -58,21 +58,25 @@ export function extractGoogleDriveConfirmUrl(html: string, base: URL): URL | und
   }
 }
 
+function decodeScrambledMediaFireUrl(scrambled: string): string | undefined {
+  try {
+    const decoded = Buffer.from(scrambled, 'base64').toString('utf8').trim();
+    if (!/^https?:\/\//i.test(decoded)) return undefined;
+    const parsed = new URL(decoded);
+    const host = parsed.hostname.toLowerCase();
+    return host === 'mediafire.com' || host.endsWith('.mediafire.com') ? decoded : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function extractMediaFireDirectUrl(html: string): string | undefined {
   const $ = cheerio.load(html);
   const button = $('#downloadButton, a.popsok[href*="mediafire.com"]').first();
   const scrambled = button.attr('data-scrambled-url');
   if (scrambled) {
-    try {
-      const decoded = Buffer.from(scrambled, 'base64').toString('utf8').trim();
-      if (/^https?:\/\//i.test(decoded)) {
-        const parsed = new URL(decoded);
-        const host = parsed.hostname.toLowerCase();
-        if (host === 'mediafire.com' || host.endsWith('.mediafire.com')) {
-          return decoded;
-        }
-      }
-    } catch {}
+    const decoded = decodeScrambledMediaFireUrl(scrambled);
+    if (decoded) return decoded;
   }
   const href = button.attr('href');
   if (href && /^https?:\/\/download[0-9]*\.mediafire\.com\//i.test(href.trim())) {
@@ -82,9 +86,7 @@ export function extractMediaFireDirectUrl(html: string): string | undefined {
   return regexMatch?.[0];
 }
 
-export function filenameFromContentDisposition(
-  disposition: string | undefined,
-): string | undefined {
+function filenameFromContentDisposition(disposition: string | undefined): string | undefined {
   if (!disposition) return undefined;
   const starMatch = /filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)/i.exec(disposition);
   let raw: string | undefined;
@@ -176,13 +178,15 @@ function buildCloudMedia(options: {
     });
   }
 
-  let ext = '';
+  let ext: string;
   try {
     ext =
       urlExtension(new URL(options.filename, 'https://example.com/')) ??
       urlExtension(new URL(options.downloadUrl)) ??
       '';
-  } catch {}
+  } catch {
+    ext = '';
+  }
   if (BLOCKED_CLOUD_EXTENSIONS.has(ext)) {
     throw seraError('UNSUPPORTED_SOURCE', {
       message: 'Executable files are not supported.',

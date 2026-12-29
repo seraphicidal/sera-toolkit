@@ -12,14 +12,14 @@ export interface ExtractionStrategy {
   run: (url: URL, context: ProviderContext) => Promise<ResolvedMedia>;
 }
 
-export interface StrategyAttempt {
+interface StrategyAttempt {
   readonly strategy: string;
   readonly failure: FailureClass;
   readonly detail?: string;
   readonly durationMs: number;
 }
 
-export interface StrategyOutcome {
+interface StrategyOutcome {
   readonly media: ResolvedMedia;
   readonly strategy: string;
   readonly attempts: readonly StrategyAttempt[];

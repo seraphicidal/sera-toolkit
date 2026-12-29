@@ -409,18 +409,18 @@ class OkHttpFetcher(
                     val contentEncoding = response.header("content-encoding")?.trim()
                     val acceptRanges = response.header("accept-ranges")?.lowercase().orEmpty()
                     val etag = response.header("etag")?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("W/", ignoreCase = true) }
-                    val canParallelize = response.code == 200 &&
+                    if (
+                        response.code == 200 &&
                         declared != null &&
                         declared >= PARALLEL_DOWNLOAD_MIN_BYTES &&
                         contentEncoding.isNullOrEmpty() &&
                         acceptRanges.contains("bytes") &&
                         etag != null
-
-                    if (canParallelize) {
+                    ) {
                         val parallelOutcome = tryParallelRangeDownload(
                             initialOpened = opened,
-                            totalBytes = declared!!,
-                            etag = etag!!,
+                            totalBytes = declared,
+                            etag = etag,
                             destination = destination,
                             headers = mergedHeaders,
                             userAgent = customUa ?: dev.sera.node.model.DEFAULT_INSTAGRAM_USER_AGENT,

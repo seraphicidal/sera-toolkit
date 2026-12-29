@@ -15,6 +15,8 @@ import kotlin.math.min
 object NodeServicePolicy {
     const val IDLE_SLEEP_THRESHOLD_MS = 5_000L
     const val IDLE_SLEEP_MS = 2_000L
+    const val SHORT_IDLE_BASE_MS = 250L
+    const val SHORT_IDLE_MAX_MS = 2_000L
     const val BASE_ERROR_BACKOFF_MS = 5_000L
     const val MAX_ERROR_BACKOFF_MS = 60_000L
     const val AUTH_BACKOFF_MS = 30_000L
@@ -66,6 +68,13 @@ object NodeServicePolicy {
 
     fun shouldIdleSleepMs(elapsedMs: Long): Long {
         return if (elapsedMs < IDLE_SLEEP_THRESHOLD_MS) IDLE_SLEEP_MS else 0L
+    }
+
+    fun computeShortIdleBackoffMs(elapsedMs: Long, consecutiveShortPolls: Int): Long {
+        if (elapsedMs >= IDLE_SLEEP_THRESHOLD_MS) return 0L
+        val attempt = consecutiveShortPolls.coerceAtLeast(1)
+        val shift = min(attempt - 1, 6)
+        return min(SHORT_IDLE_BASE_MS * (1L shl shift), SHORT_IDLE_MAX_MS)
     }
 
     fun computeRetryBackoffMs(

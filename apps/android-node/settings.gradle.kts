@@ -22,3 +22,5 @@ dependencyResolutionManagement {
 
 rootProject.name = "sera-android-node"
 include(":app")
+include(":shared")
+project(":shared").projectDir = file("../../packages/android-shared")

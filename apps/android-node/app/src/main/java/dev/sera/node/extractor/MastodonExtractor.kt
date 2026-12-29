@@ -131,7 +131,7 @@ class MastodonExtractor(
         val author = nonEmpty(status.account?.display_name)
             ?: nonEmpty(status.account?.acct)?.let { "@$it" }
         val text = stripMastodonHtml(status.content.orEmpty())
-        val items = attachments.take(context.maxItemsPerJob).mapIndexed { index, attachment ->
+        val items = attachments.take(context.maxItemsPerJob).mapIndexedNotNull { index, attachment ->
             toMastodonItem(attachment, index, allowPrivate)
         }
 
@@ -153,14 +153,14 @@ class MastodonExtractor(
         attachment: MastodonAttachment,
         index: Int,
         allowPrivateAddresses: Boolean,
-    ): ResolvedItem {
+    ): ResolvedItem? {
         val kind = when (attachment.type) {
             "video" -> "video"
             "gifv" -> "gif"
             "audio" -> "audio"
             else -> "image"
         }
-        val attachmentUrl = attachment.url!!
+        val attachmentUrl = attachment.url ?: return null
         val ext = attachmentUrl.toHttpUrlOrNull()?.let { urlExtension(it) }.orEmpty()
         val container = normalizeContainer(ext, "bin")
         val width = attachment.meta?.original?.width?.takeIf { it > 0 }

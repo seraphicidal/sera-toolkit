@@ -1,4 +1,4 @@
-export interface TimeoutSignalHandle {
+interface TimeoutSignalHandle {
   readonly signal: AbortSignal;
   readonly cleanup: () => void;
 }

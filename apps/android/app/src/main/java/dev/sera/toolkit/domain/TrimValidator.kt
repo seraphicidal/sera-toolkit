@@ -59,30 +59,30 @@ object TrimValidator {
             return TrimCheckResult.Error("Give a start or an end time to trim.")
         }
 
-        val knownDuration = durationSeconds != null && durationSeconds.isFinite() && durationSeconds > 0.0
-        if (knownDuration && start.toDouble() >= durationSeconds!!) {
+        val validDuration = durationSeconds?.takeIf { it.isFinite() && it > 0.0 }
+        if (validDuration != null && start.toDouble() >= validDuration) {
             return TrimCheckResult.Error(
-                "The start is past the end of the media (${formatTimecode(durationSeconds)}).",
+                "The start is past the end of the media (${formatTimecode(validDuration)}).",
             )
         }
-        if (knownDuration && end != null && end.toDouble() > ceil(durationSeconds!!) + 1.0) {
+        if (validDuration != null && end != null && end.toDouble() > ceil(validDuration) + 1.0) {
             return TrimCheckResult.Error(
-                "The end is past the end of the media (${formatTimecode(durationSeconds)}).",
+                "The end is past the end of the media (${formatTimecode(validDuration)}).",
             )
         }
 
-        val clippedEnd = if (knownDuration && end != null) min(end.toDouble(), durationSeconds!!) else end?.toDouble()
-        val effectiveEnd = clippedEnd ?: if (knownDuration) durationSeconds else null
+        val clippedEnd = if (validDuration != null && end != null) min(end.toDouble(), validDuration) else end?.toDouble()
+        val effectiveEnd = clippedEnd ?: validDuration
 
         if (effectiveEnd != null && effectiveEnd - start.toDouble() < MIN_TRIM_SECONDS.toDouble()) {
             return TrimCheckResult.Error("The start has to come before the end.")
         }
-        if (start == 0L && (clippedEnd == null || (knownDuration && clippedEnd >= durationSeconds!!))) {
+        if (start == 0L && (clippedEnd == null || (validDuration != null && clippedEnd >= validDuration))) {
             return TrimCheckResult.Error("That keeps the whole thing; there is nothing to trim.")
         }
 
         val finalEnd =
-            if (clippedEnd != null && !(knownDuration && clippedEnd >= durationSeconds!!)) {
+            if (clippedEnd != null && !(validDuration != null && clippedEnd >= validDuration)) {
                 end
             } else {
                 null

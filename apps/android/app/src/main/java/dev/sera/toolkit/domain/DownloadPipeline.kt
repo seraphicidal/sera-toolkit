@@ -171,7 +171,7 @@ class DownloadPipeline(
                             indeterminate = true,
                         ),
                     )
-                    val resolved = apiClient.resolveMedia(baseUrl, task.sourceUrl)
+                    val resolved = apiClient.resolveMedia(baseUrl, task.sourceUrl, forceRefresh = recoveredOnce)
                     currentTitle = resolved.title.ifBlank { currentTitle }
                     currentProvider = resolved.providerLabel.ifBlank { currentProvider }
                     val pickedOptions = pickOptionsForTask(resolved, task)

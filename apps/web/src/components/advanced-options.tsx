@@ -16,7 +16,7 @@ const FIELD_LABEL =
 const FIELD_INPUT =
   'tabular w-full rounded-xl border border-[var(--color-line)] bg-[var(--color-canvas)] px-3.5 py-2.5 text-[0.875rem] text-[var(--color-ink)] transition-colors outline-none placeholder:text-[var(--color-ink-faint)] focus:border-[var(--color-accent)] focus-visible:shadow-[var(--shadow-focus)] aria-[invalid=true]:border-[var(--color-danger)]';
 
-export interface TrimFieldsProps {
+interface TrimFieldsProps {
   readonly start: string;
   readonly end: string;
   readonly onStartChange: (value: string) => void;

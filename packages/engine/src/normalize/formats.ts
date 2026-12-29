@@ -1,6 +1,9 @@
 import type { ContainerFormat } from '@sera/contracts/types';
 import type { YtdlpFormat, YtdlpInfo } from '../extract/ytdlp-types.js';
 import { num, str } from '../extract/ytdlp-types.js';
+import { AUDIO_EXTENSIONS, IMAGE_EXTENSIONS } from '../util/media-constants.js';
+
+export { AUDIO_EXTENSIONS, IMAGE_EXTENSIONS };
 
 const KNOWN_CONTAINERS: ReadonlySet<string> = new Set([
   'mp4',
@@ -39,33 +42,11 @@ export function normalizeContainer(
   return KNOWN_CONTAINERS.has(mapped) ? (mapped as ContainerFormat) : fallback;
 }
 
-export const IMAGE_EXTENSIONS: ReadonlySet<string> = new Set([
-  'jpg',
-  'jpeg',
-  'png',
-  'webp',
-  'avif',
-  'bmp',
-  'heic',
-  'tif',
-  'tiff',
-]);
-export const AUDIO_EXTENSIONS: ReadonlySet<string> = new Set([
-  'mp3',
-  'm4a',
-  'aac',
-  'opus',
-  'ogg',
-  'oga',
-  'wav',
-  'flac',
-  'wma',
-]);
-
 export interface UsableFormat {
   readonly id: string;
   readonly ext: string;
   readonly protocol: string;
+  readonly url?: string;
   readonly vcodec?: string;
   readonly acodec?: string;
   readonly width?: number;
@@ -163,10 +144,20 @@ export function toUsableFormats(formats: readonly YtdlpFormat[] | undefined): Us
     const filesize = rawFilesize !== undefined ? Math.round(rawFilesize) : undefined;
     const languagePreference = num(format.language_preference);
 
+    const rawUrl = str(format.url);
+    const directUrl =
+      rawUrl &&
+      (protocol === 'https' || protocol === 'http') &&
+      /^https?:\/\//i.test(rawUrl) &&
+      !Array.isArray(format.fragments)
+        ? rawUrl
+        : undefined;
+
     const usable: UsableFormat = {
       id,
       ext: str(format.ext) ?? 'bin',
       protocol,
+      ...(directUrl ? { url: directUrl } : {}),
       ...(vcodec ? { vcodec } : {}),
       ...(acodec ? { acodec } : {}),
       ...(num(format.width) ? { width: Math.round(num(format.width)!) } : {}),
@@ -255,7 +246,7 @@ export function fitsInMov(vcodec: string | undefined, acodec: string | undefined
   return videoOk && fitsInMp4(vcodec, acodec);
 }
 
-export interface FormatSplit {
+interface FormatSplit {
   readonly videoOnly: readonly UsableFormat[];
   readonly audioOnly: readonly UsableFormat[];
   readonly progressive: readonly UsableFormat[];

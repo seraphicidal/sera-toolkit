@@ -1,5 +1,6 @@
 package dev.sera.node.service
 
+import androidx.compose.runtime.Immutable
 import dev.sera.node.model.NetworkTransport
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,6 +21,7 @@ enum class NodeServiceState(val label: String) {
     AUTH_ERROR("Auth Error"),
 }
 
+@Immutable
 data class ActiveTaskInfo(
     val taskId: String,
     val kind: String,
@@ -35,6 +37,7 @@ data class ActiveTaskInfo(
     val requesterCountryCode: String? = null,
 )
 
+@Immutable
 data class NodeRuntimeSnapshot(
     val serviceState: NodeServiceState = NodeServiceState.STOPPED,
     val isServiceRunning: Boolean = false,

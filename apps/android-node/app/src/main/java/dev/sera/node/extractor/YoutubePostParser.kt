@@ -139,8 +139,8 @@ fun parseYoutubeCommunityUrl(url: HttpUrl): YoutubeCommunityTarget? {
 
     if (segments[0].equals("post", ignoreCase = true)) {
         val candidate = segments.getOrNull(1)
-        return if (isValidPostId(candidate)) {
-            YoutubeCommunityTarget.Post(candidate!!)
+        return if (candidate != null && isValidPostId(candidate)) {
+            YoutubeCommunityTarget.Post(candidate)
         } else {
             YoutubeCommunityTarget.InvalidPost
         }

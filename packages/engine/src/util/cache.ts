@@ -1,6 +1,6 @@
 const SWEEP_BATCH = 16;
 
-export interface TtlCacheOptions<V> {
+interface TtlCacheOptions<V> {
   readonly maxBytes?: number;
   readonly sizeOf?: (value: V) => number;
 }

@@ -15,7 +15,7 @@ import {
   type OpenResponse,
 } from '../security/http.js';
 
-export interface DirectDownloadRequest {
+interface DirectDownloadRequest {
   readonly url: string;
   readonly destination: string;
   readonly dispatcher: Dispatcher;
@@ -27,6 +27,7 @@ export interface DirectDownloadRequest {
   readonly headers?: FetchHeaders;
   readonly parallelThresholdBytes?: number;
   readonly parallelConnections?: number;
+  readonly onBytes?: (bytesDownloaded: number) => void;
   readonly onProgress?: (progress: {
     bytesDownloaded: number;
     bytesTotal?: number;
@@ -35,7 +36,7 @@ export interface DirectDownloadRequest {
   }) => void;
 }
 
-export interface DirectDownloadResult {
+interface DirectDownloadResult {
   readonly bytes: number;
   readonly contentType?: string;
   readonly url: string;
@@ -115,6 +116,9 @@ function mapDownloadError(cause: unknown, signal?: AbortSignal): SeraError {
   if (cause instanceof SeraError) return cause;
   if (signal?.aborted) {
     const reason: unknown = signal.reason;
+    if (reason instanceof SeraError) {
+      return reason;
+    }
     if (reason instanceof Error && reason.name === 'TimeoutError') {
       return seraError('TIMEOUT', { cause });
     }
@@ -274,6 +278,9 @@ async function tryParallelRangeDownload(
 
   try {
     handle = await open(request.destination, 'w');
+    if (partController.signal.aborted) {
+      throw partController.signal.reason ?? seraError('CANCELLED');
+    }
     const fileHandle = handle;
 
     const writePartZero = async (): Promise<void> => {
@@ -297,6 +304,10 @@ async function tryParallelRangeDownload(
             throw err;
           }
           received += slice.length;
+          request.onBytes?.(received);
+          if (partController.signal.aborted) {
+            throw partController.signal.reason ?? seraError('CANCELLED');
+          }
           await writeBufferAt(fileHandle, slice, range.start + written);
           written += slice.length;
           reportProgress();
@@ -304,6 +315,9 @@ async function tryParallelRangeDownload(
         }
       } finally {
         destroyStreamQuietly(opened.body);
+      }
+      if (partController.signal.aborted) {
+        throw partController.signal.reason ?? seraError('CANCELLED');
       }
       if (written !== expectedLength) {
         throw seraError('NETWORK_ERROR', {
@@ -338,13 +352,19 @@ async function tryParallelRangeDownload(
             throw err;
           }
           received += chunk.length;
+          request.onBytes?.(received);
+          if (partController.signal.aborted) {
+            throw partController.signal.reason ?? seraError('CANCELLED');
+          }
           await writeBufferAt(fileHandle, chunk, range.start + written);
           written += chunk.length;
           reportProgress();
         }
-      } catch (error) {
+      } finally {
         destroyStreamQuietly(partResponse.body);
-        throw error;
+      }
+      if (partController.signal.aborted) {
+        throw partController.signal.reason ?? seraError('CANCELLED');
       }
       if (written !== expectedLength) {
         throw seraError('NETWORK_ERROR', {
@@ -490,6 +510,18 @@ export async function downloadDirect(
       received += chunk.length;
       if (received > request.maxBytes) {
         callback(seraError('TOO_LARGE', { detail: `body exceeded ${request.maxBytes} bytes` }));
+        return;
+      }
+      try {
+        request.onBytes?.(received);
+      } catch (error) {
+        callback(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+      if (request.signal?.aborted) {
+        callback(
+          this.destroyed ? undefined : mapDownloadError(request.signal.reason, request.signal),
+        );
         return;
       }
       const now = Date.now();

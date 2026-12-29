@@ -236,20 +236,21 @@ class FfmpegMediaProcessor(
             )
         }
 
-        val combinedTagging = spec is ConversionSpec.Audio &&
-            spec.container in TAGGABLE_AUDIO &&
+        val audioSpec = spec as? ConversionSpec.Audio
+        val args = if (
+            audioSpec != null &&
+            audioSpec.container in TAGGABLE_AUDIO &&
             scratchDir != null &&
             (tags != null || coverPath != null)
-
-        val args = if (combinedTagging) {
+        ) {
             buildConvertAndTagAudioArgs(
                 input = input,
                 output = output,
-                spec = spec as ConversionSpec.Audio,
+                spec = audioSpec,
                 source = source,
                 tags = tags ?: MediaAudioTags(),
                 coverPath = coverPath,
-                scratchDir = scratchDir!!,
+                scratchDir = scratchDir,
                 threads = threads,
                 maxOutputBytes = maxOutputBytes,
                 isCancelled = isCancelled,

@@ -62,7 +62,7 @@ export interface ParsedCommunityPage {
   readonly channelUrl?: string;
 }
 
-export interface ParsedImageUrls {
+interface ParsedImageUrls {
   readonly fullUrl: string;
   readonly fallbackUrl: string;
   readonly animatedWebpUrl?: string;
@@ -287,14 +287,18 @@ export function extractYtInitialData(html: string): JsonRecord | undefined {
       try {
         const parsed = asRecord(JSON.parse(jsonText));
         if (parsed) return parsed;
-      } catch {}
+      } catch {
+        continue;
+      }
     } else if (ch === "'") {
       const encoded = extractSingleQuotedString(html, idx);
       if (!encoded) continue;
       try {
         const parsed = asRecord(JSON.parse(unescapeSingleQuotedJsString(encoded)));
         if (parsed) return parsed;
-      } catch {}
+      } catch {
+        continue;
+      }
     }
   }
   return undefined;
@@ -438,7 +442,9 @@ function unwrapYoutubeRedirect(raw: string): string {
       const target = parsed.searchParams.get('q');
       if (target) return target;
     }
-  } catch {}
+  } catch {
+    return raw;
+  }
   return raw;
 }
 
@@ -816,7 +822,9 @@ export function extractCommunityPosts(data: unknown): ParsedCommunityPage {
         ) {
           channelUrl = parsedChannelUrl.toString();
         }
-      } catch {}
+      } catch {
+        channelUrl = undefined;
+      }
     }
   }
 

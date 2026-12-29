@@ -388,7 +388,9 @@ function createResponseStream(
           upstreamReq.destroy();
           try {
             controller.close();
-          } catch {}
+          } catch {
+            return;
+          }
         };
 
         cleanup = () => {

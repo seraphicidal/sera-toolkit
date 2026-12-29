@@ -4,7 +4,8 @@ import { ensureRecommendations } from '../normalize/plans.js';
 import { decodeHtmlEntities, nonEmpty, truncate } from '../util/format.js';
 import type { ResolvedItem, ResolvedMedia } from './types.js';
 
-export const REDDIT_EMBED_AGENT = 'SERA.toolkit (+https://github.com/seraphicidal/sera-toolkit)';
+const REDDIT_EMBED_AGENT = 'SERA.toolkit (+https://github.com/seraphicidal/sera-toolkit)';
+const REDDIT_OEMBED_TIMEOUT_MS = 1_500;
 
 export const MANIFEST_EXTRACTORS = 'generic';
 
@@ -141,7 +142,7 @@ export async function readViaEmbed(
   fetchText: (
     target: URL,
     maxBytes?: number,
-    options?: { headers?: Record<string, string> },
+    options?: { headers?: Record<string, string>; timeoutMs?: number },
   ) => Promise<{ body: string }>,
   limit: number,
 ): Promise<ResolvedMedia> {
@@ -162,11 +163,22 @@ export async function readViaEmbed(
 
   const oembedUrl = new URL('https://www.reddit.com/oembed');
   oembedUrl.searchParams.set('url', url.toString());
-  const [{ body: html }, oembed] = await Promise.all([
-    fetchText(embedUrlFor(url), 2 * 1024 * 1024, { headers }),
-    fetchText(oembedUrl, 256 * 1024, { headers })
+  let oembedTimer: ReturnType<typeof setTimeout> | undefined;
+  const oembedPromise = Promise.race([
+    fetchText(oembedUrl, 256 * 1024, { headers, timeoutMs: REDDIT_OEMBED_TIMEOUT_MS })
       .then(({ body }) => JSON.parse(body) as Oembed)
       .catch(() => undefined),
+    new Promise<undefined>((resolve) => {
+      oembedTimer = setTimeout(() => resolve(undefined), REDDIT_OEMBED_TIMEOUT_MS);
+      oembedTimer.unref();
+    }),
+  ]).finally(() => {
+    if (oembedTimer) clearTimeout(oembedTimer);
+  });
+
+  const [{ body: html }, oembed] = await Promise.all([
+    fetchText(embedUrlFor(url), 2 * 1024 * 1024, { headers }),
+    oembedPromise,
   ]);
   const screenview = screenviewFrom(html);
   const images = imagesFrom(html);

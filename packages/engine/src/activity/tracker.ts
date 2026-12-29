@@ -185,7 +185,9 @@ export class MemoryTaskActivityStore implements TaskActivityStore {
         this.entries.set(entry.id, entry);
       }
       this.trim();
-    } catch {}
+    } catch (error) {
+      this.logger?.debug({ err: error }, 'could not load persisted task activity');
+    }
   }
 
   async record(entry: TaskActivityEntry): Promise<void> {
@@ -290,7 +292,7 @@ export interface ActivityRedis {
 const REDIS_ENTRIES_KEY = 'sera:activity:entries';
 const REDIS_ORDER_KEY = 'sera:activity:order';
 
-export const RECORD_ACTIVITY_LUA = `
+const RECORD_ACTIVITY_LUA = `
 local id = ARGV[1]
 local incoming = cjson.decode(ARGV[2])
 local ttl = tonumber(ARGV[3])
@@ -349,7 +351,7 @@ end
 return encoded
 `;
 
-export const PATCH_ACTIVITY_LUA = `
+const PATCH_ACTIVITY_LUA = `
 local id = ARGV[1]
 local existingRaw = redis.call('hget', KEYS[1], id)
 if not existingRaw then return nil end

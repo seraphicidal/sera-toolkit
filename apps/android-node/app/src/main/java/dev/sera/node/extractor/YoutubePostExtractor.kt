@@ -17,8 +17,8 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 private const val YOUTUBE_POST_MAX_HTML_BYTES = 4L * 1024L * 1024L
 private const val HEAD_PROBE_CONCURRENCY = 10
-private const val HEAD_PROBE_TIMEOUT_MS = 3_000L
-private const val STATIC_HEAD_SKIP_THRESHOLD = 4
+private const val HEAD_PROBE_TIMEOUT_MS = 1_500L
+private const val STATIC_HEAD_SKIP_THRESHOLD = 1
 
 const val YOUTUBE_POST_USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"

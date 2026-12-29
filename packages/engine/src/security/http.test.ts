@@ -1,12 +1,13 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { seraError } from '../errors.js';
 import { downloadDirect } from '../extract/direct-download.js';
-import { createSafeDispatcher, safeFetch } from './http.js';
+import { createSafeDispatcher, safeFetch, safeOpen } from './http.js';
 
 let server: Server;
 let port: number;
@@ -327,6 +328,149 @@ describe('content-encoding decompression and size caps', () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
       await new Promise<void>((resolve) => multiServer.close(() => resolve()));
+    }
+  });
+
+  it('preserves SeraError abort reasons in safeOpen and parallel range downloads', async () => {
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const totalSize = 64 * 1024;
+    const rangeServer = createServer((req, res) => {
+      if (req.url === '/slow-open') {
+        timers.push(
+          setTimeout(() => {
+            if (!res.destroyed) {
+              res.writeHead(200);
+              res.end('ok');
+            }
+          }, 500),
+        );
+        return;
+      }
+      if (req.url === '/range-slow-parts') {
+        if (!req.headers.range) {
+          res.writeHead(200, {
+            'content-length': String(totalSize),
+            'accept-ranges': 'bytes',
+            etag: '"strong-slow-parts"',
+          });
+          res.write(Buffer.alloc(4096, 0x11));
+          timers.push(
+            setTimeout(() => {
+              if (!res.destroyed) res.end();
+            }, 500),
+          );
+          return;
+        }
+        timers.push(
+          setTimeout(() => {
+            if (!res.destroyed) {
+              res.writeHead(206);
+              res.end();
+            }
+          }, 500),
+        );
+        return;
+      }
+      const rangeHeader = req.headers.range;
+      if (!rangeHeader) {
+        res.writeHead(200, {
+          'content-length': String(totalSize),
+          'accept-ranges': 'bytes',
+          etag: '"strong-range-budget"',
+        });
+        res.write(Buffer.alloc(4096, 0x21));
+        timers.push(
+          setTimeout(() => {
+            if (!res.destroyed) res.end(Buffer.alloc(totalSize - 4096, 0x21));
+          }, 500),
+        );
+        return;
+      }
+      const match = /bytes=(\d+)-(\d+)/.exec(rangeHeader);
+      const start = Number(match![1]);
+      const end = Number(match![2]);
+      const len = end - start + 1;
+      res.writeHead(206, {
+        'content-range': `bytes ${String(start)}-${String(end)}/${String(totalSize)}`,
+        'content-length': String(len),
+        'accept-ranges': 'bytes',
+        etag: '"strong-range-budget"',
+      });
+      res.write(Buffer.alloc(4096, 0x22));
+      timers.push(
+        setTimeout(() => {
+          if (!res.destroyed) res.end(Buffer.alloc(len - 4096, 0x22));
+        }, 500),
+      );
+    });
+    await new Promise<void>((resolve) => rangeServer.listen(0, '127.0.0.1', () => resolve()));
+    const rangePort = (rangeServer.address() as AddressInfo).port;
+    const dir = await mkdtemp(join(tmpdir(), 'sera-http-range-abort-'));
+    try {
+      const openAbort = new AbortController();
+      timers.push(
+        setTimeout(
+          () => openAbort.abort(seraError('TOO_LARGE', { detail: 'budget exceeded during open' })),
+          25,
+        ),
+      );
+      await expect(
+        safeOpen(new URL(`http://127.0.0.1:${String(rangePort)}/slow-open`), {
+          dispatcher,
+          allowPrivateAddresses: true,
+          signal: openAbort.signal,
+        }),
+      ).rejects.toMatchObject({ code: 'TOO_LARGE' });
+
+      const rangeOpenAbort = new AbortController();
+      timers.push(
+        setTimeout(
+          () =>
+            rangeOpenAbort.abort(
+              seraError('TOO_LARGE', { detail: 'budget exceeded during range open' }),
+            ),
+          25,
+        ),
+      );
+      await expect(
+        downloadDirect({
+          url: `http://127.0.0.1:${String(rangePort)}/range-slow-parts`,
+          destination: join(dir, 'range-open.bin'),
+          dispatcher,
+          maxBytes: 128 * 1024,
+          timeoutMs: 5_000,
+          allowPrivateAddresses: true,
+          parallelThresholdBytes: 16 * 1024,
+          parallelConnections: 4,
+          signal: rangeOpenAbort.signal,
+        }),
+      ).rejects.toMatchObject({ code: 'TOO_LARGE' });
+
+      const onBytesAbort = new AbortController();
+      const rangeDest = join(dir, 'range-stream.bin');
+      await expect(
+        downloadDirect({
+          url: `http://127.0.0.1:${String(rangePort)}/range-stream`,
+          destination: rangeDest,
+          dispatcher,
+          maxBytes: 128 * 1024,
+          timeoutMs: 5_000,
+          allowPrivateAddresses: true,
+          parallelThresholdBytes: 16 * 1024,
+          parallelConnections: 4,
+          signal: onBytesAbort.signal,
+          onBytes: (bytes) => {
+            if (bytes >= 8192) {
+              onBytesAbort.abort(seraError('TOO_LARGE', { detail: 'onBytes limit exceeded' }));
+            }
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'TOO_LARGE' });
+      expect(await readdir(dir)).toEqual([]);
+    } finally {
+      for (const timer of timers) clearTimeout(timer);
+      await rm(dir, { recursive: true, force: true });
+      await new Promise<void>((resolve) => rangeServer.close(() => resolve()));
     }
   });
 });

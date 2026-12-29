@@ -1,4 +1,4 @@
-export const SERA_VERSION = '2.0.1';
+export const SERA_VERSION = '2.0.2';
 
 export type MediaKind = 'video' | 'audio' | 'image' | 'gif' | 'file' | 'unknown';
 
@@ -99,9 +99,9 @@ export type JobState =
   | 'cancelled'
   | 'expired';
 
-export const TERMINAL_JOB_STATES = ['ready', 'failed', 'cancelled', 'expired'] as const;
+const TERMINAL_JOB_STATES = ['ready', 'failed', 'cancelled', 'expired'] as const;
 
-export type TerminalJobState = (typeof TERMINAL_JOB_STATES)[number];
+type TerminalJobState = (typeof TERMINAL_JOB_STATES)[number];
 
 export function isTerminalJobState(state: JobState): state is TerminalJobState {
   return (TERMINAL_JOB_STATES as readonly string[]).includes(state);
@@ -117,14 +117,14 @@ export interface JobProgress {
   readonly totalFiles?: number;
 }
 
-export interface JobResultFile {
+interface JobResultFile {
   readonly name: string;
   readonly sizeBytes: number;
   readonly mimeType: string;
   readonly downloadPath: string;
 }
 
-export interface JobDelivery {
+interface JobDelivery {
   readonly backend: string;
   readonly substituted?: readonly { readonly requested: string; readonly actual: string }[];
 }
@@ -193,7 +193,7 @@ export interface ResolveRequest {
   readonly url: string;
 }
 
-export interface ImportedCandidate {
+interface ImportedCandidate {
   readonly url?: string;
   readonly width?: number;
   readonly height?: number;
@@ -274,7 +274,7 @@ export function formatTimecode(totalSeconds: number): string {
     : `${minutes}:${seconds}`;
 }
 
-export const MIN_TRIM_SECONDS = 1;
+const MIN_TRIM_SECONDS = 1;
 
 export function checkTrim(
   trim: TrimRequest,
@@ -490,6 +490,7 @@ export interface RemoteTask {
   readonly url: string;
   readonly providerId: string;
   readonly networkClass?: NodeNetworkClass;
+  readonly preferredNodeId?: string;
   readonly planKeys?: readonly string[];
   readonly items?: readonly RemoteTaskItem[];
   readonly filename?: string;
@@ -502,7 +503,7 @@ export interface RemoteTask {
   readonly createdAt: number;
 }
 
-export type NodeNetworkScope = 'lan' | 'isolated' | 'public';
+type NodeNetworkScope = 'lan' | 'isolated' | 'public';
 
 export interface ExtractionNodeClaim {
   readonly nodeId: string;
@@ -522,10 +523,6 @@ export interface ExtractionNodeClaim {
   readonly ffmpegVersion?: string;
 }
 
-export interface ExtractionNodeDisconnect {
-  readonly nodeId: string;
-}
-
 export interface ExtractionNodeDispatch {
   readonly kind: RemoteTaskKind;
   readonly url: string;
@@ -534,6 +531,7 @@ export interface ExtractionNodeDispatch {
   readonly items?: readonly RemoteTaskItem[];
   readonly filename?: string;
   readonly networkClass?: NodeNetworkClass;
+  readonly preferredNodeId?: string;
   readonly trim?: TrimRange;
   readonly requires?: readonly NodeFeature[];
   readonly avoid?: readonly string[];
@@ -582,7 +580,7 @@ export interface RemoteResolvedFetchHeaders {
   readonly userAgent?: string;
 }
 
-export type RemoteResolvedFetchPlan =
+type RemoteResolvedFetchPlan =
   | {
       readonly via: 'ytdlp';
       readonly selector: string;
@@ -603,7 +601,7 @@ export type RemoteResolvedFetchPlan =
       readonly headers?: RemoteResolvedFetchHeaders;
     };
 
-export type RemoteResolvedConvertSpec =
+type RemoteResolvedConvertSpec =
   | { readonly kind: 'remux'; readonly container: 'mp4' | 'webm' | 'mov' | 'mkv' }
   | { readonly kind: 'video'; readonly container: 'mp4' | 'webm' }
   | {
@@ -618,6 +616,7 @@ export interface RemoteResolvedPlan {
   readonly container: ContainerFormat;
   readonly label: string;
   readonly detail?: string;
+  readonly directUrl?: string;
   readonly width?: number;
   readonly height?: number;
   readonly fps?: number;
@@ -632,13 +631,13 @@ export interface RemoteResolvedPlan {
   readonly convert?: RemoteResolvedConvertSpec;
 }
 
-export interface RemoteResolvedSubtitleTrack {
+interface RemoteResolvedSubtitleTrack {
   readonly lang: string;
   readonly label: string;
   readonly auto?: boolean;
 }
 
-export interface RemoteResolvedTags {
+interface RemoteResolvedTags {
   readonly artist?: string;
   readonly album?: string;
   readonly track?: string;

@@ -4,6 +4,12 @@ import { seraError } from '../errors.js';
 import { normalizeContainer as normalizeFormatContainer } from '../normalize/formats.js';
 import { discard, header } from '../security/http.js';
 import { hostMatchesAny, MEDIA_EXTENSIONS, parseUserUrl, urlExtension } from '../security/url.js';
+import {
+  ARCHIVE_DOC_EXTENSIONS,
+  AUDIO_EXTENSIONS,
+  IMAGE_EXTENSIONS,
+  VIDEO_EXTENSIONS,
+} from '../util/media-constants.js';
 import { formatBytes } from '../util/format.js';
 import { sanitizeStem } from '../util/filename.js';
 import type {
@@ -64,10 +70,12 @@ export class DirectFileProvider implements MediaProvider {
       ? 'mp4'
       : normalizeContainer(contentType, extension);
     const rawSegment = url.pathname.split('/').filter(Boolean).pop() ?? 'file';
-    let filename = rawSegment;
+    let filename: string;
     try {
       filename = decodeURIComponent(rawSegment);
-    } catch {}
+    } catch {
+      filename = rawSegment;
+    }
     const title = sanitizeStem(filename.replace(/\.[^.]+$/, ''), 'Media file');
 
     const plans: DownloadPlan[] = [
@@ -231,11 +239,6 @@ export async function probeHeadOrRange(
   return head;
 }
 
-const IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'avif', 'bmp', 'tif', 'tiff', 'heic']);
-const AUDIO_EXTS = new Set(['mp3', 'm4a', 'aac', 'opus', 'ogg', 'oga', 'wav', 'flac', 'wma']);
-const VIDEO_EXTS = new Set(['mp4', 'm4v', 'mov', 'webm', 'mkv', 'avi', 'flv', 'ts', 'm3u8', 'mpd']);
-export const ARCHIVE_DOC_EXTS = new Set(['pdf', 'iso', 'zip', 'tar', '7z', 'epub']);
-
 const ARCHIVE_DOC_MIMES: Readonly<Record<string, ContainerFormat>> = {
   'application/pdf': 'pdf',
   'application/x-pdf': 'pdf',
@@ -254,24 +257,24 @@ export function classify(contentType: string, extension: string): MediaKind {
   if (contentType === 'image/gif' || (!contentType && extension === 'gif')) return 'gif';
   if (
     (contentType.startsWith('image/') && !contentType.includes('svg')) ||
-    (!contentType && extension !== 'svg' && IMAGE_EXTS.has(extension))
+    (!contentType && extension !== 'svg' && IMAGE_EXTENSIONS.has(extension))
   )
     return 'image';
-  if (contentType.startsWith('video/') || (!contentType && VIDEO_EXTS.has(extension)))
+  if (contentType.startsWith('video/') || (!contentType && VIDEO_EXTENSIONS.has(extension)))
     return 'video';
-  if (contentType.startsWith('audio/') || (!contentType && AUDIO_EXTS.has(extension)))
+  if (contentType.startsWith('audio/') || (!contentType && AUDIO_EXTENSIONS.has(extension)))
     return 'audio';
   if (
     Object.hasOwn(ARCHIVE_DOC_MIMES, contentType) ||
-    (!contentType && ARCHIVE_DOC_EXTS.has(extension))
+    (!contentType && ARCHIVE_DOC_EXTENSIONS.has(extension))
   )
     return 'file';
 
   if (contentType === 'application/octet-stream' || contentType === 'binary/octet-stream') {
-    if (VIDEO_EXTS.has(extension)) return 'video';
-    if (AUDIO_EXTS.has(extension)) return 'audio';
-    if (IMAGE_EXTS.has(extension)) return 'image';
-    if (ARCHIVE_DOC_EXTS.has(extension)) return 'file';
+    if (VIDEO_EXTENSIONS.has(extension)) return 'video';
+    if (AUDIO_EXTENSIONS.has(extension)) return 'audio';
+    if (IMAGE_EXTENSIONS.has(extension)) return 'image';
+    if (ARCHIVE_DOC_EXTENSIONS.has(extension)) return 'file';
   }
   if (contentType.includes('mpegurl') || contentType.includes('dash+xml')) return 'video';
   return 'unknown';

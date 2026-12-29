@@ -32,14 +32,18 @@ import type { ProviderContext, ResolvedMedia } from './types.js';
 import { YtdlpProvider } from './ytdlp-base.js';
 
 const SHARE_HTML_MAX_BYTES = 256 * 1024;
+const SHARE_HOP_TIMEOUT_MS = 4_000;
 
-async function readShareHtml(body: Readable, contentEncoding: string | undefined): Promise<string> {
+async function readShareRedirectFromHtmlStream(
+  body: Readable,
+  contentEncoding: string | undefined,
+): Promise<string | undefined> {
   let decoders: ReturnType<typeof createDecompressors>;
   try {
     decoders = createDecompressors(contentEncoding);
   } catch {
     discard(body, { drain: false });
-    return '';
+    return undefined;
   }
 
   let stream: Readable = body;
@@ -54,6 +58,7 @@ async function readShareHtml(body: Readable, contentEncoding: string | undefined
 
   const chunks: Buffer[] = [];
   let total = 0;
+  let found: string | undefined;
   try {
     for await (const chunk of stream) {
       const buf =
@@ -64,17 +69,21 @@ async function readShareHtml(body: Readable, contentEncoding: string | undefined
             : Buffer.from(String(chunk), 'utf8');
       const remaining = SHARE_HTML_MAX_BYTES - total;
       if (remaining <= 0) break;
-      if (buf.length > remaining) {
-        chunks.push(buf.subarray(0, remaining));
-        total += remaining;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      chunks.push(slice);
+      total += slice.length;
+      const candidate = extractShareRedirectFromHtml(Buffer.concat(chunks).toString('utf8'));
+      if (candidate) {
+        found = candidate;
         break;
       }
-      chunks.push(buf);
-      total += buf.length;
+      if (total >= SHARE_HTML_MAX_BYTES) break;
     }
-  } catch {}
+  } catch {
+    found = found ?? extractShareRedirectFromHtml(Buffer.concat(chunks).toString('utf8'));
+  }
   for (const s of streamsToClean) discard(s, { drain: false });
-  return Buffer.concat(chunks).toString('utf8');
+  return found ?? extractShareRedirectFromHtml(Buffer.concat(chunks).toString('utf8'));
 }
 
 const WEB_API_ANSWERS = [
@@ -192,17 +201,17 @@ export class InstagramProvider extends YtdlpProvider {
         const response = await context.open(current, {
           method: 'GET',
           followRedirects: false,
+          timeoutMs: SHARE_HOP_TIMEOUT_MS,
           headers: {
             'user-agent': userAgent,
           },
         });
         location = header(response.headers, 'location');
         if (!location && response.status === 200) {
-          const html = await readShareHtml(
+          location = await readShareRedirectFromHtmlStream(
             response.body,
             headerJoined(response.headers, 'content-encoding'),
           );
-          location = extractShareRedirectFromHtml(html);
         } else {
           discard(response.body);
         }

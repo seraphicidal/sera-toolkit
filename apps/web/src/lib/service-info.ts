@@ -46,7 +46,7 @@ function isNodeAvailability(value: unknown): boolean {
   );
 }
 
-export function isServiceInfo(value: unknown): value is ServiceInfo {
+function isServiceInfo(value: unknown): value is ServiceInfo {
   if (!isRecord(value)) return false;
   if (typeof value.name !== 'string' || typeof value.version !== 'string') return false;
   if (!Array.isArray(value.providers) || !value.providers.every(isProviderSummary)) return false;

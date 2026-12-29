@@ -131,7 +131,7 @@ export function computeClientKey(
     .slice(0, 22);
 }
 
-export function computeClientKeys(
+function computeClientKeys(
   address: string,
   secret: string | Buffer,
   now = Date.now(),
@@ -241,7 +241,7 @@ export function attachGeoToActivity(
   });
 }
 
-export function toTaskRequester(ip: string, geo?: GeoPlace): TaskRequester {
+function toTaskRequester(ip: string, geo?: GeoPlace): TaskRequester {
   return {
     ip: cleanClientIp(ip) || 'unknown',
     ...(geo ? { place: geo.place } : {}),
@@ -255,6 +255,9 @@ export function requesterSnapshotFor(engine: SeraEngine, request: FastifyRequest
   return toTaskRequester(ip, geo);
 }
 
+const EMPTY_CLIENT_KEYS: readonly [string, string] = ['', ''];
+const requestClientKeys = new WeakMap<FastifyRequest, readonly [string, string]>();
+
 export const clientKeyPlugin = fp(function clientKeyPlugin(
   app: FastifyInstance,
   options: { engine: SeraEngine },
@@ -265,7 +268,14 @@ export const clientKeyPlugin = fp(function clientKeyPlugin(
   const trustedEdge = config.trustedEdge;
 
   app.decorateRequest('clientKey', '');
-  app.decorateRequest('clientKeys', undefined as unknown as readonly [string, string]);
+  app.decorateRequest('clientKeys', {
+    getter(this: FastifyRequest) {
+      return requestClientKeys.get(this) ?? EMPTY_CLIENT_KEYS;
+    },
+    setter(this: FastifyRequest, value: readonly [string, string]) {
+      requestClientKeys.set(this, value);
+    },
+  });
   app.decorateRequest('clientIp', '');
   app.decorateRequest('clientGeoHint', undefined);
   app.decorateRequest('canary', false);

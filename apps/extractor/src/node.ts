@@ -40,7 +40,7 @@ interface RemoteTask {
   };
 }
 
-export const NODE_FEATURES: readonly NodeFeature[] = ['trim', 'subtitles', 'items'];
+const NODE_FEATURES: readonly NodeFeature[] = ['trim', 'subtitles', 'items'];
 
 export function taskSelections(
   task: Pick<RemoteTask, 'planKeys' | 'items'>,
@@ -146,7 +146,7 @@ export function taskTrim(task: Pick<RemoteTask, 'trim'>): RemoteTask['trim'] {
   return { start: trim.start, ...(trim.end !== undefined ? { end: trim.end } : {}) };
 }
 
-export interface NodeOptions {
+interface NodeOptions {
   readonly apiUrl: string;
   readonly token: string;
   readonly nodeId: string;
@@ -157,7 +157,8 @@ export interface NodeOptions {
   readonly concurrency?: number;
 }
 
-const IDLE_BACKOFF_MS = 2_000;
+const SHORT_IDLE_BASE_MS = 250;
+const SHORT_IDLE_MAX_MS = 2_000;
 const ERROR_BACKOFF_MS = 5_000;
 const MAX_BACKOFF_MS = 60_000;
 const PROGRESS_INTERVAL_MS = 1_000;
@@ -258,6 +259,7 @@ export class ExtractionNode {
   private readonly inFlight = new Set<Promise<void>>();
   private activeResolves = 0;
   private activeJobs = 0;
+  private shortIdleBackoffMs = SHORT_IDLE_BASE_MS;
 
   constructor(
     options: NodeOptions,
@@ -378,7 +380,12 @@ export class ExtractionNode {
         DISCONNECT_TIMEOUT_MS,
       );
       await response.body?.cancel().catch(() => undefined);
-    } catch {}
+    } catch (error) {
+      this.logger.debug(
+        { err: error instanceof Error ? error.message : String(error) },
+        'extraction node disconnect notification failed',
+      );
+    }
   }
 
   private currentAcceptKinds(): ('resolve' | 'job')[] {
@@ -412,8 +419,14 @@ export class ExtractionNode {
       );
       if (response.status === 204) {
         await response.body?.cancel().catch(() => undefined);
-        if (!this.stopping && Date.now() - startedAt < 5_000) {
-          await abortableSleep(IDLE_BACKOFF_MS, this.stopController.signal);
+        const elapsedMs = Date.now() - startedAt;
+        if (elapsedMs < 5_000) {
+          if (!this.stopping) {
+            await abortableSleep(this.shortIdleBackoffMs, this.stopController.signal);
+            this.shortIdleBackoffMs = Math.min(this.shortIdleBackoffMs * 2, SHORT_IDLE_MAX_MS);
+          }
+        } else {
+          this.shortIdleBackoffMs = SHORT_IDLE_BASE_MS;
         }
         return undefined;
       }
@@ -425,6 +438,7 @@ export class ExtractionNode {
         await response.body?.cancel().catch(() => undefined);
         throw new Error(`claim returned ${response.status}`);
       }
+      this.shortIdleBackoffMs = SHORT_IDLE_BASE_MS;
       return (await response.json()) as RemoteTask;
     } finally {
       if (this.claimAbort === controller) this.claimAbort = undefined;

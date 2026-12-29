@@ -14,6 +14,9 @@ import { join, resolve, sep } from 'node:path';
 import type { Logger } from '../logging.js';
 import { seraError } from '../errors.js';
 import { assertSafeFilename } from '../util/filename.js';
+import { MIME_TYPES } from '../util/media-constants.js';
+
+export { MIME_TYPES };
 
 export interface JobManifest {
   readonly jobId: string;
@@ -357,38 +360,6 @@ export class Workspace {
     await rm(this.scratchDir, { recursive: true, force: true }).catch(() => undefined);
   }
 }
-
-export const MIME_TYPES: Readonly<Record<string, string>> = {
-  srt: 'application/x-subrip',
-  vtt: 'text/vtt',
-  mp4: 'video/mp4',
-  webm: 'video/webm',
-  mov: 'video/quicktime',
-  mkv: 'video/x-matroska',
-  mp3: 'audio/mpeg',
-  m4a: 'audio/mp4',
-  aac: 'audio/aac',
-  opus: 'audio/opus',
-  ogg: 'audio/ogg',
-  wav: 'audio/wav',
-  flac: 'audio/flac',
-  gif: 'image/gif',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  png: 'image/png',
-  webp: 'image/webp',
-  avif: 'image/avif',
-  pdf: 'application/pdf',
-  iso: 'application/x-iso9660-image',
-  tar: 'application/x-tar',
-  '7z': 'application/x-7z-compressed',
-  apk: 'application/vnd.android.package-archive',
-  dmg: 'application/x-apple-diskimage',
-  exe: 'application/x-msdownload',
-  epub: 'application/epub+zip',
-  zip: 'application/zip',
-  bin: 'application/octet-stream',
-};
 
 export function mimeTypeFor(filename: string): string {
   const extension = filename.split('.').pop()?.toLowerCase() ?? '';

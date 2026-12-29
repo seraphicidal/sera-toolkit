@@ -140,12 +140,21 @@ export class RedditProvider extends YtdlpProvider {
       }
     }
     const dispatcher: Dispatcher | undefined = proxyAgent ?? context.dispatcher;
-    const redditFetch: typeof fetch | undefined = dispatcher
-      ? (input, init) =>
-          undiciFetch(input as Parameters<typeof undiciFetch>[0], {
-            ...(init as Parameters<typeof undiciFetch>[1]),
+    const redditFetch = dispatcher
+      ? (
+          input: string,
+          init?: {
+            readonly method?: string;
+            readonly headers?: Record<string, string>;
+            readonly body?: string;
+            readonly redirect?: 'manual';
+            readonly signal?: AbortSignal;
+          },
+        ) =>
+          undiciFetch(input, {
+            ...(init ?? {}),
             dispatcher,
-          }) as unknown as Promise<Response>
+          })
       : undefined;
 
     const post = await fetchPost(postId, this.tokens, credentials, redditFetch, context.signal);

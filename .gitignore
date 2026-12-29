@@ -6,6 +6,9 @@
 .DS_Store
 /build
 /app/build
+packages/android-shared/.gradle
+packages/android-shared/.kotlin
+packages/android-shared/build
 /captures
 .externalNativeBuild
 .cxx

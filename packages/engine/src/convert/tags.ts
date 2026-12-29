@@ -1,10 +1,11 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { seraError } from '../errors.js';
+import { TAGGABLE_AUDIO_EXTENSIONS } from '../util/media-constants.js';
 import { run } from '../util/spawn.js';
 import { probe, type FfmpegOptions } from './ffmpeg.js';
 
-export const TAGGABLE_AUDIO = new Set(['mp3', 'm4a', 'opus']);
+export const TAGGABLE_AUDIO = TAGGABLE_AUDIO_EXTENSIONS;
 
 export interface AudioTags {
   readonly title?: string;
@@ -12,7 +13,7 @@ export interface AudioTags {
   readonly album?: string;
 }
 
-export interface TagAudioRequest extends FfmpegOptions {
+interface TagAudioRequest extends FfmpegOptions {
   readonly input: string;
   readonly output: string;
   readonly tags: AudioTags;
@@ -110,36 +111,55 @@ export async function squareCover(
   }
 }
 
-export async function tagAudio(request: TagAudioRequest): Promise<void> {
-  const extension = extname(request.output).slice(1).toLowerCase();
-  if (!TAGGABLE_AUDIO.has(extension)) {
-    throw seraError('CONVERSION_FAILED', { detail: `cannot tag .${extension}` });
-  }
-
+export async function prepareAudioMetadataFile(args: {
+  readonly extension: string;
+  readonly tags: AudioTags;
+  readonly coverPath?: string;
+  readonly scratchDir: string;
+  readonly options: FfmpegOptions;
+}): Promise<{ readonly metadataPath: string; readonly attachPicturePath?: string }> {
   const lines = [';FFMETADATA1'];
-  const { title, artist, album } = request.tags;
+  const { title, artist, album } = args.tags;
   if (title) lines.push(`title=${escapeMetadata(title)}`);
   if (artist) lines.push(`artist=${escapeMetadata(artist)}`);
   if (album) lines.push(`album=${escapeMetadata(album)}`);
 
-  const oggCover = extension === 'opus' && request.coverPath;
+  const oggCover = args.extension === 'opus' && args.coverPath;
   if (oggCover) {
-    const jpeg = await readFile(request.coverPath);
+    const jpeg = await readFile(args.coverPath);
     const dims = jpegDimensions(jpeg);
     let width = dims?.width;
     let height = dims?.height;
     if (width === undefined || height === undefined) {
-      const cover = await probe(request.coverPath, request);
+      const cover = await probe(args.coverPath, args.options);
       width = cover.video?.width ?? 0;
       height = cover.video?.height ?? 0;
     }
     lines.push(`METADATA_BLOCK_PICTURE=${escapeMetadata(pictureBlock(jpeg, width, height))}`);
   }
 
-  const metadataPath = join(request.scratchDir, 'tags.ffmeta');
+  const metadataPath = join(args.scratchDir, 'tags.ffmeta');
   await writeFile(metadataPath, `${lines.join('\n')}\n`, 'utf8');
+  return {
+    metadataPath,
+    ...(args.coverPath && !oggCover ? { attachPicturePath: args.coverPath } : {}),
+  };
+}
 
-  const picture = request.coverPath && !oggCover;
+export async function tagAudio(request: TagAudioRequest): Promise<void> {
+  const extension = extname(request.output).slice(1).toLowerCase();
+  if (!TAGGABLE_AUDIO.has(extension)) {
+    throw seraError('CONVERSION_FAILED', { detail: `cannot tag .${extension}` });
+  }
+
+  const { metadataPath, attachPicturePath } = await prepareAudioMetadataFile({
+    extension,
+    tags: request.tags,
+    ...(request.coverPath ? { coverPath: request.coverPath } : {}),
+    scratchDir: request.scratchDir,
+    options: request,
+  });
+
   const args = [
     '-hide_banner',
     '-nostdin',
@@ -150,15 +170,17 @@ export async function tagAudio(request: TagAudioRequest): Promise<void> {
     request.input,
     '-i',
     metadataPath,
-    ...(picture ? ['-i', request.coverPath] : []),
+    ...(attachPicturePath ? ['-i', attachPicturePath] : []),
     '-map',
     '0:a',
-    ...(picture ? ['-map', '2:v'] : []),
+    ...(attachPicturePath ? ['-map', '2:v'] : []),
     '-map_metadata',
     '1',
     '-c',
     'copy',
-    ...(picture ? ['-disposition:v', 'attached_pic', '-metadata:s:v', 'title=Cover'] : []),
+    ...(attachPicturePath
+      ? ['-disposition:v', 'attached_pic', '-metadata:s:v', 'title=Cover']
+      : []),
     ...(extension === 'mp3' ? ['-id3v2_version', '3'] : []),
     ...(extension === 'm4a' ? ['-movflags', '+faststart'] : []),
     request.output,

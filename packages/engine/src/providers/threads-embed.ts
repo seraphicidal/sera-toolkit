@@ -10,18 +10,18 @@ export const THREADS_EMBED_AGENT = 'SERA.toolkit (+https://github.com/seraphicid
 
 const MEDIA_HOSTS = ['cdninstagram.com', 'fbcdn.net'];
 
-export interface ThreadsPostRef {
+interface ThreadsPostRef {
   readonly code: string;
   readonly user?: string;
 }
 
-export interface ThreadsMedia {
+interface ThreadsMedia {
   readonly kind: 'video' | 'image';
   readonly url: string;
   readonly poster?: string;
 }
 
-export interface ThreadsEmbed {
+interface ThreadsEmbed {
   readonly media: readonly ThreadsMedia[];
   readonly text?: string;
 }

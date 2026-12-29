@@ -16,7 +16,7 @@ export type UsageEvent =
     }
   | { readonly source: string; readonly kind: 'bytes'; readonly bytes: number };
 
-export interface Outcomes {
+interface Outcomes {
   readonly ok: number;
   readonly failed: Readonly<Record<string, number>>;
 }

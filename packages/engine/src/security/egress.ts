@@ -13,6 +13,7 @@ import { connect, isIP, isIPv6, type Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { connect as tlsConnect } from 'node:tls';
 import { seraError } from '../errors.js';
+import { getCachedDnsAddresses, orderIpv4First, setCachedDnsAddresses } from './dns-cache.js';
 import { isIpLiteral, isPublicAddress } from './ip.js';
 
 export interface EgressGuardOptions {
@@ -52,6 +53,7 @@ const defaultResolve = (hostname: string): Promise<LookupAddress[]> =>
 
 export class EgressGuard {
   private readonly resolveName: (hostname: string) => Promise<readonly LookupAddress[]>;
+  private readonly usesDefaultResolver: boolean;
   private readonly isAllowedAddress: (address: string) => boolean;
   private readonly isBlockedHost: ((hostname: string) => boolean) | undefined;
   private readonly isBlockedUrl: ((url: string | URL) => boolean) | undefined;
@@ -66,6 +68,7 @@ export class EgressGuard {
   private readonly dnsCache = new Map<string, DnsCacheEntry>();
 
   constructor(options: EgressGuardOptions = {}) {
+    this.usesDefaultResolver = options.resolve === undefined;
     this.resolveName = options.resolve ?? defaultResolve;
     this.isAllowedAddress =
       options.isAllowedAddress ?? (options.allowPrivateAddresses ? () => true : isPublicAddress);
@@ -103,18 +106,29 @@ export class EgressGuard {
 
     const cacheKey = bare.toLowerCase().replace(/\.+$/, '');
     if (this.dnsCacheTtlMs > 0) {
-      const cached = this.dnsCache.get(cacheKey);
-      if (cached) {
+      if (this.usesDefaultResolver) {
+        const sharedCached = getCachedDnsAddresses(cacheKey);
         if (
-          cached.expiresAt > Date.now() &&
-          cached.addresses.length > 0 &&
-          cached.addresses.every((a) => this.isAllowedAddress(a.address))
+          sharedCached &&
+          sharedCached.length > 0 &&
+          sharedCached.every((a) => this.isAllowedAddress(a.address))
         ) {
-          this.dnsCache.delete(cacheKey);
-          this.dnsCache.set(cacheKey, cached);
-          return cached.addresses;
+          return sharedCached;
         }
-        this.dnsCache.delete(cacheKey);
+      } else {
+        const cached = this.dnsCache.get(cacheKey);
+        if (cached) {
+          if (
+            cached.expiresAt > Date.now() &&
+            cached.addresses.length > 0 &&
+            cached.addresses.every((a) => this.isAllowedAddress(a.address))
+          ) {
+            this.dnsCache.delete(cacheKey);
+            this.dnsCache.set(cacheKey, cached);
+            return cached.addresses;
+          }
+          this.dnsCache.delete(cacheKey);
+        }
       }
     }
 
@@ -140,14 +154,18 @@ export class EgressGuard {
 
     const ordered = orderIpv4First(addresses);
     if (this.dnsCacheTtlMs > 0) {
-      if (this.dnsCache.size >= DNS_CACHE_MAX_ENTRIES) {
-        const oldest = this.dnsCache.keys().next().value;
-        if (oldest !== undefined) this.dnsCache.delete(oldest);
+      if (this.usesDefaultResolver) {
+        setCachedDnsAddresses(cacheKey, ordered, this.dnsCacheTtlMs);
+      } else {
+        if (this.dnsCache.size >= DNS_CACHE_MAX_ENTRIES) {
+          const oldest = this.dnsCache.keys().next().value;
+          if (oldest !== undefined) this.dnsCache.delete(oldest);
+        }
+        this.dnsCache.set(cacheKey, {
+          addresses: ordered,
+          expiresAt: Date.now() + this.dnsCacheTtlMs,
+        });
       }
-      this.dnsCache.set(cacheKey, {
-        addresses: ordered,
-        expiresAt: Date.now() + this.dnsCacheTtlMs,
-      });
     }
     return ordered;
   }
@@ -588,16 +606,6 @@ function refuse(client: Duplex, status: number, reason: string): void {
 
 function unbracket(host: string): string {
   return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
-}
-
-function orderIpv4First(addresses: readonly LookupAddress[]): LookupAddress[] {
-  const ipv4: LookupAddress[] = [];
-  const other: LookupAddress[] = [];
-  for (const entry of addresses) {
-    if (entry.family === 4) ipv4.push(entry);
-    else other.push(entry);
-  }
-  return [...ipv4, ...other];
 }
 
 function enableNoDelay(stream: Duplex): void {

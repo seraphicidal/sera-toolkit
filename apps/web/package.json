@@ -1,16 +1,16 @@
 {
   "name": "@sera/web",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "next build",
+    "build": "next build && node -e \"const fs=require('node:fs'),f='next-env.d.ts';if(fs.existsSync(f)){const lf=String.fromCharCode(10),cr=String.fromCharCode(13),lines=fs.readFileSync(f,'utf8').split(lf).map((l)=>l.endsWith(cr)?l.slice(0,-1):l).filter((l)=>{const t=l.trim();return t!==''&&(!t.startsWith('//')||t.startsWith('///'))});fs.writeFileSync(f,lines.join(lf)+lf)}\"",
     "clean": "node -e \"require('node:fs').rmSync('.next',{recursive:true,force:true})\"",
     "dev": "next dev --port 3200",
     "start": "next start --port 3200"
   },
   "dependencies": {
-    "@sera/contracts": "^2.0.1",
+    "@sera/contracts": "^2.0.2",
     "next": "16.4.5",
     "react": "19.3.0",
     "react-dom": "19.3.0"

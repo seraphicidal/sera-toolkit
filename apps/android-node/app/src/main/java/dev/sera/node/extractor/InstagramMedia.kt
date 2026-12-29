@@ -9,6 +9,7 @@ import dev.sera.node.model.ResolvedPlan
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 const val INSTAGRAM_APP_ID = "936619743392459"
@@ -160,8 +161,8 @@ private fun slideFrom(node: InstagramNode, position: Int): InstagramSlide? {
     val alt = nonEmpty(node.accessibility_caption)
     val sourceId = nonEmpty(node.id) ?: position.toString()
 
-    if (node.media_type == 2 && !video?.url.isNullOrBlank()) {
-        val videoUrl = video!!.url!!.trim()
+    val videoUrl = video?.url?.trim()?.takeIf { it.isNotEmpty() }
+    if (node.media_type == 2 && videoUrl != null) {
         return InstagramSlide(
             entry = ImportedEntry(
                 s = sourceId,
@@ -313,13 +314,13 @@ fun coverItemFrom(
 }
 
 fun buildInstagramOembedEndpoint(url: HttpUrl): HttpUrl =
-    "https://www.instagram.com/api/v1/oembed/".toHttpUrlOrNull()!!
+    "https://www.instagram.com/api/v1/oembed/".toHttpUrl()
         .newBuilder()
         .addQueryParameter("url", url.toString())
         .build()
 
 fun buildInstagramEmbedEndpoint(shortcode: String): HttpUrl =
-    "https://www.instagram.com/p/".toHttpUrlOrNull()!!
+    "https://www.instagram.com/p/".toHttpUrl()
         .newBuilder()
         .addPathSegment(shortcode)
         .addPathSegment("embed")

@@ -1,5 +1,4 @@
 import { lookup as dnsLookup, type LookupAddress } from 'node:dns';
-import { lookup as dnsLookupPromise } from 'node:dns/promises';
 
 const DEFAULT_DNS_CACHE_TTL_MS = 30_000;
 const DNS_CACHE_MAX_ENTRIES = 512;
@@ -51,16 +50,6 @@ export function setCachedDnsAddresses(
   return ordered;
 }
 
-export async function resolveCachedDns(
-  hostname: string,
-  ttlMs = DEFAULT_DNS_CACHE_TTL_MS,
-): Promise<readonly LookupAddress[]> {
-  const cached = getCachedDnsAddresses(hostname);
-  if (cached) return cached;
-  const raw = await dnsLookupPromise(hostname, { all: true, verbatim: true });
-  return setCachedDnsAddresses(hostname, raw, ttlMs);
-}
-
 export function lookupCachedDnsCallback(
   hostname: string,
   options: { family?: number | undefined; all?: boolean | undefined; hints?: number | undefined },
@@ -89,8 +78,4 @@ export function lookupCachedDnsCallback(
         : setCachedDnsAddresses(hostname, addresses, ttlMs);
     callback(null, ordered);
   });
-}
-
-export function clearSharedDnsCache(): void {
-  sharedDnsCache.clear();
 }

@@ -1,7 +1,23 @@
 import { seraError } from '../errors.js';
 import type { Logger } from '../logging.js';
-import { readBoundedJson } from '../security/http.js';
+import { readBoundedJson, type BoundedJsonResponse } from '../security/http.js';
 import { InFlightCoalescer } from '../util/coalesce.js';
+
+interface RedditResponseLike extends BoundedJsonResponse {
+  readonly status: number;
+  readonly ok: boolean;
+}
+
+type RedditFetchImpl = (
+  input: string,
+  init?: {
+    readonly method?: string;
+    readonly headers?: Record<string, string>;
+    readonly body?: string;
+    readonly redirect?: 'manual';
+    readonly signal?: AbortSignal;
+  },
+) => Promise<RedditResponseLike>;
 
 const TOKEN_ENDPOINT = 'https://www.reddit.com/api/v1/access_token';
 const MAX_REDDIT_JSON_BYTES = 8 * 1024 * 1024;
@@ -27,10 +43,10 @@ export class RedditTokenSource {
     private readonly credentials: RedditCredentials,
     private readonly logger: Logger,
     private readonly now: () => number = Date.now,
-    private readonly fetchImpl: typeof fetch = fetch,
+    private readonly fetchImpl: RedditFetchImpl = fetch,
   ) {}
 
-  async token(signal?: AbortSignal, fetchOverride?: typeof fetch): Promise<string> {
+  async token(signal?: AbortSignal, fetchOverride?: RedditFetchImpl): Promise<string> {
     const cached = this.cached;
     if (cached && cached.expiresAt - RENEW_MARGIN_MS > this.now()) return cached.value;
     try {
@@ -49,14 +65,14 @@ export class RedditTokenSource {
     this.cached = undefined;
   }
 
-  private async request(signal?: AbortSignal, fetchOverride?: typeof fetch): Promise<string> {
+  private async request(signal?: AbortSignal, fetchOverride?: RedditFetchImpl): Promise<string> {
     const basic = Buffer.from(
       `${this.credentials.clientId}:${this.credentials.clientSecret}`,
     ).toString('base64');
 
     const timeoutSignal = AbortSignal.timeout(15_000);
     const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
-    let response: Response;
+    let response: RedditResponseLike;
     try {
       const doFetch = fetchOverride ?? this.fetchImpl;
       response = await doFetch(TOKEN_ENDPOINT, {
@@ -174,10 +190,10 @@ export async function fetchPost(
   postId: string,
   tokens: RedditTokenSource,
   credentials: RedditCredentials,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: RedditFetchImpl = fetch,
   signal?: AbortSignal,
 ): Promise<RedditPost> {
-  const call = async (token: string): Promise<Response> => {
+  const call = async (token: string): Promise<RedditResponseLike> => {
     const timeoutSignal = AbortSignal.timeout(15_000);
     const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
     try {

@@ -65,11 +65,11 @@ android {
         versionCode = buildConfigOption(
             listOf("SERA_VERSION_CODE", "SERA_ANDROID_VERSION_CODE"),
             listOf("SERA_ANDROID_VERSION_CODE", "SERA_VERSION_CODE"),
-        )?.toIntOrNull() ?: 2
+        )?.toIntOrNull() ?: 3
         versionName = buildConfigOption(
             listOf("SERA_VERSION_NAME", "SERA_ANDROID_VERSION_NAME"),
             listOf("SERA_ANDROID_VERSION_NAME", "SERA_VERSION_NAME"),
-        ) ?: "2.0.2"
+        ) ?: "2.0.3"
 
         buildConfigField("String", "DEFAULT_SERVER_URL", escapeBuildConfigString(defaultServerUrl))
 
@@ -139,6 +139,7 @@ tasks.matching {
 }
 
 dependencies {
+    implementation(project(":shared"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)

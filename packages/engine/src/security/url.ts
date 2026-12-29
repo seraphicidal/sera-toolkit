@@ -1,5 +1,8 @@
 import { seraError } from '../errors.js';
+import { MEDIA_EXTENSIONS } from '../util/media-constants.js';
 import { isIpLiteral, isPublicAddress } from './ip.js';
+
+export { MEDIA_EXTENSIONS };
 
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
 
@@ -60,13 +63,13 @@ const KNOWN_SOCIAL_DOMAINS = [
 
 const PRESERVE_PARAMS = new Set(['v', 'list', 'index', 'id', 'p', 'story_fbid', 'set']);
 
-export interface ParsedUrl {
+interface ParsedUrl {
   readonly url: URL;
   readonly host: string;
   readonly rawHost: string;
 }
 
-export interface ParseUrlOptions {
+interface ParseUrlOptions {
   readonly allowPrivateAddresses?: boolean;
 }
 
@@ -181,49 +184,13 @@ export function hostMatchesAny(host: string, domains: Iterable<string>): boolean
   return false;
 }
 
-export const MEDIA_EXTENSIONS = new Set([
-  'mp4',
-  'm4v',
-  'mov',
-  'webm',
-  'mkv',
-  'avi',
-  'flv',
-  'ts',
-  'm3u8',
-  'mpd',
-  'mp3',
-  'm4a',
-  'aac',
-  'opus',
-  'ogg',
-  'oga',
-  'wav',
-  'flac',
-  'wma',
-  'jpg',
-  'jpeg',
-  'png',
-  'gif',
-  'webp',
-  'avif',
-  'bmp',
-  'tif',
-  'tiff',
-  'heic',
-  'pdf',
-  'iso',
-  'zip',
-  'tar',
-  '7z',
-  'epub',
-]);
-
 export function urlExtension(url: URL): string | undefined {
   let pathname = url.pathname;
   try {
     pathname = decodeURIComponent(pathname);
-  } catch {}
+  } catch {
+    pathname = url.pathname;
+  }
   const match = /\.([a-z0-9]{1,5})$/i.exec(pathname);
   return match?.[1]?.toLowerCase();
 }

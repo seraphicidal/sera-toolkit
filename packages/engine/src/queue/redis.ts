@@ -13,8 +13,8 @@ import {
 } from './types.js';
 
 export const QUEUE_NAME = 'sera-jobs';
-export const WORKER_LOCK_DURATION_MS = 120_000;
-export const WORKER_STALLED_INTERVAL_MS = 60_000;
+const WORKER_LOCK_DURATION_MS = 120_000;
+const WORKER_STALLED_INTERVAL_MS = 60_000;
 
 const WORKER_CLOSE_TIMEOUT_MS = 7_500;
 const RESUBSCRIBE_RETRY_MS = 1_000;

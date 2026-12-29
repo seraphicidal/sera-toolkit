@@ -11,7 +11,7 @@ function hmac(secret: Buffer, data: string): Buffer {
   return createHmac('sha256', secret).update(data).digest();
 }
 
-export interface SignedPayload {
+interface SignedPayload {
   readonly e: number;
 }
 

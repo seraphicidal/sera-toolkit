@@ -2,7 +2,7 @@ import { pino } from 'pino';
 
 export type Logger = ReturnType<typeof pino>;
 
-export interface LoggerOptions {
+interface LoggerOptions {
   readonly level: string;
   readonly pretty?: boolean;
   readonly name?: string;

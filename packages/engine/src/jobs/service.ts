@@ -154,7 +154,12 @@ export class JobService {
                 rawInfoUrl = cached.rawInfoUrl;
               }
             }
-          } catch {}
+          } catch {
+            resolvedMedia = undefined;
+            rawInfoJson = undefined;
+            rawInfoUrl = undefined;
+            resolvedAt = undefined;
+          }
         }
       }
 

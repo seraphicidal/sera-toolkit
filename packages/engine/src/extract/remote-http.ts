@@ -159,7 +159,7 @@ export class RemoteOverHttp implements RemoteExtraction {
       },
     });
     if (dispatchId) {
-      await this.acknowledgeDispatch(dispatchId);
+      void this.acknowledgeDispatch(dispatchId).catch(() => undefined);
     }
     if (!outcome.media) {
       throw seraError('PROVIDER_UNAVAILABLE', { detail: 'remote: node returned no media' });

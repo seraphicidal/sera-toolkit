@@ -137,24 +137,28 @@ export function registerJobRoutes(app: FastifyInstance, engine: SeraEngine): voi
             error instanceof ZodError ? 'VALIDATION_ERROR' : SeraError.from(error).code;
           const errMessage =
             error instanceof ZodError ? formatZodError(error) : SeraError.from(error).message;
-          await engine.activity.record({
-            id: failureId,
-            kind: 'job',
-            status: 'failed',
-            provider: source.provider,
-            ...(source.targetHost ? { targetHost: source.targetHost } : {}),
-            ...(source.url ? { url: source.url } : {}),
-            ip: requester.ip,
-            ...(requester.place ? { place: requester.place } : {}),
-            ...(requester.countryCode ? { countryCode: requester.countryCode } : {}),
-            handledBy: 'server',
-            errorCode: errCode,
-            errorMessage: errMessage,
-            durationMs: now - startedAt,
-            createdAt: startedAt,
-            updatedAt: now,
+          const recordPromise = engine.activity
+            .record({
+              id: failureId,
+              kind: 'job',
+              status: 'failed',
+              provider: source.provider,
+              ...(source.targetHost ? { targetHost: source.targetHost } : {}),
+              ...(source.url ? { url: source.url } : {}),
+              ip: requester.ip,
+              ...(requester.place ? { place: requester.place } : {}),
+              ...(requester.countryCode ? { countryCode: requester.countryCode } : {}),
+              handledBy: 'server',
+              errorCode: errCode,
+              errorMessage: errMessage,
+              durationMs: now - startedAt,
+              createdAt: startedAt,
+              updatedAt: now,
+            })
+            .catch(() => undefined);
+          void recordPromise.then(() => {
+            attachGeoToActivity(engine, request, failureId);
           });
-          attachGeoToActivity(engine, request, failureId);
         }
         throw error;
       }

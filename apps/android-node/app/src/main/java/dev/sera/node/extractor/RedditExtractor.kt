@@ -13,6 +13,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -20,12 +21,14 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 
 const val REDDIT_EMBED_AGENT = "SERA.toolkit (+https://github.com/seraphicidal/sera-toolkit)"
 const val REDDIT_MANIFEST_EXTRACTORS = "generic"
+private const val REDDIT_OEMBED_TIMEOUT_MS = 1_500L
 
 private val REDDIT_COMMENTS_ID_REGEX = Regex("""/comments/([a-z0-9]+)""", RegexOption.IGNORE_CASE)
 private val REDDIT_SHORT_ID_REGEX = Regex("""^/([a-z0-9]+)""", RegexOption.IGNORE_CASE)
@@ -291,7 +294,7 @@ class RedditExtractor(
                 }
             }
             val basic = Base64.getEncoder().encodeToString("$clientId:$clientSecret".toByteArray(Charsets.UTF_8))
-            val endpoint = "https://www.reddit.com/api/v1/access_token".toHttpUrlOrNull()!!
+            val endpoint = "https://www.reddit.com/api/v1/access_token".toHttpUrl()
             val response = httpFetcher.postForm(
                 url = endpoint,
                 formBody = "grant_type=client_credentials",
@@ -340,7 +343,7 @@ class RedditExtractor(
         userAgent: String,
         context: ExtractionExecutionContext,
     ): RedditPost {
-        val endpoint = "https://oauth.reddit.com/comments/$postId?raw_json=1&limit=1".toHttpUrlOrNull()!!
+        val endpoint = "https://oauth.reddit.com/comments/$postId?raw_json=1&limit=1".toHttpUrl()
         suspend fun callWithToken(token: String): HttpTextResponse =
             httpFetcher.fetchNoFollow(
                 url = endpoint,
@@ -770,7 +773,7 @@ suspend fun readRedditViaEmbed(
         null
     }
     val embedUrl = if (shortId != null) {
-        "https://embed.reddit.com/comments/$shortId".toHttpUrlOrNull()!!
+        "https://embed.reddit.com/comments/$shortId".toHttpUrl()
     } else {
         url.newBuilder()
             .host("embed.reddit.com")
@@ -782,10 +785,11 @@ suspend fun readRedditViaEmbed(
     } else {
         url.toString()
     }
-    val oembedUrl = "https://www.reddit.com/oembed".toHttpUrlOrNull()!!
+    val oembedUrl = "https://www.reddit.com/oembed".toHttpUrl()
         .newBuilder()
         .addQueryParameter("url", oembedTarget)
         .build()
+    val oembedTimeoutMs = minOf(context.resolveTimeoutMs, REDDIT_OEMBED_TIMEOUT_MS)
 
     val (htmlResponse, oembed) = coroutineScope {
         val htmlDeferred = async {
@@ -799,17 +803,19 @@ suspend fun readRedditViaEmbed(
             )
         }
         val oembedDeferred = async {
-            runCatchingCancellable {
-                val resp = httpFetcher.fetchText(
-                    url = oembedUrl,
-                    maxBytes = 256L * 1024L,
-                    allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
-                    timeoutMs = context.resolveTimeoutMs,
-                    userAgent = REDDIT_EMBED_AGENT,
-                    isCancelled = context.isCancelled,
-                )
-                SeraJson.decodeFromString(RedditOembed.serializer(), resp.body)
-            }.getOrNull()
+            withTimeoutOrNull(oembedTimeoutMs) {
+                runCatchingCancellable {
+                    val resp = httpFetcher.fetchText(
+                        url = oembedUrl,
+                        maxBytes = 256L * 1024L,
+                        allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
+                        timeoutMs = oembedTimeoutMs,
+                        userAgent = REDDIT_EMBED_AGENT,
+                        isCancelled = context.isCancelled,
+                    )
+                    SeraJson.decodeFromString(RedditOembed.serializer(), resp.body)
+                }.getOrNull()
+            }
         }
         htmlDeferred.await() to oembedDeferred.await()
     }

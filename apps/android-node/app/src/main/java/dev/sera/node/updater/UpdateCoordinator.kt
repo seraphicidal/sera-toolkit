@@ -2,6 +2,7 @@ package dev.sera.node.updater
 
 import android.content.Context
 import android.content.Intent
+import androidx.compose.runtime.Immutable
 import dev.sera.node.BuildConfig
 import dev.sera.node.data.NodeLogStore
 import dev.sera.node.data.NodePreferences
@@ -30,6 +31,7 @@ private data class ResolvedUpdateManifest(
     val hasYtdlpUpdate: Boolean,
 )
 
+@Immutable
 data class UpdateState(
     val isChecking: Boolean = false,
     val lastCheckAt: Long = 0L,

@@ -112,8 +112,6 @@ class UrlAndInstagramParserTest {
         assertNull(shortcodeFrom("https://www.instagram.com/share/BAaBcDeFgH/".toHttpUrl()))
         assertTrue(isInstagramSharePath("https://www.instagram.com/share/p/BAaBcDeFgH/".toHttpUrl()))
         assertFalse(isInstagramSharePath("https://www.instagram.com/p/DcOX3hWFiey/".toHttpUrl()))
-        assertTrue(isInstagramReelPath("https://www.instagram.com/reel/DcOX3hWFiey/".toHttpUrl()))
-        assertFalse(isInstagramReelPath("https://www.instagram.com/p/DcOX3hWFiey/".toHttpUrl()))
         assertEquals(
             "3967213292204992434",
             instagramStoryMediaId("https://www.instagram.com/stories/nasa/3967213292204992434/".toHttpUrl()),

@@ -41,7 +41,9 @@ export function sanitizeFetchHeaders(
           const parsed = new URL(valid);
           parsed.hash = '';
           referer = parsed.toString();
-        } catch {}
+        } catch {
+          referer = undefined;
+        }
       }
     }
   }
@@ -57,7 +59,9 @@ export function sanitizeFetchHeaders(
           if (parsed.origin && parsed.origin !== 'null') {
             origin = parsed.origin;
           }
-        } catch {}
+        } catch {
+          origin = undefined;
+        }
       }
     }
   }
@@ -118,6 +122,7 @@ export interface ProviderContext {
   readonly logger: Logger;
   readonly signal?: AbortSignal;
   readonly allowDegraded?: boolean;
+  readonly hasResidentialFallback?: boolean;
   readonly referer?: string;
   readonly resetRawInfo?: () => void;
   readonly probe: (
@@ -199,6 +204,7 @@ export interface DownloadPlan {
   readonly container: ContainerFormat;
   readonly label: string;
   readonly detail?: string;
+  readonly directUrl?: string;
   readonly width?: number;
   readonly height?: number;
   readonly fps?: number;
@@ -246,6 +252,7 @@ export interface ResolvedMedia {
   readonly items: readonly ResolvedItem[];
   readonly metadata?: Readonly<Record<string, string | number | boolean>>;
   readonly remoteBackend?: string;
+  readonly preferredNodeId?: string;
 }
 
 export function planKey(plan: DownloadPlan): string {

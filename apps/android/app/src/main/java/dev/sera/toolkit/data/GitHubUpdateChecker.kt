@@ -1,6 +1,7 @@
 package dev.sera.toolkit.data
 
 import android.os.Build
+import dev.sera.shared.SharedUpdateVersionComparator
 import dev.sera.toolkit.model.SeraJson
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -14,7 +15,6 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
-import java.math.BigInteger
 
 @Serializable
 data class GitHubReleaseAssetDto(
@@ -182,7 +182,8 @@ class GitHubUpdateChecker(
                 val body = readBoundedUtf8Body(res.body)
                 val releases = try {
                     SeraJson.decodeFromString<List<GitHubReleaseDto>>(body)
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
                     return@withCallCancellation FetchOutcome.Error(
                         UpdateCheckResult.Error("Unexpected response from GitHub Releases."),
                     )
@@ -341,54 +342,7 @@ class GitHubUpdateChecker(
             return compareReleaseVersions(candidateName, candidateCode, currentName, currentCode) > 0
         }
 
-        fun compareVersions(a: String, b: String): Int {
-            val aClean = a.substringBefore('+')
-            val bClean = b.substringBefore('+')
-            val aCore = aClean.substringBefore('-')
-            val bCore = bClean.substringBefore('-')
-            val aParts = aCore.split('.').map { it.toIntOrNull() ?: 0 }
-            val bParts = bCore.split('.').map { it.toIntOrNull() ?: 0 }
-            val maxLen = maxOf(aParts.size, bParts.size)
-            for (i in 0 until maxLen) {
-                val diff = (aParts.getOrElse(i) { 0 }).compareTo(bParts.getOrElse(i) { 0 })
-                if (diff != 0) return diff
-            }
-            val aDash = aClean.indexOf('-')
-            val bDash = bClean.indexOf('-')
-            val aPre = if (aDash >= 0) aClean.substring(aDash + 1).takeIf { it.isNotEmpty() } else null
-            val bPre = if (bDash >= 0) bClean.substring(bDash + 1).takeIf { it.isNotEmpty() } else null
-            return when {
-                aPre == null && bPre == null -> 0
-                aPre != null && bPre == null -> -1
-                aPre == null && bPre != null -> 1
-                else -> comparePrerelease(aPre!!, bPre!!)
-            }
-        }
-
-        private fun comparePrerelease(a: String, b: String): Int {
-            val aParts = a.split('.')
-            val bParts = b.split('.')
-            val minLen = minOf(aParts.size, bParts.size)
-            for (i in 0 until minLen) {
-                val ai = aParts[i]
-                val bi = bParts[i]
-                if (ai == bi) continue
-                val aNum = parseUnsignedInt(ai)
-                val bNum = parseUnsignedInt(bi)
-                val diff = when {
-                    aNum != null && bNum != null -> aNum.compareTo(bNum)
-                    aNum != null && bNum == null -> -1
-                    aNum == null && bNum != null -> 1
-                    else -> ai.compareTo(bi)
-                }
-                if (diff != 0) return diff
-            }
-            return aParts.size.compareTo(bParts.size)
-        }
-
-        private fun parseUnsignedInt(token: String): BigInteger? {
-            if (token.isEmpty() || !token.all { it in '0'..'9' }) return null
-            return token.toBigIntegerOrNull()
-        }
+        fun compareVersions(a: String, b: String): Int =
+            SharedUpdateVersionComparator.compareSemver(a, b)
     }
 }

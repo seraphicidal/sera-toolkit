@@ -85,6 +85,10 @@ class WorkerLiveProgressAndThrottleTest {
         val pipeline = DownloadPipeline(
             apiClient = client,
             fileSaver = DeviceFileSaver { _, _, filename, mimeType, _, onProgress ->
+                val deadlineNs = System.nanoTime() + 2_000_000_000L
+                while (storeWrites.get() < 2 && System.nanoTime() < deadlineNs) {
+                    kotlinx.coroutines.delay(5L)
+                }
                 writesBeforeTransfer.set(storeWrites.get())
                 for (pct in 1..50) {
                     clock.addAndGet(50L)

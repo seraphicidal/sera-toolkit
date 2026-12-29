@@ -11,12 +11,16 @@ export interface ZipEntry {
   readonly name: string;
 }
 
-export interface CreateZipRequest {
+interface CreateZipRequest {
   readonly entries: readonly ZipEntry[];
   readonly destination: string;
   readonly maxOutputBytes?: number;
   readonly onProgress?: (percent: number, currentFile: number, totalFiles: number) => void;
   readonly signal?: AbortSignal;
+}
+
+function isDestroyableStream(stream: object): stream is { destroy: () => void } {
+  return 'destroy' in stream && typeof stream.destroy === 'function';
 }
 
 const PROGRESS_INTERVAL_MS = 150;
@@ -170,9 +174,8 @@ export async function createZip(request: CreateZipRequest): Promise<{ sizeBytes:
   } catch (error) {
     zip.outputStream.unpipe(meter);
     meter.unpipe(output);
-    const stream = zip.outputStream as unknown as { destroy?: () => void };
-    if (typeof stream.destroy === 'function') {
-      stream.destroy();
+    if (isDestroyableStream(zip.outputStream)) {
+      zip.outputStream.destroy();
     }
     meter.destroy();
     output.destroy();

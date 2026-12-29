@@ -37,7 +37,7 @@ export function nextPollDelayMs(
   );
 }
 
-export interface UseJobResult {
+interface UseJobResult {
   readonly job: Job | undefined;
   readonly following: boolean;
   readonly reconnecting: boolean;

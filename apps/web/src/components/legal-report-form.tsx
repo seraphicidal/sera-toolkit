@@ -7,7 +7,7 @@ import { AlertIcon, CheckIcon, SpinnerIcon } from '@/components/icons';
 import { ApiError, submitLegalReport } from '@/lib/api';
 import { cleanEmail } from '@/lib/contact';
 
-export interface LegalReportFormProps {
+interface LegalReportFormProps {
   authoritiesEmail?: string | undefined;
   legalEmail?: string | undefined;
 }

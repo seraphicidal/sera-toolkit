@@ -8,6 +8,7 @@ on:
       - 'android-node-v*'
     paths:
       - 'apps/android-node/**'
+      - 'packages/android-shared/**'
   workflow_dispatch:
     inputs:
       version_code:

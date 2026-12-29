@@ -254,6 +254,9 @@ class SeraToolsManager internal constructor(
     @Volatile
     private var cachedJsRuntimePath: String? = null
 
+    @Volatile
+    internal var onYtdlpSwappedListener: (() -> Unit)? = null
+
     val nativeLibDir: File
         get() = File(appContext.applicationInfo.nativeLibraryDir)
 
@@ -284,11 +287,22 @@ class SeraToolsManager internal constructor(
     val ffmpegLibDir: File
         get() = File(youtubedlBaseDir, "packages/ffmpeg/usr/lib")
 
+    val pythonHomeDir: File
+        get() = File(youtubedlBaseDir, "packages/python/usr")
+
     val pythonLibDir: File
         get() = File(youtubedlBaseDir, "packages/python/usr/lib")
 
     val sslCertFile: File
         get() = File(youtubedlBaseDir, "packages/python/usr/etc/tls/cert.pem")
+
+    fun quickjsPath(): String? {
+        if (cachedJsRuntimeChecked) return cachedJsRuntimePath
+        val resolved = libQjsFile.takeIf { it.isFile }?.absolutePath
+        cachedJsRuntimePath = resolved
+        cachedJsRuntimeChecked = true
+        return resolved
+    }
 
     fun buildNativeProcessEnv(): Map<String, String> {
         val ldParts = listOf(ffmpegLibDir, pythonLibDir, nativeLibDir)
@@ -302,6 +316,15 @@ class SeraToolsManager internal constructor(
         if (sslCertFile.isFile) {
             env["SSL_CERT_FILE"] = sslCertFile.absolutePath
         }
+        return env
+    }
+
+    fun buildPythonProcessEnv(): Map<String, String> {
+        val env = LinkedHashMap(buildNativeProcessEnv())
+        if (pythonHomeDir.isDirectory) {
+            env["PYTHONHOME"] = pythonHomeDir.absolutePath
+        }
+        env["HOME"] = appContext.noBackupFilesDir.absolutePath
         return env
     }
 
@@ -537,6 +560,7 @@ class SeraToolsManager internal constructor(
 
     private fun invalidateYtdlpCache() {
         ytdlpVersionCache.invalidate()
+        onYtdlpSwappedListener?.invoke()
     }
 
     private suspend fun readYtdlpVersion(): String? {

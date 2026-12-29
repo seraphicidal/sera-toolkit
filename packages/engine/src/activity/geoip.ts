@@ -202,7 +202,9 @@ export async function defaultGeoLookup(
   try {
     const primary = await lookupIpWhoIs(ip, signal);
     if (primary) return primary;
-  } catch {}
+  } catch {
+    if (signal.aborted) return undefined;
+  }
   if (signal.aborted) return undefined;
   try {
     return await lookupGeoJs(ip, signal);

@@ -1,14 +1,4 @@
-import {
-  copyFile,
-  mkdir,
-  open,
-  readdir,
-  rename,
-  rm,
-  stat,
-  unlink,
-  writeFile,
-} from 'node:fs/promises';
+import { mkdir, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join } from 'node:path';
 import type {
   JobProgress,
@@ -20,7 +10,7 @@ import type {
 } from '@sera/contracts/types';
 import { trimSuffix } from '@sera/contracts/types';
 import type { EngineConfig } from '../config.js';
-import { convert, probe, type ConversionSpec } from '../convert/ffmpeg.js';
+import { convert, probe, type AudioTaggingInput, type ConversionSpec } from '../convert/ffmpeg.js';
 import { squareCover, tagAudio, TAGGABLE_AUDIO } from '../convert/tags.js';
 import { trimMedia } from '../convert/trim.js';
 import { seraError, SeraError } from '../errors.js';
@@ -28,31 +18,14 @@ import { downloadDirect } from '../extract/direct-download.js';
 import { download as ytdlpDownload, downloadSubtitles } from '../extract/ytdlp.js';
 import { classifyFailure, isDefinitive } from '../extract/failure.js';
 import { logSafeUrl, type Logger } from '../logging.js';
-import {
-  importExpired,
-  importRefused,
-  isAllowedMediaUrl,
-  mediaFromImport,
-  type ImportedEntry,
-} from '../providers/instagram-media.js';
+import { importRefused, isAllowedMediaUrl, mediaFromImport } from '../providers/instagram-media.js';
 import type { DownloadPlan, ResolvedItem, ResolvedMedia } from '../providers/types.js';
 import { planKey } from '../providers/types.js';
-import {
-  contradicts,
-  isExecutableHeader,
-  sniffContainer,
-  sniffTextImposter,
-  SNIFF_BYTES,
-} from '../util/sniff.js';
+import { isExecutableHeader, sniffTextImposter } from '../util/sniff.js';
+import { PROBEABLE_MEDIA_EXTENSIONS } from '../util/media-constants.js';
 import { hostMatchesAny } from '../security/url.js';
 import type { MediaResolver } from '../resolver.js';
-import {
-  hasAlternativeNode,
-  nodeSupportsProvider,
-  requiredFeatures,
-  type RemoteExtraction,
-} from '../extract/remote.js';
-import type { NetworkClass } from '../extract/router.js';
+import { hasAlternativeNode, requiredFeatures, type RemoteExtraction } from '../extract/remote.js';
 import { mimeTypeFor, type Workspace, type WorkspaceManager } from '../storage/workspace.js';
 import {
   assertSafeFilename,
@@ -60,13 +33,49 @@ import {
   mediaFilename,
   sanitizeStem,
 } from '../util/filename.js';
+import { tryParallelHttpsDownload } from './parallel-https.js';
+import {
+  assertImportFresh,
+  assertSubtitlesOffered,
+  assertWithinLimits,
+  canUseRawInfoJson,
+  createByteBudget,
+  findSingleFile,
+  FORMAT_FALLBACK_ANSWERS,
+  genericFallbackSelector,
+  headOf,
+  isForbidden,
+  localExtractorArgs,
+  lowerQualityAlternatives,
+  matchSelection,
+  moveFile,
+  NON_FALLBACK_TRIM_CODES,
+  remoteNetworkClassFor,
+  renameToActualFormat,
+  sameHeightFallbackSelector,
+  SECTION_STALL_MS,
+  sectionIsUsable,
+  shouldUsePlaylistItem,
+  stepForPostprocessor,
+  subtitleName,
+  targetExtension,
+  watchGrowth,
+  type ImportedJob,
+  type JobSelection,
+  type JobSubtitles,
+  type SharedByteBudget,
+} from './runner-helpers.js';
 import { createZip } from './zip.js';
 
-export interface JobSelection {
-  readonly itemIndex: number;
-  readonly sourceId?: string;
-  readonly planKey: string;
-}
+export type { ImportedJob, JobSelection, JobSubtitles };
+export {
+  lowerQualityAlternatives,
+  matchSelection,
+  sameHeightFallbackSelector,
+  sectionIsUsable,
+  SeraError,
+  watchGrowth,
+};
 
 export interface JobSpec {
   readonly jobId: string;
@@ -85,20 +94,6 @@ export interface JobSpec {
   readonly requester?: TaskRequester;
 }
 
-export interface JobSubtitles {
-  readonly lang: string;
-  readonly auto: boolean;
-  readonly format: 'srt' | 'vtt' | 'embed';
-  readonly only: boolean;
-}
-
-export interface ImportedJob {
-  readonly entries: readonly ImportedEntry[];
-  readonly title: string;
-  readonly author?: string;
-  readonly expiresAt?: number;
-}
-
 export interface JobUpdate {
   readonly state: JobState;
   readonly step: string;
@@ -107,7 +102,7 @@ export interface JobUpdate {
 
 export type ReportFn = (update: JobUpdate) => void;
 
-export interface JobRunnerDependencies {
+interface JobRunnerDependencies {
   readonly config: EngineConfig;
   readonly logger: Logger;
   readonly resolver: MediaResolver;
@@ -116,6 +111,7 @@ export interface JobRunnerDependencies {
 }
 
 const DOWNLOAD_SHARE = 0.85;
+const TRUSTED_POSTPROCESSORS = new Set(['Merger', 'ExtractAudio', 'VideoRemuxer']);
 
 export class JobRunner {
   constructor(private readonly deps: JobRunnerDependencies) {}
@@ -176,478 +172,33 @@ export class JobRunner {
 
     const remoteBackend = resolved.remoteBackend;
     if (remoteBackend && this.deps.remote) {
-      report({ state: 'downloading', step: 'Downloading', progress: { percent: 0 } });
-      const needsInstagramSession =
-        remoteBackend === 'instagram-session' ||
-        (spec.provider === 'instagram' &&
-          (resolved.metadata?.source === 'web-api' ||
-            ((resolved.type === 'collection' ||
-              resolved.items.some((item) => item.kind === 'image')) &&
-              resolved.metadata?.source !== 'oembed' &&
-              resolved.metadata?.source !== 'embed')));
-      const networkClass = remoteNetworkClassFor(
+      await this.runRemoteJob({
+        spec,
+        resolved,
+        matched,
         remoteBackend,
-        spec.provider,
-        needsInstagramSession,
-        this.deps.remote,
-      );
-      let files: readonly { name: string; mimeType: string; path: string }[] = [];
-      const remoteTaskIds = new Set<string>();
-      const remoteDispatchIds = new Set<string>();
-      const jobItems = matched.map(({ item }) => ({
-        index: item.index,
-        ...(item.sourceId ? { sourceId: item.sourceId } : {}),
-      }));
-      const neededFeatures = requiredFeatures({
-        ...(needsInstagramSession ? { requires: ['instagram-session'] as const } : {}),
-        ...(spec.trim ? { trim: spec.trim } : {}),
-        ...(spec.subtitles ? { subtitles: spec.subtitles } : {}),
-        items: jobItems,
+        workspace,
+        report,
+        produced,
+        taken,
+        ...(signal ? { signal } : {}),
+        ...(options ? { options } : {}),
       });
-      const triedNodes: string[] = [];
-      try {
-        for (;;) {
-          let claimedBy: string | undefined;
-          try {
-            files = await this.deps.remote.dispatchJob(
-              {
-                kind: 'job',
-                url: spec.url,
-                providerId: spec.provider,
-                ...(networkClass ? { networkClass } : {}),
-                ...(needsInstagramSession ? { requires: ['instagram-session'] } : {}),
-                ...(triedNodes.length ? { avoid: [...triedNodes] } : {}),
-                planKeys: matched.map(({ plan }) => planKey(plan)),
-                items: jobItems,
-                ...(spec.filename ? { filename: spec.filename } : {}),
-                ...(spec.trim ? { trim: spec.trim } : {}),
-                ...(spec.subtitles ? { subtitles: spec.subtitles } : {}),
-                activityId: spec.jobId,
-                ...(spec.requester ? { requester: spec.requester } : {}),
-              },
-              {
-                onClaimed: (nodeId) => {
-                  claimedBy = nodeId;
-                  options?.onHandledBy?.(nodeId);
-                },
-                onTaskId: (taskId) => {
-                  remoteTaskIds.add(taskId);
-                },
-                onDispatchId: (dispatchId) => {
-                  remoteDispatchIds.add(dispatchId);
-                },
-                onProgress: (progress) =>
-                  report({
-                    state: 'downloading',
-                    step: progress.step,
-                    progress: {
-                      percent: Math.min(99, progress.percent),
-                      ...(progress.bytesDownloaded !== undefined
-                        ? { bytesDownloaded: Math.round(progress.bytesDownloaded) }
-                        : {}),
-                      ...(progress.bytesTotal !== undefined
-                        ? { bytesTotal: Math.round(progress.bytesTotal) }
-                        : {}),
-                      ...(progress.speedBytesPerSecond !== undefined
-                        ? { speedBytesPerSecond: progress.speedBytesPerSecond }
-                        : {}),
-                      ...(progress.etaSeconds !== undefined
-                        ? { etaSeconds: progress.etaSeconds }
-                        : {}),
-                    },
-                  }),
-                ...(signal ? { signal } : {}),
-              },
-            );
-            break;
-          } catch (error) {
-            const failure = classifyFailure(error);
-            const code = SeraError.from(error).code;
-            if (
-              !claimedBy ||
-              isDefinitive(failure) ||
-              code === 'TOO_LARGE' ||
-              code === 'TOO_LONG' ||
-              code === 'PROVIDER_AUTH_REQUIRED' ||
-              signal?.aborted
-            ) {
-              throw error;
-            }
-            triedNodes.push(claimedBy);
-            await this.deps.remote.refreshStatus?.().catch(() => undefined);
-            const hasAlternative = hasAlternativeNode(
-              this.deps.remote,
-              spec.provider,
-              spec.url,
-              networkClass,
-              triedNodes,
-              neededFeatures,
-            );
-            if (!hasAlternative) throw error;
-          }
-        }
-
-        if (!files.length) {
-          throw seraError('MEDIA_UNAVAILABLE', { detail: 'remote task produced no files' });
-        }
-        for (const file of files) {
-          const safeName = assertSafeFilename(basename(file.name));
-          const name = dedupeFilename(safeName, taken);
-          const destination = workspace.outputPath(name);
-          await moveFile(file.path, destination);
-          produced.push({ path: destination, name, probedValid: true });
-        }
-      } finally {
-        const uploads = new Set<string>();
-        for (const file of files) {
-          const directory = dirname(file.path);
-          if (basename(directory).startsWith('remote-')) {
-            uploads.add(directory);
-          }
-        }
-        for (const taskId of remoteTaskIds) {
-          uploads.add(join(config.dataDir, `remote-${taskId}`));
-        }
-        for (const directory of uploads) {
-          await rm(directory, { recursive: true, force: true }).catch(() => undefined);
-        }
-        for (const dispatchId of remoteDispatchIds) {
-          await this.deps.remote.acknowledgeDispatch?.(dispatchId).catch(() => undefined);
-        }
-      }
-
-      logger.info(
-        {
-          jobId: spec.jobId,
-          provider: spec.provider,
-          strategy: remoteBackend,
-          files: produced.length,
-        },
-        'job completed on a remote extraction backend',
-      );
     } else {
       options?.onHandledBy?.('server');
-      type ItemResult =
-        | {
-            readonly kind: 'subtitles';
-            readonly index: number;
-            readonly path: string;
-            readonly item: ResolvedItem;
-            readonly plan: DownloadPlan;
-          }
-        | {
-            readonly kind: 'media';
-            readonly index: number;
-            readonly finished: string;
-            readonly used: DownloadPlan;
-            readonly item: ResolvedItem;
-            readonly plan: DownloadPlan;
-            readonly subtitlePath?: string;
-            readonly probedValid?: boolean;
-          };
-
-      const results = new Array<ItemResult>(totalFiles);
-      const itemFractions = new Array<number>(totalFiles).fill(0);
-      let lastReportedPercent = 0;
-      const willPackageZip =
-        spec.packaging === 'zip' ||
-        (spec.packaging === 'auto' &&
-          (totalFiles > 1 ||
-            Boolean(spec.subtitles && !spec.subtitles.only && spec.subtitles.format !== 'embed')));
-      const itemProgressCap = willPackageZip ? 90 : 99;
-
-      let rawInfoJson = isResolvedFresh ? spec.rawInfoJson : undefined;
-      let rawInfoUrl = isResolvedFresh ? spec.rawInfoUrl : undefined;
-      if (!rawInfoJson && !spec.imported) {
-        const cacheLookup = resolver as Partial<{
-          getCached: (
-            providerId: string,
-            url: string,
-          ) => { readonly rawInfoJson?: string; readonly rawInfoUrl?: string } | undefined;
-        }>;
-        const cached =
-          cacheLookup.getCached?.(spec.provider, resolved.url) ??
-          (resolved.url !== spec.url
-            ? cacheLookup.getCached?.(spec.provider, spec.url)
-            : undefined);
-        if (cached?.rawInfoJson) {
-          rawInfoJson = cached.rawInfoJson;
-          rawInfoUrl = cached.rawInfoUrl;
-        }
-      }
-
-      let sharedInfoJsonPath: string | undefined;
-      let sharedInfoJsonUrl: string | undefined = rawInfoUrl;
-      const rawInfoSupportsRequestedSubtitles =
-        !spec.subtitles?.auto || (rawInfoJson?.includes('"automatic_captions"') ?? false);
-      if (rawInfoJson && rawInfoSupportsRequestedSubtitles) {
-        if (sharedInfoJsonUrl === undefined) {
-          try {
-            const parsed = JSON.parse(rawInfoJson) as { webpage_url?: unknown };
-            if (typeof parsed.webpage_url === 'string' && parsed.webpage_url.trim()) {
-              sharedInfoJsonUrl = parsed.webpage_url.trim();
-            }
-          } catch {}
-        }
-        sharedInfoJsonPath = join(workspace.scratchDir, 'info.json');
-        await writeFile(sharedInfoJsonPath, rawInfoJson, 'utf8');
-      }
-
-      const verifiedPaths = new Set<string>();
-      const concurrency = Math.max(1, Math.min(config.itemConcurrency, totalFiles));
-      const itemAbort = new AbortController();
-      const onAbort = () => itemAbort.abort();
-      signal?.addEventListener('abort', onAbort);
-
-      const queue = matched.map((entry, index) => ({ ...entry, index }));
-      let firstError: unknown;
-      const budget = createByteBudget(config.maxFilesizeBytes, (error) => {
-        firstError ??= error;
-        itemAbort.abort();
+      await this.runLocalItems({
+        spec,
+        resolved,
+        matched,
+        isResolvedFresh,
+        workspace,
+        totalFiles,
+        report,
+        produced,
+        taken,
+        delivered,
+        ...(signal ? { signal } : {}),
       });
-
-      const processItem = async (
-        index: number,
-        item: ResolvedItem,
-        plan: DownloadPlan,
-        itemSignal: AbortSignal,
-      ): Promise<ItemResult> => {
-        if (itemSignal.aborted) throw seraError('CANCELLED');
-        if (spec.imported) assertImportFresh(spec.imported);
-
-        const fileProgress = (fraction: number, extra: Partial<JobProgress> = {}): JobProgress => {
-          itemFractions[index] = Math.min(1, Math.max(0, fraction));
-          const sum = itemFractions.reduce((a, b) => a + b, 0);
-          const percent = Math.min(
-            itemProgressCap,
-            Math.max(lastReportedPercent, (sum / totalFiles) * itemProgressCap),
-          );
-          lastReportedPercent = percent;
-          const currentFile = Math.min(totalFiles, itemFractions.filter((f) => f >= 1).length + 1);
-          return {
-            percent,
-            ...(totalFiles > 1 ? { currentFile, totalFiles } : {}),
-            ...extra,
-          };
-        };
-
-        const itemReport: ReportFn = (update) => {
-          report(update);
-        };
-
-        if (spec.subtitles) assertSubtitlesOffered(item, spec.subtitles);
-
-        if (spec.subtitles?.only) {
-          itemReport({
-            state: 'downloading',
-            step: 'Downloading subtitles',
-            progress: fileProgress(0),
-          });
-          const path = await this.fetchSubtitles({
-            resolved,
-            item,
-            plan,
-            workspace,
-            index,
-            subtitles: spec.subtitles,
-            ...(sharedInfoJsonPath ? { loadInfoJsonPath: sharedInfoJsonPath } : {}),
-            ...(sharedInfoJsonUrl !== undefined ? { rawInfoUrl: sharedInfoJsonUrl } : {}),
-            signal: itemSignal,
-          });
-          await budget.recordFile(index, path);
-          itemFractions[index] = 1;
-          fileProgress(1);
-          return { kind: 'subtitles', index, path, item, plan };
-        }
-
-        const coverDir = join(workspace.scratchDir, `cover-${index}`);
-        const shouldPrefetchCover =
-          plan.kind === 'audio' && !spec.imported && TAGGABLE_AUDIO.has(plan.container);
-        const coverPromise = shouldPrefetchCover
-          ? this.prepareCover({
-              resolved,
-              item,
-              workspace,
-              index,
-              signal: itemSignal,
-            }).catch(() => undefined)
-          : undefined;
-
-        try {
-          const { path: downloaded, plan: used } = await this.fetchWithFallback({
-            workspace,
-            resolved,
-            item,
-            plan,
-            index,
-            report: itemReport,
-            fileProgress,
-            budget,
-            verifiedPaths,
-            ...(sharedInfoJsonPath ? { loadInfoJsonPath: sharedInfoJsonPath } : {}),
-            ...(sharedInfoJsonUrl !== undefined ? { rawInfoUrl: sharedInfoJsonUrl } : {}),
-            ...(spec.imported ? { imported: true } : {}),
-            ...(spec.trim ? { trim: spec.trim } : {}),
-            ...(spec.subtitles?.format === 'embed' ? { embedSubtitles: spec.subtitles } : {}),
-            signal: itemSignal,
-          });
-          let itemBytes = await budget.recordFile(index, downloaded);
-
-          const converted = used.convert
-            ? await this.convertOne({
-                input: downloaded,
-                spec: used.convert,
-                workspace,
-                index,
-                report: itemReport,
-                fileProgress,
-                budget,
-                ...(item.duration !== undefined ? { durationSeconds: item.duration } : {}),
-                signal: itemSignal,
-              })
-            : downloaded;
-          if (used.convert) {
-            if (converted !== downloaded) {
-              await rm(downloaded, { force: true }).catch(() => undefined);
-            }
-            verifiedPaths.add(converted);
-            itemBytes = await budget.recordFile(index, converted);
-          }
-
-          const finished =
-            used.kind === 'audio'
-              ? await this.tagOne({
-                  input: converted,
-                  resolved,
-                  item,
-                  workspace,
-                  index,
-                  ...(coverPromise ? { prefetchedCover: coverPromise } : {}),
-                  ...(spec.imported ? { imported: true } : {}),
-                  signal: itemSignal,
-                })
-              : converted;
-          if (used.kind === 'audio') {
-            if (finished !== converted) {
-              await rm(converted, { force: true }).catch(() => undefined);
-              verifiedPaths.add(finished);
-            }
-            itemBytes = await budget.recordFile(index, finished);
-          }
-
-          let subtitlePath: string | undefined;
-          if (spec.subtitles && spec.subtitles.format !== 'embed') {
-            itemReport({
-              state: 'downloading',
-              step: 'Downloading subtitles',
-              progress: fileProgress(0.99),
-            });
-            subtitlePath = await this.fetchSubtitles({
-              resolved,
-              item,
-              plan: used,
-              workspace,
-              index,
-              subtitles: spec.subtitles,
-              ...(sharedInfoJsonPath ? { loadInfoJsonPath: sharedInfoJsonPath } : {}),
-              ...(sharedInfoJsonUrl !== undefined ? { rawInfoUrl: sharedInfoJsonUrl } : {}),
-              signal: itemSignal,
-            });
-            await budget.recordFile(index, subtitlePath, itemBytes);
-          }
-
-          const probedValid = verifiedPaths.has(finished);
-          itemFractions[index] = 1;
-          fileProgress(1);
-          return {
-            kind: 'media',
-            index,
-            finished,
-            used,
-            item,
-            plan,
-            subtitlePath,
-            ...(probedValid ? { probedValid: true } : {}),
-          };
-        } finally {
-          if (coverPromise) {
-            await coverPromise.catch(() => undefined);
-            await rm(coverDir, { recursive: true, force: true }).catch(() => undefined);
-          }
-        }
-      };
-
-      try {
-        const worker = async () => {
-          while (queue.length > 0) {
-            if (itemAbort.signal.aborted) break;
-            const next = queue.shift();
-            if (!next) break;
-            try {
-              results[next.index] = await processItem(
-                next.index,
-                next.item,
-                next.plan,
-                itemAbort.signal,
-              );
-            } catch (error) {
-              firstError ??= error;
-              itemAbort.abort();
-              break;
-            }
-          }
-        };
-
-        await Promise.all(Array.from({ length: concurrency }, () => worker()));
-      } finally {
-        signal?.removeEventListener('abort', onAbort);
-      }
-
-      if (firstError) throw SeraError.from(firstError);
-      if (signal?.aborted) throw seraError('CANCELLED');
-
-      for (let i = 0; i < totalFiles; i++) {
-        const res = results[i];
-        if (!res) throw seraError('INTERNAL', { detail: 'missing item result' });
-        if (res.kind === 'subtitles') {
-          const name = dedupeFilename(
-            subtitleName(
-              this.nameFor(spec, resolved, res.item, res.plan, res.path, totalFiles),
-              spec.subtitles!.lang,
-            ),
-            taken,
-          );
-          const destination = workspace.outputPath(name);
-          await moveFile(res.path, destination);
-          produced.push({ path: destination, name });
-        } else {
-          if (res.used !== res.plan) {
-            delivered.push({ requested: res.plan.label, actual: res.used.label });
-          }
-          const name = dedupeFilename(
-            this.nameFor(spec, resolved, res.item, res.used, res.finished, totalFiles),
-            taken,
-          );
-          const destination = workspace.outputPath(name);
-          await moveFile(res.finished, destination);
-          produced.push({
-            path: destination,
-            name,
-            ...(res.probedValid ? { probedValid: true } : {}),
-          });
-
-          if (res.subtitlePath) {
-            const subExt = `.${spec.subtitles!.format}`;
-            const subBase = /\.[^.]+$/.test(name)
-              ? name.replace(/\.[^.]+$/, subExt)
-              : `${name}${subExt}`;
-            const subtitle = dedupeFilename(subtitleName(subBase, spec.subtitles!.lang), taken);
-            const subtitleDestination = workspace.outputPath(subtitle);
-            await moveFile(res.subtitlePath, subtitleDestination);
-            produced.push({ path: subtitleDestination, name: subtitle });
-          }
-        }
-      }
     }
 
     await workspace.clearScratch();
@@ -688,6 +239,565 @@ export class JobRunner {
     return result;
   }
 
+  private async runRemoteJob(args: {
+    readonly spec: JobSpec;
+    readonly resolved: ResolvedMedia;
+    readonly matched: readonly { readonly item: ResolvedItem; readonly plan: DownloadPlan }[];
+    readonly remoteBackend: string;
+    readonly workspace: Workspace;
+    readonly report: ReportFn;
+    readonly produced: { path: string; name: string; probedValid?: boolean }[];
+    readonly taken: Set<string>;
+    readonly signal?: AbortSignal;
+    readonly options?: { readonly onHandledBy?: (nodeId: string) => void };
+  }): Promise<void> {
+    const { config, logger } = this.deps;
+    const remote = this.deps.remote!;
+    const { spec, resolved, matched, remoteBackend, workspace, report, produced, taken, signal } =
+      args;
+
+    report({ state: 'downloading', step: 'Downloading', progress: { percent: 0 } });
+    const needsInstagramSession =
+      remoteBackend === 'instagram-session' ||
+      (spec.provider === 'instagram' &&
+        (resolved.metadata?.source === 'web-api' ||
+          ((resolved.type === 'collection' ||
+            resolved.items.some((item) => item.kind === 'image')) &&
+            resolved.metadata?.source !== 'oembed' &&
+            resolved.metadata?.source !== 'embed')));
+    const networkClass = remoteNetworkClassFor(
+      remoteBackend,
+      spec.provider,
+      needsInstagramSession,
+      remote,
+    );
+    let files: readonly { name: string; mimeType: string; path: string }[] = [];
+    const remoteTaskIds = new Set<string>();
+    const remoteDispatchIds = new Set<string>();
+    const jobItems = matched.map(({ item }) => ({
+      index: item.index,
+      ...(item.sourceId ? { sourceId: item.sourceId } : {}),
+    }));
+    const neededFeatures = requiredFeatures({
+      ...(needsInstagramSession ? { requires: ['instagram-session'] as const } : {}),
+      ...(spec.trim ? { trim: spec.trim } : {}),
+      ...(spec.subtitles ? { subtitles: spec.subtitles } : {}),
+      items: jobItems,
+    });
+    const triedNodes: string[] = [];
+    try {
+      for (;;) {
+        let claimedBy: string | undefined;
+        const preferredNodeId =
+          resolved.preferredNodeId && !triedNodes.includes(resolved.preferredNodeId)
+            ? resolved.preferredNodeId
+            : undefined;
+        try {
+          files = await remote.dispatchJob(
+            {
+              kind: 'job',
+              url: spec.url,
+              providerId: spec.provider,
+              ...(networkClass ? { networkClass } : {}),
+              ...(preferredNodeId ? { preferredNodeId } : {}),
+              ...(needsInstagramSession ? { requires: ['instagram-session'] } : {}),
+              ...(triedNodes.length ? { avoid: [...triedNodes] } : {}),
+              planKeys: matched.map(({ plan }) => planKey(plan)),
+              items: jobItems,
+              ...(spec.filename ? { filename: spec.filename } : {}),
+              ...(spec.trim ? { trim: spec.trim } : {}),
+              ...(spec.subtitles ? { subtitles: spec.subtitles } : {}),
+              activityId: spec.jobId,
+              ...(spec.requester ? { requester: spec.requester } : {}),
+            },
+            {
+              onClaimed: (nodeId) => {
+                claimedBy = nodeId;
+                args.options?.onHandledBy?.(nodeId);
+              },
+              onTaskId: (taskId) => {
+                remoteTaskIds.add(taskId);
+              },
+              onDispatchId: (dispatchId) => {
+                remoteDispatchIds.add(dispatchId);
+              },
+              onProgress: (progress) =>
+                report({
+                  state: 'downloading',
+                  step: progress.step,
+                  progress: {
+                    percent: Math.min(99, progress.percent),
+                    ...(progress.bytesDownloaded !== undefined
+                      ? { bytesDownloaded: Math.round(progress.bytesDownloaded) }
+                      : {}),
+                    ...(progress.bytesTotal !== undefined
+                      ? { bytesTotal: Math.round(progress.bytesTotal) }
+                      : {}),
+                    ...(progress.speedBytesPerSecond !== undefined
+                      ? { speedBytesPerSecond: progress.speedBytesPerSecond }
+                      : {}),
+                    ...(progress.etaSeconds !== undefined
+                      ? { etaSeconds: progress.etaSeconds }
+                      : {}),
+                  },
+                }),
+              ...(signal ? { signal } : {}),
+            },
+          );
+          break;
+        } catch (error) {
+          const failure = classifyFailure(error);
+          const code = SeraError.from(error).code;
+          if (
+            !claimedBy ||
+            isDefinitive(failure) ||
+            code === 'TOO_LARGE' ||
+            code === 'TOO_LONG' ||
+            code === 'PROVIDER_AUTH_REQUIRED' ||
+            signal?.aborted
+          ) {
+            throw error;
+          }
+          triedNodes.push(claimedBy);
+          await remote.refreshStatus?.().catch(() => undefined);
+          const hasAlternative = hasAlternativeNode(
+            remote,
+            spec.provider,
+            spec.url,
+            networkClass,
+            triedNodes,
+            neededFeatures,
+          );
+          if (!hasAlternative) throw error;
+        }
+      }
+
+      if (!files.length) {
+        throw seraError('MEDIA_UNAVAILABLE', { detail: 'remote task produced no files' });
+      }
+      for (const file of files) {
+        const safeName = assertSafeFilename(basename(file.name));
+        const name = dedupeFilename(safeName, taken);
+        const destination = workspace.outputPath(name);
+        await moveFile(file.path, destination);
+        produced.push({ path: destination, name, probedValid: true });
+      }
+    } finally {
+      const uploads = new Set<string>();
+      for (const file of files) {
+        const directory = dirname(file.path);
+        if (basename(directory).startsWith('remote-')) {
+          uploads.add(directory);
+        }
+      }
+      for (const taskId of remoteTaskIds) {
+        uploads.add(join(config.dataDir, `remote-${taskId}`));
+      }
+      for (const directory of uploads) {
+        await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+      }
+      for (const dispatchId of remoteDispatchIds) {
+        void remote.acknowledgeDispatch?.(dispatchId).catch(() => undefined);
+      }
+    }
+
+    logger.info(
+      {
+        jobId: spec.jobId,
+        provider: spec.provider,
+        strategy: remoteBackend,
+        files: produced.length,
+      },
+      'job completed on a remote extraction backend',
+    );
+  }
+
+  private async runLocalItems(args: {
+    readonly spec: JobSpec;
+    readonly resolved: ResolvedMedia;
+    readonly matched: readonly { readonly item: ResolvedItem; readonly plan: DownloadPlan }[];
+    readonly isResolvedFresh: boolean;
+    readonly workspace: Workspace;
+    readonly totalFiles: number;
+    readonly report: ReportFn;
+    readonly produced: { path: string; name: string; probedValid?: boolean }[];
+    readonly taken: Set<string>;
+    readonly delivered: { requested: string; actual: string }[];
+    readonly signal?: AbortSignal;
+  }): Promise<void> {
+    const { config, resolver } = this.deps;
+    const {
+      spec,
+      resolved,
+      matched,
+      isResolvedFresh,
+      workspace,
+      totalFiles,
+      report,
+      produced,
+      taken,
+      delivered,
+      signal,
+    } = args;
+
+    type ItemResult =
+      | {
+          readonly kind: 'subtitles';
+          readonly index: number;
+          readonly path: string;
+          readonly item: ResolvedItem;
+          readonly plan: DownloadPlan;
+        }
+      | {
+          readonly kind: 'media';
+          readonly index: number;
+          readonly finished: string;
+          readonly used: DownloadPlan;
+          readonly item: ResolvedItem;
+          readonly plan: DownloadPlan;
+          readonly subtitlePath?: string;
+          readonly probedValid?: boolean;
+        };
+
+    const results = new Array<ItemResult>(totalFiles);
+    const itemFractions = new Array<number>(totalFiles).fill(0);
+    let lastReportedPercent = 0;
+    const willPackageZip =
+      spec.packaging === 'zip' ||
+      (spec.packaging === 'auto' &&
+        (totalFiles > 1 ||
+          Boolean(spec.subtitles && !spec.subtitles.only && spec.subtitles.format !== 'embed')));
+    const itemProgressCap = willPackageZip ? 90 : 99;
+
+    let rawInfoJson = isResolvedFresh ? spec.rawInfoJson : undefined;
+    let rawInfoUrl = isResolvedFresh ? spec.rawInfoUrl : undefined;
+    if (!rawInfoJson && !spec.imported) {
+      const cacheLookup = resolver as Partial<{
+        getCached: (
+          providerId: string,
+          url: string,
+        ) => { readonly rawInfoJson?: string; readonly rawInfoUrl?: string } | undefined;
+      }>;
+      const cached =
+        cacheLookup.getCached?.(spec.provider, resolved.url) ??
+        (resolved.url !== spec.url ? cacheLookup.getCached?.(spec.provider, spec.url) : undefined);
+      if (cached?.rawInfoJson) {
+        rawInfoJson = cached.rawInfoJson;
+        rawInfoUrl = cached.rawInfoUrl;
+      }
+    }
+
+    let sharedInfoJsonPath: string | undefined;
+    let sharedInfoJsonUrl: string | undefined = rawInfoUrl;
+    const rawInfoSupportsRequestedSubtitles =
+      !spec.subtitles?.auto || (rawInfoJson?.includes('"automatic_captions"') ?? false);
+    if (rawInfoJson && rawInfoSupportsRequestedSubtitles) {
+      if (sharedInfoJsonUrl === undefined) {
+        try {
+          const parsed = JSON.parse(rawInfoJson) as { webpage_url?: unknown };
+          if (typeof parsed.webpage_url === 'string' && parsed.webpage_url.trim()) {
+            sharedInfoJsonUrl = parsed.webpage_url.trim();
+          }
+        } catch {
+          sharedInfoJsonUrl = undefined;
+        }
+      }
+      sharedInfoJsonPath = join(workspace.scratchDir, 'info.json');
+      await writeFile(sharedInfoJsonPath, rawInfoJson, 'utf8');
+    }
+
+    const verifiedPaths = new Set<string>();
+    const concurrency = Math.max(1, Math.min(config.itemConcurrency, totalFiles));
+    const itemAbort = new AbortController();
+    const onAbort = () => itemAbort.abort();
+    signal?.addEventListener('abort', onAbort);
+
+    const queue = matched.map((entry, index) => ({ ...entry, index }));
+    let firstError: unknown;
+    const budget = createByteBudget(config.maxFilesizeBytes, (error) => {
+      firstError ??= error;
+      itemAbort.abort(error);
+    });
+
+    const processItem = async (
+      index: number,
+      item: ResolvedItem,
+      plan: DownloadPlan,
+      itemSignal: AbortSignal,
+    ): Promise<ItemResult> => {
+      if (itemSignal.aborted) throw seraError('CANCELLED');
+      if (spec.imported) assertImportFresh(spec.imported);
+
+      const fileProgress = (fraction: number, extra: Partial<JobProgress> = {}): JobProgress => {
+        itemFractions[index] = Math.min(1, Math.max(0, fraction));
+        const sum = itemFractions.reduce((a, b) => a + b, 0);
+        const percent = Math.min(
+          itemProgressCap,
+          Math.max(lastReportedPercent, (sum / totalFiles) * itemProgressCap),
+        );
+        lastReportedPercent = percent;
+        const currentFile = Math.min(totalFiles, itemFractions.filter((f) => f >= 1).length + 1);
+        return {
+          percent,
+          ...(totalFiles > 1 ? { currentFile, totalFiles } : {}),
+          ...extra,
+        };
+      };
+
+      const itemReport: ReportFn = (update) => {
+        report(update);
+      };
+
+      if (spec.subtitles) assertSubtitlesOffered(item, spec.subtitles);
+
+      if (spec.subtitles?.only) {
+        itemReport({
+          state: 'downloading',
+          step: 'Downloading subtitles',
+          progress: fileProgress(0),
+        });
+        const path = await this.fetchSubtitles({
+          resolved,
+          item,
+          plan,
+          workspace,
+          index,
+          subtitles: spec.subtitles,
+          ...(sharedInfoJsonPath ? { loadInfoJsonPath: sharedInfoJsonPath } : {}),
+          ...(sharedInfoJsonUrl !== undefined ? { rawInfoUrl: sharedInfoJsonUrl } : {}),
+          signal: itemSignal,
+        });
+        await budget.recordFile(index, path);
+        itemFractions[index] = 1;
+        fileProgress(1);
+        return { kind: 'subtitles', index, path, item, plan };
+      }
+
+      const coverDir = join(workspace.scratchDir, `cover-${index}`);
+      const shouldPrefetchCover =
+        plan.kind === 'audio' && !spec.imported && TAGGABLE_AUDIO.has(plan.container);
+      const coverPromise = shouldPrefetchCover
+        ? this.prepareCover({
+            resolved,
+            item,
+            workspace,
+            index,
+            signal: itemSignal,
+          }).catch(() => undefined)
+        : undefined;
+
+      try {
+        const { path: downloaded, plan: used } = await this.fetchWithFallback({
+          workspace,
+          resolved,
+          item,
+          plan,
+          index,
+          report: itemReport,
+          fileProgress,
+          budget,
+          verifiedPaths,
+          ...(rawInfoJson ? { rawInfoJson } : {}),
+          ...(sharedInfoJsonPath ? { loadInfoJsonPath: sharedInfoJsonPath } : {}),
+          ...(sharedInfoJsonUrl !== undefined ? { rawInfoUrl: sharedInfoJsonUrl } : {}),
+          ...(spec.imported ? { imported: true } : {}),
+          ...(spec.trim ? { trim: spec.trim } : {}),
+          ...(spec.subtitles?.format === 'embed' ? { embedSubtitles: spec.subtitles } : {}),
+          signal: itemSignal,
+        });
+        let itemBytes = await budget.recordFile(index, downloaded);
+
+        const canSinglePassConvertAndTag =
+          used.convert?.kind === 'audio' &&
+          used.kind === 'audio' &&
+          TAGGABLE_AUDIO.has(used.convert.container);
+
+        let singlePassTagged = false;
+        let audioTagging: AudioTaggingInput | undefined;
+        if (canSinglePassConvertAndTag) {
+          const artist = item.tags?.artist ?? resolved.author;
+          const title = item.tags?.track ?? item.title ?? resolved.title;
+          const coverPath = spec.imported
+            ? undefined
+            : coverPromise !== undefined
+              ? await coverPromise
+              : await this.prepareCover({
+                  resolved,
+                  item,
+                  workspace,
+                  index,
+                  signal: itemSignal,
+                });
+          audioTagging = {
+            tags: {
+              ...(title ? { title } : {}),
+              ...(artist ? { artist } : {}),
+              ...(item.tags?.album ? { album: item.tags.album } : {}),
+            },
+            ...(coverPath ? { coverPath } : {}),
+            scratchDir: join(workspace.scratchDir, `sel-${index}`),
+          };
+          singlePassTagged = true;
+        }
+
+        const converted = used.convert
+          ? await this.convertOne({
+              input: downloaded,
+              spec: used.convert,
+              workspace,
+              index,
+              report: itemReport,
+              fileProgress,
+              budget,
+              ...(item.duration !== undefined ? { durationSeconds: item.duration } : {}),
+              ...(audioTagging ? { audioTagging } : {}),
+              signal: itemSignal,
+            })
+          : downloaded;
+        if (used.convert) {
+          if (converted !== downloaded) {
+            await rm(downloaded, { force: true }).catch(() => undefined);
+          }
+          verifiedPaths.add(converted);
+          itemBytes = await budget.recordFile(index, converted);
+        }
+
+        const finished =
+          used.kind === 'audio' && !singlePassTagged
+            ? await this.tagOne({
+                input: converted,
+                resolved,
+                item,
+                workspace,
+                index,
+                ...(coverPromise ? { prefetchedCover: coverPromise } : {}),
+                ...(spec.imported ? { imported: true } : {}),
+                signal: itemSignal,
+              })
+            : converted;
+        if (used.kind === 'audio' && !singlePassTagged) {
+          if (finished !== converted) {
+            await rm(converted, { force: true }).catch(() => undefined);
+            verifiedPaths.add(finished);
+          }
+          itemBytes = await budget.recordFile(index, finished);
+        }
+
+        let subtitlePath: string | undefined;
+        if (spec.subtitles && spec.subtitles.format !== 'embed') {
+          itemReport({
+            state: 'downloading',
+            step: 'Downloading subtitles',
+            progress: fileProgress(0.99),
+          });
+          subtitlePath = await this.fetchSubtitles({
+            resolved,
+            item,
+            plan: used,
+            workspace,
+            index,
+            subtitles: spec.subtitles,
+            ...(sharedInfoJsonPath ? { loadInfoJsonPath: sharedInfoJsonPath } : {}),
+            ...(sharedInfoJsonUrl !== undefined ? { rawInfoUrl: sharedInfoJsonUrl } : {}),
+            signal: itemSignal,
+          });
+          await budget.recordFile(index, subtitlePath, itemBytes);
+        }
+
+        const probedValid = verifiedPaths.has(finished);
+        itemFractions[index] = 1;
+        fileProgress(1);
+        return {
+          kind: 'media',
+          index,
+          finished,
+          used,
+          item,
+          plan,
+          subtitlePath,
+          ...(probedValid ? { probedValid: true } : {}),
+        };
+      } finally {
+        if (coverPromise) {
+          await coverPromise.catch(() => undefined);
+          await rm(coverDir, { recursive: true, force: true }).catch(() => undefined);
+        }
+      }
+    };
+
+    try {
+      const worker = async () => {
+        while (queue.length > 0) {
+          if (itemAbort.signal.aborted) break;
+          const next = queue.shift();
+          if (!next) break;
+          try {
+            results[next.index] = await processItem(
+              next.index,
+              next.item,
+              next.plan,
+              itemAbort.signal,
+            );
+          } catch (error) {
+            firstError ??= error;
+            itemAbort.abort();
+            break;
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+
+    if (firstError) throw SeraError.from(firstError);
+    if (signal?.aborted) throw seraError('CANCELLED');
+
+    for (let i = 0; i < totalFiles; i++) {
+      const res = results[i];
+      if (!res) throw seraError('INTERNAL', { detail: 'missing item result' });
+      if (res.kind === 'subtitles') {
+        const name = dedupeFilename(
+          subtitleName(
+            this.nameFor(spec, resolved, res.item, res.plan, res.path, totalFiles),
+            spec.subtitles!.lang,
+          ),
+          taken,
+        );
+        const destination = workspace.outputPath(name);
+        await moveFile(res.path, destination);
+        produced.push({ path: destination, name });
+      } else {
+        if (res.used !== res.plan) {
+          delivered.push({ requested: res.plan.label, actual: res.used.label });
+        }
+        const name = dedupeFilename(
+          this.nameFor(spec, resolved, res.item, res.used, res.finished, totalFiles),
+          taken,
+        );
+        const destination = workspace.outputPath(name);
+        await moveFile(res.finished, destination);
+        produced.push({
+          path: destination,
+          name,
+          ...(res.probedValid ? { probedValid: true } : {}),
+        });
+
+        if (res.subtitlePath) {
+          const subExt = `.${spec.subtitles!.format}`;
+          const subBase = /\.[^.]+$/.test(name)
+            ? name.replace(/\.[^.]+$/, subExt)
+            : `${name}${subExt}`;
+          const subtitle = dedupeFilename(subtitleName(subBase, spec.subtitles!.lang), taken);
+          const subtitleDestination = workspace.outputPath(subtitle);
+          await moveFile(res.subtitlePath, subtitleDestination);
+          produced.push({ path: subtitleDestination, name: subtitle });
+        }
+      }
+    }
+  }
+
   private async fetchWithFallback(args: {
     workspace: Workspace;
     resolved: ResolvedMedia;
@@ -698,6 +808,7 @@ export class JobRunner {
     fileProgress: (fraction: number, extra?: Partial<JobProgress>) => JobProgress;
     budget?: SharedByteBudget;
     verifiedPaths?: Set<string>;
+    rawInfoJson?: string;
     loadInfoJsonPath?: string;
     rawInfoUrl?: string;
     imported?: boolean;
@@ -741,6 +852,7 @@ export class JobRunner {
     fileProgress: (fraction: number, extra?: Partial<JobProgress>) => JobProgress;
     budget?: SharedByteBudget;
     verifiedPaths?: Set<string>;
+    rawInfoJson?: string;
     loadInfoJsonPath?: string;
     rawInfoUrl?: string;
     imported?: boolean;
@@ -785,6 +897,13 @@ export class JobRunner {
           !hostMatchesAny(url.hostname, config.blockedHosts) &&
           (!importHosts || isAllowedMediaUrl(url, importHosts)),
         ...(signal ? { signal } : {}),
+        ...(args.budget
+          ? {
+              onBytes: (bytesDownloaded: number) => {
+                args.budget?.reportProgress(index, bytesDownloaded);
+              },
+            }
+          : {}),
         onProgress: (progress) => {
           args.budget?.reportProgress(index, progress.bytesDownloaded);
           const fraction = progress.bytesTotal
@@ -826,6 +945,7 @@ export class JobRunner {
         ...(signal ? { signal } : {}),
       });
       await rm(fetched, { force: true });
+      args.verifiedPaths?.add(trimmed);
       return trimmed;
     }
 
@@ -841,22 +961,50 @@ export class JobRunner {
     ) {
       throw seraError('UNSUPPORTED_SOURCE', { detail: 'This URL has been blocked' });
     }
+    const usePlaylistItem = shouldUsePlaylistItem(args.resolved, item, fetchPlan.target);
+    const rawInfoMatches = canUseRawInfoJson(
+      args.rawInfoUrl,
+      target,
+      args.resolved.url,
+      fetchPlan.target,
+      usePlaylistItem,
+    );
+
+    if (
+      !args.trim &&
+      !args.embedSubtitles &&
+      !usePlaylistItem &&
+      rawInfoMatches &&
+      args.rawInfoJson
+    ) {
+      const fastDirect = await tryParallelHttpsDownload({
+        rawInfoJson: args.rawInfoJson,
+        provider: args.resolved.provider,
+        plan,
+        scratch,
+        index,
+        step,
+        config,
+        resolver: this.deps.resolver,
+        ...(args.budget ? { budget: args.budget } : {}),
+        fileProgress,
+        report,
+        ...(signal ? { signal } : {}),
+      });
+      if (fastDirect) {
+        if (fastDirect.freshlyMuxed) {
+          args.verifiedPaths?.add(fastDirect.path);
+        }
+        return fastDirect.path;
+      }
+    }
+
     const proxy = this.deps.resolver.egressProxy
       ? await this.deps.resolver.egressProxy(target, config.proxyFor(args.resolved.provider))
       : config.proxyFor(args.resolved.provider);
 
-    const usePlaylistItem = shouldUsePlaylistItem(args.resolved, item, fetchPlan.target);
     const effectiveLoadInfoJsonPath =
-      loadInfoJsonPath &&
-      canUseRawInfoJson(
-        args.rawInfoUrl,
-        target,
-        args.resolved.url,
-        fetchPlan.target,
-        usePlaylistItem,
-      )
-        ? loadInfoJsonPath
-        : undefined;
+      loadInfoJsonPath && rawInfoMatches ? loadInfoJsonPath : undefined;
     const effectiveExtractorArgs = localExtractorArgs(
       args.resolved.provider,
       fetchPlan.extractorArgs,
@@ -993,7 +1141,11 @@ export class JobRunner {
 
     if (!args.trim) {
       await download();
-      return findSingleFile(scratch);
+      const producedFile = await findSingleFile(scratch);
+      if (sawPostprocessor && TRUSTED_POSTPROCESSORS.has(sawPostprocessor)) {
+        args.verifiedPaths?.add(producedFile);
+      }
+      return producedFile;
     }
 
     const range = args.trim;
@@ -1069,6 +1221,7 @@ export class JobRunner {
       ...(signal ? { signal } : {}),
     });
     await rm(full, { force: true });
+    args.verifiedPaths?.add(trimmed);
     return trimmed;
   }
 
@@ -1279,6 +1432,7 @@ export class JobRunner {
     fileProgress: (fraction: number, extra?: Partial<JobProgress>) => JobProgress;
     budget?: SharedByteBudget;
     durationSeconds?: number;
+    audioTagging?: AudioTaggingInput;
     signal?: AbortSignal;
   }): Promise<string> {
     const { config } = this.deps;
@@ -1306,6 +1460,7 @@ export class JobRunner {
       maxOutputBytes,
       threads: config.ffmpegThreads,
       ...(args.durationSeconds !== undefined ? { durationSeconds: args.durationSeconds } : {}),
+      ...(args.audioTagging ? { audioTagging: args.audioTagging } : {}),
       ...(args.signal ? { signal: args.signal } : {}),
       onProgress: (percent) => {
         args.report({
@@ -1510,12 +1665,7 @@ export class JobRunner {
           });
         }
       }
-      if (
-        !file.probedValid &&
-        ['mp4', 'webm', 'mov', 'mkv', 'mp3', 'm4a', 'opus', 'wav', 'flac', 'ogg'].includes(
-          extension,
-        )
-      ) {
+      if (!file.probedValid && PROBEABLE_MEDIA_EXTENSIONS.has(extension)) {
         probeTargets.push(file);
       }
     }
@@ -1585,530 +1735,4 @@ export class JobRunner {
       });
     }
   }
-}
-
-interface MatchedSelection {
-  readonly item: ResolvedItem;
-  readonly plan: DownloadPlan;
-}
-
-interface SharedByteBudget {
-  remainingFor(index: number): number;
-  resetItem(index: number): void;
-  reportProgress(index: number, bytes: number): void;
-  recordFile(index: number, path: string, extraBytes?: number): Promise<number>;
-}
-
-function createByteBudget(
-  limitBytes: number,
-  onExceed: (error: SeraError) => void,
-): SharedByteBudget {
-  const bytesByItem = new Map<number, number>();
-  let exceeded = false;
-
-  const totalBytes = (): number => {
-    let total = 0;
-    for (const value of bytesByItem.values()) total += value;
-    return total;
-  };
-
-  const makeError = (total: number): SeraError =>
-    seraError('TOO_LARGE', {
-      message: 'The output exceeds the maximum allowed size.',
-      hint: 'Try a lower quality or fewer items.',
-      detail: `${total} bytes exceeded shared limit of ${limitBytes}`,
-    });
-
-  const triggerExceed = (total: number): SeraError => {
-    const err = makeError(total);
-    if (!exceeded) {
-      exceeded = true;
-      onExceed(err);
-    }
-    return err;
-  };
-
-  return {
-    remainingFor(index: number): number {
-      const current = bytesByItem.get(index) ?? 0;
-      const others = totalBytes() - current;
-      const remaining = limitBytes - others;
-      if (remaining <= 0) {
-        throw triggerExceed(others);
-      }
-      return remaining;
-    },
-    resetItem(index: number): void {
-      bytesByItem.set(index, 0);
-    },
-    reportProgress(index: number, bytes: number): void {
-      bytesByItem.set(index, Math.max(0, bytes));
-      const total = totalBytes();
-      if (total > limitBytes) {
-        triggerExceed(total);
-      }
-    },
-    async recordFile(index: number, path: string, extraBytes = 0): Promise<number> {
-      const size = await stat(path).then(
-        (info) => (info.isFile() ? info.size : 0),
-        () => 0,
-      );
-      bytesByItem.set(index, size + extraBytes);
-      const total = totalBytes();
-      if (total > limitBytes) {
-        throw triggerExceed(total);
-      }
-      return size;
-    },
-  };
-}
-
-function localExtractorArgs(
-  provider: string,
-  planArgs: readonly string[] | undefined,
-  config: EngineConfig,
-): readonly string[] {
-  const args = planArgs ? [...planArgs] : [];
-  if (provider === 'youtube' && config.youtube.potProviderUrl) {
-    const potArg = `youtubepot-bgutilhttp:base_url=${config.youtube.potProviderUrl}`;
-    if (!args.some((arg) => arg.toLowerCase().startsWith('youtubepot-bgutilhttp:base_url='))) {
-      args.push(potArg);
-    }
-  }
-  return args;
-}
-
-export function matchSelection(resolved: ResolvedMedia, selection: JobSelection): MatchedSelection {
-  const item =
-    (selection.sourceId
-      ? resolved.items.find((candidate) => candidate.sourceId === selection.sourceId)
-      : undefined) ??
-    resolved.items.find((candidate) => candidate.index === selection.itemIndex) ??
-    resolved.items[selection.itemIndex];
-
-  if (!item) {
-    throw seraError('EXPIRED', {
-      message: 'That item is no longer part of this post.',
-      detail: `item ${selection.itemIndex} not found among ${resolved.items.length}`,
-    });
-  }
-
-  const plan = item.plans.find((candidate) => planKey(candidate) === selection.planKey);
-  if (!plan) {
-    throw seraError('EXPIRED', {
-      message: 'The quality you chose is no longer available.',
-      hint: 'Analyze the link again to see the current options.',
-      detail: `plan ${selection.planKey} missing`,
-    });
-  }
-  return { item, plan };
-}
-
-function assertImportFresh(imported: ImportedJob, now = Date.now()): void {
-  if (imported.expiresAt !== undefined && imported.expiresAt * 1000 <= now) {
-    throw importExpired('import: the media urls expired before the job reached them');
-  }
-}
-
-function isForbidden(error: unknown): boolean {
-  return error instanceof SeraError && error.code === 'NETWORK_ERROR' && error.detail === 'GET 403';
-}
-
-function assertWithinLimits(matched: readonly MatchedSelection[], config: EngineConfig): void {
-  let total = 0;
-  for (const { item, plan } of matched) {
-    if (item.isLive) {
-      throw seraError('LIVE_IN_PROGRESS');
-    }
-    if (item.duration && item.duration > config.maxDurationSeconds) {
-      throw seraError('TOO_LONG', {
-        message: `This server accepts media up to ${Math.round(config.maxDurationSeconds / 60)} minutes.`,
-        detail: `${Math.round(item.duration)}s exceeds limit`,
-      });
-    }
-    total += plan.filesizeBytes ?? 0;
-  }
-  if (total > config.maxFilesizeBytes) {
-    throw seraError('TOO_LARGE', { detail: `${total} bytes across ${matched.length} items` });
-  }
-}
-
-function targetExtension(spec: ConversionSpec): string {
-  switch (spec.kind) {
-    case 'audio':
-      return spec.container;
-    case 'remux':
-      return spec.container;
-    case 'video':
-      return spec.container;
-    case 'gif':
-      return 'gif';
-  }
-}
-
-function stepForPostprocessor(name: string, plan: DownloadPlan): string {
-  switch (name) {
-    case 'Merger':
-      return 'Merging video and audio';
-    case 'ExtractAudio':
-      return `Converting to ${plan.container.toUpperCase()}`;
-    case 'VideoRemuxer':
-      return `Remuxing to ${plan.container.toUpperCase()}`;
-    case 'MoveFiles':
-      return 'Finishing up';
-    default:
-      return 'Processing';
-  }
-}
-
-function assertSubtitlesOffered(item: ResolvedItem, subtitles: JobSubtitles): void {
-  const offered = item.subtitles?.some(
-    (track) => track.lang === subtitles.lang && track.auto === subtitles.auto,
-  );
-  if (!offered) {
-    throw seraError('MEDIA_UNAVAILABLE', {
-      message: 'Those subtitles are not available any more.',
-      detail: `subtitles ${subtitles.lang}${subtitles.auto ? ' (auto)' : ''} not offered`,
-    });
-  }
-}
-
-function subtitleName(name: string, lang: string): string {
-  const dot = name.lastIndexOf('.');
-  const safe = lang.replace(/-orig$/, '').replace(/[^A-Za-z0-9_-]/g, '') || 'subtitles';
-  if (dot <= 0) {
-    return `${name}.${safe}`;
-  }
-  return `${name.slice(0, dot)}.${safe}${name.slice(dot)}`;
-}
-
-async function moveFile(source: string, destination: string): Promise<void> {
-  try {
-    await rename(source, destination);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EXDEV') {
-      await copyFile(source, destination);
-      await unlink(source);
-      return;
-    }
-    throw error;
-  }
-}
-
-export const SECTION_STALL_MS = 20_000;
-
-export function watchGrowth(directory: string, stallMs: number, onStall: () => void): () => void {
-  let size = -1;
-  let since = Date.now();
-  let checking = false;
-  let stopped = false;
-  const timer = setInterval(
-    () => {
-      if (stopped || checking) return;
-      checking = true;
-      void directorySize(directory)
-        .then((current) => {
-          if (stopped) return;
-          if (current !== size) {
-            size = current;
-            since = Date.now();
-          } else if (Date.now() - since >= stallMs) {
-            stopped = true;
-            clearInterval(timer);
-            onStall();
-          }
-        })
-        .finally(() => {
-          checking = false;
-        });
-    },
-    Math.min(1000, Math.max(10, stallMs / 4)),
-  );
-  timer.unref();
-  return () => {
-    stopped = true;
-    clearInterval(timer);
-  };
-}
-
-async function directorySize(directory: string): Promise<number> {
-  let total = 0;
-  for (const entry of await readdir(directory, { withFileTypes: true }).catch(() => [])) {
-    if (!entry.isFile()) continue;
-    total += await stat(join(directory, entry.name)).then(
-      (info) => info.size,
-      () => 0,
-    );
-  }
-  return total;
-}
-
-export function sectionIsUsable(
-  probed:
-    | { readonly durationSeconds?: number; readonly video?: unknown; readonly audio?: unknown }
-    | undefined,
-  range: TrimRange,
-  itemDuration?: number,
-): boolean {
-  if (!probed || (!probed.video && !probed.audio)) return false;
-  const end = range.end ?? itemDuration;
-  if (end === undefined) return probed.durationSeconds === undefined || probed.durationSeconds > 0;
-  if (probed.durationSeconds === undefined) return false;
-  const expected = end - range.start;
-  return Math.abs(probed.durationSeconds - expected) <= Math.max(1, expected * 0.1);
-}
-
-async function findSingleFile(directory: string): Promise<string> {
-  const entries = await readdir(directory, { withFileTypes: true });
-  const files = entries
-    .filter(
-      (entry) =>
-        entry.isFile() &&
-        !entry.name.endsWith('.part') &&
-        !entry.name.endsWith('.tmp') &&
-        entry.name !== 'info.json' &&
-        !entry.name.endsWith('.info.json'),
-    )
-    .map((entry) => entry.name);
-
-  if (!files.length) {
-    throw seraError('MEDIA_UNAVAILABLE', {
-      message: 'The download completed without producing a file.',
-      detail: `empty scratch dir ${directory}`,
-    });
-  }
-  if (files.length === 1) return join(directory, files[0]!);
-
-  const sized = await Promise.all(
-    files.map(async (name) => ({
-      name,
-      size: await stat(join(directory, name))
-        .then((s) => s.size)
-        .catch(() => 0),
-    })),
-  );
-  sized.sort((a, b) => b.size - a.size);
-  return join(directory, sized[0]!.name);
-}
-
-export { lowerQualityAlternatives, sameHeightFallbackSelector, SeraError };
-
-const FORMAT_FALLBACK_ANSWERS = new Set([
-  'FORMAT_UNAVAILABLE',
-  'STREAM_403',
-  'CDN_DOWNLOAD_FAILURE',
-  'SOURCE_ERROR',
-]);
-
-const NON_FALLBACK_TRIM_CODES = new Set([
-  'TOO_LARGE',
-  'BLOCKED_ADDRESS',
-  'DRM_PROTECTED',
-  'PRIVATE_CONTENT',
-  'LOGIN_REQUIRED',
-  'AGE_RESTRICTED',
-  'GEO_RESTRICTED',
-]);
-
-function canUseRawInfoJson(
-  rawInfoUrl: string | undefined,
-  target: string,
-  resolvedUrl: string,
-  fetchTarget: string | undefined,
-  usePlaylistItem: boolean,
-): boolean {
-  if (rawInfoUrl !== undefined) {
-    return rawInfoUrl === target || (usePlaylistItem && rawInfoUrl === resolvedUrl);
-  }
-  return !fetchTarget || fetchTarget === resolvedUrl;
-}
-
-function shouldUsePlaylistItem(
-  resolved: ResolvedMedia,
-  item: ResolvedItem,
-  fetchTarget: string | undefined,
-): boolean {
-  if (resolved.items.length <= 1 && item.index <= 0) return false;
-  if (!fetchTarget || fetchTarget === resolved.url) return true;
-  const distinctTargets = new Set<string>();
-  let itemsWithThisTarget = 0;
-  for (const candidate of resolved.items) {
-    const itemTargets = new Set<string>();
-    for (const candidatePlan of candidate.plans) {
-      if (candidatePlan.fetch.via === 'ytdlp' && candidatePlan.fetch.target) {
-        itemTargets.add(candidatePlan.fetch.target);
-        distinctTargets.add(candidatePlan.fetch.target);
-      }
-    }
-    if (itemTargets.has(fetchTarget)) itemsWithThisTarget += 1;
-  }
-  if (resolved.metadata?.isCollectionTarget === true) {
-    return distinctTargets.size <= 1;
-  }
-  return itemsWithThisTarget > 1 && distinctTargets.size === 1;
-}
-
-function genericFallbackSelector(plan: DownloadPlan): string | undefined {
-  if (plan.fetch.via !== 'ytdlp') return undefined;
-  const selector = plan.fetch.selector.trim();
-  if (/\b(?:best|worst)(?:video|audio)?\b/i.test(selector)) return undefined;
-  if (plan.kind === 'audio') return 'bestaudio/best';
-  if (plan.kind === 'video') return 'bestvideo+bestaudio/best';
-  return undefined;
-}
-
-function sameHeightFallbackSelector(plan: DownloadPlan): string | undefined {
-  if (plan.kind !== 'video' || !plan.height || plan.fetch.via !== 'ytdlp') return undefined;
-  const selector = plan.fetch.selector.trim();
-  if (/\b(?:best|worst)(?:video|audio)?\b/i.test(selector)) return undefined;
-
-  const h = plan.height;
-  const plus = selector.indexOf('+');
-  const rawAudioId = plus >= 0 ? selector.slice(plus + 1).trim() : undefined;
-  const audioId = rawAudioId && /^[A-Za-z0-9_.-]+$/.test(rawAudioId) ? rawAudioId : undefined;
-
-  if (plan.container === 'mov') {
-    const vCodec = "[vcodec~='^(avc|h264|hev|hvc)']";
-    const aCodec = "[acodec~='^(mp4a|aac|ac-3|ec-3)']";
-    return audioId
-      ? [
-          `bestvideo[height=${h}][protocol^=http]${vCodec}+${audioId}`,
-          `bestvideo[height=${h}][protocol^=http]${vCodec}+bestaudio[protocol^=http]${aCodec}`,
-          `best[height=${h}][protocol^=http]${vCodec}`,
-          `bestvideo[height=${h}]${vCodec}+${audioId}`,
-          `bestvideo[height=${h}]${vCodec}+bestaudio${aCodec}`,
-          `best[height=${h}]${vCodec}`,
-        ].join('/')
-      : [
-          `best[height=${h}][protocol^=http]${vCodec}`,
-          `bestvideo[height=${h}][protocol^=http]${vCodec}`,
-          `best[height=${h}]${vCodec}`,
-          `bestvideo[height=${h}]${vCodec}`,
-        ].join('/');
-  }
-
-  if (plan.container === 'webm') {
-    const vCodec = "[vcodec~='^(vp9|vp09|vp8|av01)']";
-    return audioId
-      ? [
-          `bestvideo[height=${h}][protocol^=http]${vCodec}+${audioId}`,
-          `bestvideo[height=${h}][protocol^=http]${vCodec}+bestaudio[protocol^=http][acodec=opus]`,
-          `bestvideo[height=${h}][protocol^=http]+bestaudio[protocol^=http][acodec=opus]`,
-          `bestvideo[height=${h}][protocol^=http]+bestaudio[protocol^=http]`,
-          `best[height=${h}][protocol^=http]`,
-          `bestvideo[height=${h}]+${audioId}`,
-          `bestvideo[height=${h}]+bestaudio`,
-          `best[height=${h}]`,
-        ].join('/')
-      : [
-          `best[height=${h}][protocol^=http]${vCodec}`,
-          `best[height=${h}][protocol^=http]`,
-          `bestvideo[height=${h}][protocol^=http]${vCodec}`,
-          `bestvideo[height=${h}][protocol^=http]`,
-          `best[height=${h}]`,
-          `bestvideo[height=${h}]`,
-        ].join('/');
-  }
-
-  return audioId
-    ? [
-        `bestvideo[height=${h}][protocol^=http][vcodec^=avc]+${audioId}`,
-        `bestvideo[height=${h}][protocol^=http][ext=mp4]+${audioId}`,
-        `bestvideo[height=${h}][protocol^=http]+${audioId}`,
-        `bestvideo[height=${h}][protocol^=http][vcodec^=avc]+bestaudio[protocol^=http][acodec^=mp4a]`,
-        `bestvideo[height=${h}][protocol^=http][ext=mp4]+bestaudio[protocol^=http][acodec^=mp4a]`,
-        `bestvideo[height=${h}][protocol^=http]+bestaudio[protocol^=http][acodec^=mp4a]`,
-        `best[height=${h}][protocol^=http][ext=mp4]`,
-        `best[height=${h}][protocol^=http]`,
-        `bestvideo[height=${h}]+${audioId}`,
-        `bestvideo[height=${h}]+bestaudio[acodec^=mp4a]`,
-        `bestvideo[height=${h}]+bestaudio`,
-        `best[height=${h}]`,
-      ].join('/')
-    : [
-        `best[height=${h}][protocol^=http][ext=mp4]`,
-        `best[height=${h}][protocol^=http]`,
-        `bestvideo[height=${h}][protocol^=http][vcodec^=avc]+bestaudio[protocol^=http][acodec^=mp4a]`,
-        `bestvideo[height=${h}][protocol^=http]+bestaudio[protocol^=http][acodec^=mp4a]`,
-        `bestvideo[height=${h}][protocol^=http]`,
-        `best[height=${h}]`,
-        `bestvideo[height=${h}]+bestaudio`,
-        `bestvideo[height=${h}]`,
-      ].join('/');
-}
-
-function lowerQualityAlternatives(
-  item: ResolvedItem,
-  chosen: DownloadPlan,
-): readonly DownloadPlan[] {
-  const ceiling = chosen.height ?? Number.POSITIVE_INFINITY;
-  return item.plans
-    .filter(
-      (plan) =>
-        plan !== chosen &&
-        plan.kind === chosen.kind &&
-        planKey(plan) !== planKey(chosen) &&
-        (plan.height ?? 0) < ceiling,
-    )
-    .sort((a, b) => (b.height ?? 0) - (a.height ?? 0))
-    .slice(0, 2);
-}
-
-async function headOf(path: string): Promise<Buffer> {
-  try {
-    const handle = await open(path, 'r');
-    try {
-      const head = Buffer.alloc(SNIFF_BYTES);
-      const { bytesRead } = await handle.read(head, 0, SNIFF_BYTES, 0);
-      return head.subarray(0, bytesRead);
-    } finally {
-      await handle.close();
-    }
-  } catch {
-    return Buffer.alloc(0);
-  }
-}
-
-async function renameToActualFormat(path: string, claimed: string): Promise<string> {
-  const head = await headOf(path);
-  if (!head.length) return path;
-
-  const actual = sniffContainer(head);
-  if (actual === 'exe' && claimed !== 'exe') {
-    throw seraError('MEDIA_UNAVAILABLE', {
-      message: 'The source returned an unexpected file type instead of media.',
-      detail: 'downloaded payload has executable PE header',
-    });
-  }
-  if (!actual || !contradicts(claimed, actual)) return path;
-
-  const corrected = path.replace(/\.[^.]+$/, `.${actual}`);
-  await rename(path, corrected);
-  return corrected;
-}
-
-function remoteNetworkClassFor(
-  remoteBackend: string,
-  providerId: string,
-  needsInstagramSession: boolean,
-  remote: RemoteExtraction,
-): NetworkClass | undefined {
-  if (
-    remoteBackend === 'residential' ||
-    remoteBackend === 'datacenter' ||
-    remoteBackend === 'unknown'
-  ) {
-    return remoteBackend;
-  }
-  if (!needsInstagramSession) return undefined;
-  const statuses = typeof remote.status === 'function' ? remote.status() : [];
-  const sessionNodes = statuses.filter(
-    (node) =>
-      node.healthy &&
-      nodeSupportsProvider(node.providers, providerId) &&
-      (node.features ?? []).includes('instagram-session'),
-  );
-  if (!sessionNodes.length) return 'residential';
-  const classes = new Set(sessionNodes.map((node) => node.networkClass));
-  return classes.size === 1 ? sessionNodes[0]!.networkClass : undefined;
 }

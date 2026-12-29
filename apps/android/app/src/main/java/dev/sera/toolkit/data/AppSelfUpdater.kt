@@ -4,9 +4,9 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
-import android.net.Uri
 import android.os.Build
-import android.provider.Settings
+import dev.sera.shared.SharedApkInstallHelper
+import dev.sera.shared.SharedSha256Verifier
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -25,44 +25,15 @@ import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 object Sha256Verifier {
-    private val HEX_64_REGEX = Regex("^[a-f0-9]{64}$")
+    fun normalizeExpected(raw: String): String = SharedSha256Verifier.normalizeExpected(raw)
 
-    fun normalizeExpected(raw: String): String {
-        return raw.trim()
-            .removePrefix("sha256:")
-            .removePrefix("SHA256:")
-            .trim()
-            .lowercase()
-    }
+    fun isValidSha256(raw: String): Boolean = SharedSha256Verifier.isValidSha256(raw)
 
-    fun isValidSha256(raw: String): Boolean {
-        return HEX_64_REGEX.matches(normalizeExpected(raw))
-    }
+    fun computeHex(bytes: ByteArray): String = SharedSha256Verifier.computeHex(bytes)
 
-    fun computeHex(bytes: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-        return digest.joinToString("") { "%02x".format(it) }
-    }
+    fun computeHex(file: File): String = SharedSha256Verifier.computeHex(file)
 
-    fun computeHex(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        val buffer = ByteArray(65_536)
-        FileInputStream(file).use { input ->
-            while (true) {
-                val read = input.read(buffer)
-                if (read <= 0) break
-                digest.update(buffer, 0, read)
-            }
-        }
-        return digest.digest().joinToString("") { "%02x".format(it) }
-    }
-
-    fun matches(file: File, expectedHex: String): Boolean {
-        val expected = normalizeExpected(expectedHex)
-        if (!HEX_64_REGEX.matches(expected)) return false
-        if (!file.isFile) return false
-        return computeHex(file) == expected
-    }
+    fun matches(file: File, expectedHex: String): Boolean = SharedSha256Verifier.matches(file, expectedHex)
 }
 
 sealed interface ApkDownloadOutcome {
@@ -92,24 +63,10 @@ class AppSelfUpdater(
         .callTimeout(10, TimeUnit.MINUTES)
         .build()
 
-    fun canInstallPackages(context: Context): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.packageManager.canRequestPackageInstalls()
-        } else {
-            true
-        }
-    }
+    fun canInstallPackages(context: Context): Boolean = SharedApkInstallHelper.canInstallPackages(context)
 
-    fun createInstallUnknownAppsIntent(context: Context): Intent {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}"),
-            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        } else {
-            Intent(Settings.ACTION_SECURITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-    }
+    fun createInstallUnknownAppsIntent(context: Context): Intent =
+        SharedApkInstallHelper.createInstallUnknownAppsIntent(context)
 
     fun updatesDirectory(context: Context): File =
         File(context.applicationContext.filesDir, UPDATES_DIR_NAME)
@@ -369,26 +326,10 @@ class AppSelfUpdater(
         const val UPDATES_DIR_NAME: String = "updates"
         private const val PROGRESS_THROTTLE_MS = 80L
 
-        internal fun isSameOrigin(a: HttpUrl, b: HttpUrl): Boolean =
-            a.scheme.equals(b.scheme, ignoreCase = true) &&
-                a.host.equals(b.host, ignoreCase = true) &&
-                a.port == b.port
+        internal fun isSameOrigin(a: HttpUrl, b: HttpUrl): Boolean = SharedApkInstallHelper.isSameOrigin(a, b)
 
-        internal fun isZipMagicBytes(header: ByteArray): Boolean =
-            header.size >= 4 &&
-                header[0] == 0x50.toByte() &&
-                header[1] == 0x4B.toByte() &&
-                header[2] == 0x03.toByte() &&
-                header[3] == 0x04.toByte()
+        internal fun isZipMagicBytes(header: ByteArray): Boolean = SharedApkInstallHelper.isZipMagicBytes(header)
 
-        internal fun hasZipMagicHeader(file: File): Boolean {
-            if (!file.isFile || file.length() < 4L) return false
-            val header = ByteArray(4)
-            return runCatching {
-                FileInputStream(file).use { input ->
-                    input.read(header) == 4 && isZipMagicBytes(header)
-                }
-            }.getOrDefault(false)
-        }
+        internal fun hasZipMagicHeader(file: File): Boolean = SharedApkInstallHelper.hasZipMagicHeader(file)
     }
 }

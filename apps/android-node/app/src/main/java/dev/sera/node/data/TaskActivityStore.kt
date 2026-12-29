@@ -1,6 +1,7 @@
 package dev.sera.node.data
 
 import android.content.Context
+import androidx.compose.runtime.Immutable
 import dev.sera.node.model.RemoteTask
 import dev.sera.node.model.SeraJson
 import dev.sera.node.model.TaskActivityEntry
@@ -22,6 +23,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+@Immutable
 data class ActivitySyncState(
     val isRefreshing: Boolean = false,
     val lastSyncedAtMs: Long? = null,

@@ -4,22 +4,21 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
-import android.net.Uri
 import android.os.Build
-import android.provider.Settings
 import dev.sera.node.data.NodeLogStore
 import dev.sera.node.data.NodeSettings
 import dev.sera.node.extractor.withImmediateCancelHook
 import dev.sera.node.model.AndroidAppUpdateInfo
+import dev.sera.shared.SharedApkInstallHelper
+import dev.sera.shared.SharedSha256Verifier
+import dev.sera.shared.SharedUpdateVersionComparator
+import dev.sera.shared.awaitResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -33,7 +32,6 @@ import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resumeWithException
 
 private data class DownloadOriginTag(
     val scheme: String,
@@ -42,34 +40,13 @@ private data class DownloadOriginTag(
 )
 
 object Sha256Verifier {
-    fun normalizeExpected(raw: String): String {
-        return raw.trim().removePrefix("sha256:").removePrefix("SHA256:").trim().lowercase()
-    }
+    fun normalizeExpected(raw: String): String = SharedSha256Verifier.normalizeExpected(raw)
 
-    fun computeHex(bytes: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-        return digest.joinToString("") { "%02x".format(it) }
-    }
+    fun computeHex(bytes: ByteArray): String = SharedSha256Verifier.computeHex(bytes)
 
-    fun computeHex(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        val buffer = ByteArray(65_536)
-        FileInputStream(file).use { input ->
-            while (true) {
-                val read = input.read(buffer)
-                if (read <= 0) break
-                digest.update(buffer, 0, read)
-            }
-        }
-        return digest.digest().joinToString("") { "%02x".format(it) }
-    }
+    fun computeHex(file: File): String = SharedSha256Verifier.computeHex(file)
 
-    fun matches(file: File, expectedHex: String): Boolean {
-        val expected = normalizeExpected(expectedHex)
-        if (!Regex("^[a-f0-9]{64}$").matches(expected)) return false
-        if (!file.isFile) return false
-        return computeHex(file) == expected
-    }
+    fun matches(file: File, expectedHex: String): Boolean = SharedSha256Verifier.matches(file, expectedHex)
 }
 
 object UpdateVersionComparator {
@@ -78,31 +55,14 @@ object UpdateVersionComparator {
         currentVersionName: String,
         candidateVersionCode: Int,
         candidateVersionName: String? = null,
-    ): Boolean {
-        if (candidateVersionCode > currentVersionCode) return true
-        if (candidateVersionCode < currentVersionCode) return false
-        if (!candidateVersionName.isNullOrBlank()) {
-            return compareSemver(candidateVersionName, currentVersionName) > 0
-        }
-        return false
-    }
+    ): Boolean = SharedUpdateVersionComparator.isUpdateAvailable(
+        currentVersionCode = currentVersionCode,
+        currentVersionName = currentVersionName,
+        candidateVersionCode = candidateVersionCode,
+        candidateVersionName = candidateVersionName,
+    )
 
-    fun compareSemver(a: String, b: String): Int {
-        val pa = parseParts(a)
-        val pb = parseParts(b)
-        val maxLen = maxOf(pa.size, pb.size)
-        for (i in 0 until maxLen) {
-            val va = pa.getOrElse(i) { 0 }
-            val vb = pb.getOrElse(i) { 0 }
-            if (va != vb) return va.compareTo(vb)
-        }
-        return 0
-    }
-
-    private fun parseParts(raw: String): List<Int> {
-        val clean = raw.trim().removePrefix("v").substringBefore('-').substringBefore('+')
-        return clean.split('.').mapNotNull { it.trim().toIntOrNull() }
-    }
+    fun compareSemver(a: String, b: String): Int = SharedUpdateVersionComparator.compareSemver(a, b)
 }
 
 data class DownloadTarget(
@@ -160,24 +120,10 @@ class AppSelfUpdater(
         .callTimeout(15, TimeUnit.MINUTES)
         .build()
 
-    fun canInstallPackages(context: Context): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.packageManager.canRequestPackageInstalls()
-        } else {
-            true
-        }
-    }
+    fun canInstallPackages(context: Context): Boolean = SharedApkInstallHelper.canInstallPackages(context)
 
-    fun createInstallUnknownAppsIntent(context: Context): Intent {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}"),
-            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        } else {
-            Intent(Settings.ACTION_SECURITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-    }
+    fun createInstallUnknownAppsIntent(context: Context): Intent =
+        SharedApkInstallHelper.createInstallUnknownAppsIntent(context)
 
     suspend fun downloadAndVerifyApk(
         info: AndroidAppUpdateInfo,
@@ -326,31 +272,7 @@ class AppSelfUpdater(
         ApkDownloadOutcome.Failed(lastError)
     }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    private suspend fun awaitCall(call: Call): Response {
-        return suspendCancellableCoroutine { cont ->
-            cont.invokeOnCancellation {
-                call.cancel()
-            }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    if (!cont.isCancelled) {
-                        cont.resumeWithException(e)
-                    }
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    if (!cont.isActive) {
-                        response.close()
-                        return
-                    }
-                    cont.resume(response) { _, res, _ ->
-                        res.close()
-                    }
-                }
-            })
-        }
-    }
+    private suspend fun awaitCall(call: Call): Response = call.awaitResponse()
 
     suspend fun installApkWithPackageInstaller(
         context: Context,
@@ -436,10 +358,7 @@ class AppSelfUpdater(
             return trimmed.takeIf { token -> token.all { it.code in 0x21..0x7E } }
         }
 
-        private fun isSameOrigin(a: HttpUrl, b: HttpUrl): Boolean =
-            a.scheme.equals(b.scheme, ignoreCase = true) &&
-                a.host.equals(b.host, ignoreCase = true) &&
-                a.port == b.port
+        private fun isSameOrigin(a: HttpUrl, b: HttpUrl): Boolean = SharedApkInstallHelper.isSameOrigin(a, b)
 
         private fun isSafeRelativeProxyPath(path: String): Boolean {
             if (!path.startsWith("/") || path.startsWith("//") || path.contains('\\')) return false

@@ -47,9 +47,9 @@ import type {
 
 export const mediaKindSchema = z.enum(['video', 'audio', 'image', 'gif', 'file', 'unknown']);
 
-export const mediaInfoTypeSchema = z.enum(['single', 'collection', 'playlist']);
+const mediaInfoTypeSchema = z.enum(['single', 'collection', 'playlist']);
 
-export const containerFormatSchema = z.enum([
+const containerFormatSchema = z.enum([
   'mp4',
   'webm',
   'mov',
@@ -109,9 +109,9 @@ export const errorCodeSchema = z.enum([
   'INTERNAL',
 ]);
 
-export const packagingModeSchema = z.enum(['auto', 'zip', 'individual']);
+const packagingModeSchema = z.enum(['auto', 'zip', 'individual']);
 
-export const jobErrorSchema = z.object({
+const jobErrorSchema = z.object({
   code: errorCodeSchema,
   message: z.string(),
   hint: z.string().optional(),
@@ -122,7 +122,7 @@ export const apiErrorBodySchema = z.object({
   error: jobErrorSchema,
 });
 
-export const downloadOptionSchema = z.object({
+const _downloadOptionSchema = z.object({
   id: z.string(),
   itemId: z.string(),
   kind: z.enum(['video', 'audio', 'image', 'gif', 'file']),
@@ -197,7 +197,7 @@ const importedMediaSchema = z.object({
   accessibility_caption: z.string().max(2_000).optional(),
 });
 
-export const importedPostNodeSchema = importedMediaSchema.extend({
+const importedPostNodeSchema = importedMediaSchema.extend({
   carousel_media: z.array(importedMediaSchema).max(MAX_IMPORTED_ITEMS).optional(),
   user: z
     .object({
@@ -219,7 +219,7 @@ const timecode = z
   .max(9)
   .regex(TIMECODE_PATTERN, 'Use m:ss or h:mm:ss for the trim times.');
 
-export const trimRequestSchema = z
+const trimRequestSchema = z
   .object({ start: timecode.optional(), end: timecode.optional() })
   .superRefine((trim, context) => {
     const checked = checkTrim(trim);
@@ -251,12 +251,7 @@ export const createJobRequestSchema = z.object({
   subtitles: subtitleRequestSchema.optional(),
 });
 
-export const legalReportCategorySchema = z.enum([
-  'copyright',
-  'malware',
-  'illegal_content',
-  'other',
-]);
+const legalReportCategorySchema = z.enum(['copyright', 'malware', 'illegal_content', 'other']);
 
 export const legalReportRequestSchema = z.object({
   targetUrl: z
@@ -273,14 +268,7 @@ export const legalReportRequestSchema = z.object({
   goodFaithConfirmed: z.literal(true),
 });
 
-export const legalReportResponseSchema = z.object({
-  reportId: z.string(),
-  receivedAt: z.string(),
-  status: z.enum(['received', 'action_taken']),
-  mitigated: z.boolean().optional(),
-});
-
-export const providerCapabilitiesSchema = z.object({
+const providerCapabilitiesSchema = z.object({
   video: z.boolean(),
   image: z.boolean(),
   audio: z.boolean(),
@@ -297,7 +285,7 @@ export const providerCapabilitiesSchema = z.object({
   authRequiredFor: z.array(z.string()).optional(),
 });
 
-export const providerSummarySchema = z.object({
+const providerSummarySchema = z.object({
   id: z.string().min(1).max(32),
   label: z.string().min(1).max(64),
   hosts: z.array(z.string().min(1).max(256)),
@@ -305,7 +293,7 @@ export const providerSummarySchema = z.object({
   capabilities: providerCapabilitiesSchema,
 });
 
-export const nodeAvailabilitySchema = z.object({
+const nodeAvailabilitySchema = z.object({
   enabled: z.boolean(),
   totalNodes: z.number().int().nonnegative(),
   healthyNodes: z.number().int().nonnegative(),
@@ -349,7 +337,7 @@ export const safeExtractorArgSchema = z
   .regex(SAFE_EXTRACTOR_ARG_RE, 'Invalid extractor argument.')
   .refine((value) => !FORBIDDEN_EXTRACTOR_ARG_RE.test(value), 'Disallowed extractor argument.');
 
-export const safeYtdlpSelectorSchema = z
+const safeYtdlpSelectorSchema = z
   .string()
   .min(1)
   .max(500)
@@ -442,17 +430,17 @@ export const youtubeExtraArgsSchema = z
   .max(50)
   .refine(isSafeYoutubeExtraArgs, 'Contains disallowed or malformed yt-dlp extraArgs.');
 
-export const nodeNetworkClassSchema = z.enum(['datacenter', 'residential', 'unknown']);
+const nodeNetworkClassSchema = z.enum(['datacenter', 'residential', 'unknown']);
 
-export const nodeTransportSchema = z.enum(['wifi', 'cellular', 'other']);
+const nodeTransportSchema = z.enum(['wifi', 'cellular', 'other']);
 
 export const nodeRoleSchema = z.enum(['primary', 'backup']);
 
-export const nodeFeatureSchema = z.enum(['trim', 'subtitles', 'items', 'instagram-session']);
+const nodeFeatureSchema = z.enum(['trim', 'subtitles', 'items', 'instagram-session']);
 
-export const remoteTaskKindSchema = z.enum(['resolve', 'job']);
+const remoteTaskKindSchema = z.enum(['resolve', 'job']);
 
-export const remoteTaskItemSchema = z.object({
+const remoteTaskItemSchema = z.object({
   index: z.number().int().min(0).max(1000),
   sourceId: z.string().min(1).max(200).optional(),
 });
@@ -464,12 +452,12 @@ export const remoteTaskSubtitlesSchema = z.object({
   only: z.boolean(),
 });
 
-export const remoteTrimRangeSchema = z.object({
+const remoteTrimRangeSchema = z.object({
   start: z.number().min(0),
   end: z.number().positive().optional(),
 });
 
-export const taskRequesterSchema = z.object({
+const taskRequesterSchema = z.object({
   ip: z.string().min(1).max(64),
   place: z.string().min(1).max(160).optional(),
   countryCode: z
@@ -478,9 +466,9 @@ export const taskRequesterSchema = z.object({
     .optional(),
 });
 
-export const taskActivityStatusSchema = z.enum(['running', 'succeeded', 'failed', 'cancelled']);
+const taskActivityStatusSchema = z.enum(['running', 'succeeded', 'failed', 'cancelled']);
 
-export const taskActivityEntrySchema = z.object({
+const taskActivityEntrySchema = z.object({
   id: z.string().min(1).max(64),
   kind: remoteTaskKindSchema,
   status: taskActivityStatusSchema,
@@ -501,16 +489,17 @@ export const taskActivityEntrySchema = z.object({
   updatedAt: z.number().nonnegative(),
 });
 
-export const taskActivityResponseSchema = z.object({
+const _taskActivityResponseSchema = z.object({
   entries: z.array(taskActivityEntrySchema).max(250),
 });
 
-export const remoteTaskSchema = z.object({
+const _remoteTaskSchema = z.object({
   id: z.string().min(1).max(64),
   kind: remoteTaskKindSchema,
   url: httpUrlSchema,
   providerId: z.string().min(1).max(32),
   networkClass: nodeNetworkClassSchema.optional(),
+  preferredNodeId: z.string().min(1).max(64).optional(),
   planKeys: z.array(z.string().min(1).max(200)).max(100).optional(),
   items: z.array(remoteTaskItemSchema).max(100).optional(),
   filename: z.string().max(200).optional(),
@@ -523,7 +512,7 @@ export const remoteTaskSchema = z.object({
   createdAt: z.number().nonnegative(),
 });
 
-export const nodeNetworkScopeSchema = z.enum(['lan', 'isolated', 'public']);
+const nodeNetworkScopeSchema = z.enum(['lan', 'isolated', 'public']);
 
 export const claimSchema = z.object({
   nodeId: z.string().min(1).max(64),
@@ -555,6 +544,7 @@ export const dispatchSchema = z.object({
   items: z.array(remoteTaskItemSchema).max(100).optional(),
   filename: z.string().max(200).optional(),
   networkClass: nodeNetworkClassSchema.optional(),
+  preferredNodeId: z.string().min(1).max(64).optional(),
   trim: remoteTrimRangeSchema.optional(),
   requires: z.array(nodeFeatureSchema).max(5).optional(),
   avoid: z.array(z.string().min(1).max(64)).max(20).optional(),
@@ -617,6 +607,7 @@ export const resolvedPlanSchema = z.object({
   container: containerFormatSchema,
   label: z.string().min(1).max(64),
   detail: z.string().max(500).optional(),
+  directUrl: httpUrlSchema.optional(),
   width: z.number().int().positive().optional(),
   height: z.number().int().positive().optional(),
   fps: z.number().positive().optional(),
@@ -733,7 +724,7 @@ export const resolvedBodySchema = z.object({
 
 export const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i);
 
-export const ytdlpUpdateInfoSchema = z.object({
+const ytdlpUpdateInfoSchema = z.object({
   version: z.string().min(1).max(64),
   assetName: z.string().min(1).max(128),
   sha256: sha256Schema.optional(),
@@ -741,7 +732,7 @@ export const ytdlpUpdateInfoSchema = z.object({
   proxyPath: z.string().min(1).max(256),
 });
 
-export const androidNodeAppUpdateInfoSchema = z.object({
+const androidNodeAppUpdateInfoSchema = z.object({
   versionCode: z.number().int().positive(),
   versionName: z.string().min(1).max(64),
   sha256: sha256Schema,
@@ -764,7 +755,7 @@ export const youtubeHotConfigSchema = z.object({
   potProviderUrl: httpUrlSchema.optional(),
 });
 
-export const instagramHotConfigSchema = z.object({
+const instagramHotConfigSchema = z.object({
   webApiAppId: z.string().min(1).max(64),
   userAgent: z.string().min(1).max(512),
   cdnHosts: z.array(z.string().min(1).max(256)).min(1).max(50),
@@ -774,7 +765,7 @@ export const instagramHotConfigSchema = z.object({
     .max(10),
 });
 
-export const providerHotConfigSchema = z.object({
+const providerHotConfigSchema = z.object({
   youtube: youtubeHotConfigSchema,
   instagram: instagramHotConfigSchema,
 });
@@ -837,7 +828,7 @@ type _ResolveMatches = Assert<
   SameShape<z.infer<typeof resolveRequestSchema>, Writable<ResolveRequest>>
 >;
 type _OptionMatches = Assert<
-  SameShape<z.infer<typeof downloadOptionSchema>, Writable<DownloadOption>>
+  SameShape<z.infer<typeof _downloadOptionSchema>, Writable<DownloadOption>>
 >;
 type _CreateJobMatches = Assert<
   SameShape<
@@ -870,7 +861,7 @@ type _RemoteTaskSubtitlesMatches = Assert<
   SameShape<z.infer<typeof remoteTaskSubtitlesSchema>, DeepMutable<RemoteTaskSubtitles>>
 >;
 type _RemoteTaskMatches = Assert<
-  SameShape<z.infer<typeof remoteTaskSchema>, DeepMutable<RemoteTask>>
+  SameShape<z.infer<typeof _remoteTaskSchema>, DeepMutable<RemoteTask>>
 >;
 type _ClaimMatches = Assert<
   SameShape<z.infer<typeof claimSchema>, DeepMutable<ExtractionNodeClaim>>
@@ -930,5 +921,5 @@ type _TaskActivityEntryMatches = Assert<
   SameShape<z.infer<typeof taskActivityEntrySchema>, DeepMutable<TaskActivityEntry>>
 >;
 type _TaskActivityResponseMatches = Assert<
-  SameShape<z.infer<typeof taskActivityResponseSchema>, DeepMutable<TaskActivityResponse>>
+  SameShape<z.infer<typeof _taskActivityResponseSchema>, DeepMutable<TaskActivityResponse>>
 >;

@@ -1,5 +1,6 @@
 package dev.sera.node.ui
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -46,24 +47,26 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.sera.node.R
 import dev.sera.node.data.LogEntry
 import dev.sera.node.data.LogLevel
 import dev.sera.node.ui.theme.LocalSeraPalette
 import kotlinx.coroutines.launch
 
-private enum class LogFilter(val label: String) {
-    ALL("All"),
-    NODE("Node"),
-    YTDLP("yt-dlp"),
-    UPDATER("Updater"),
-    NET("Network"),
-    WARNINGS("Warnings"),
-    ERRORS("Errors"),
+private enum class LogFilter(@StringRes val labelRes: Int) {
+    ALL(R.string.logs_filter_all),
+    NODE(R.string.logs_filter_node),
+    YTDLP(R.string.logs_filter_ytdlp),
+    UPDATER(R.string.logs_filter_updater),
+    NET(R.string.logs_filter_network),
+    WARNINGS(R.string.logs_filter_warnings),
+    ERRORS(R.string.logs_filter_errors),
 }
 
 @Composable
@@ -137,7 +140,7 @@ fun LogsScreen(
         OutlinedTextField(
             value = searchQuery,
             onValueChange = { searchQuery = it },
-            placeholder = { Text("Search logs by tag, task, or message") },
+            placeholder = { Text(stringResource(R.string.logs_search_placeholder)) },
             leadingIcon = {
                 Icon(
                     imageVector = Icons.Rounded.Search,
@@ -150,7 +153,7 @@ fun LogsScreen(
                     IconButton(onClick = { searchQuery = "" }) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
-                            contentDescription = "Clear search",
+                            contentDescription = stringResource(R.string.cd_clear_search),
                         )
                     }
                 }
@@ -173,7 +176,7 @@ fun LogsScreen(
                 FilterChip(
                     selected = selectedFilter == filter,
                     onClick = { selectedFilterName = filter.name },
-                    label = { Text(filter.label) },
+                    label = { Text(stringResource(filter.labelRes)) },
                 )
             }
         }
@@ -186,7 +189,7 @@ fun LogsScreen(
             FilterChip(
                 selected = autoScroll,
                 onClick = { autoScroll = !autoScroll },
-                label = { Text("Auto-scroll") },
+                label = { Text(stringResource(R.string.logs_auto_scroll)) },
             )
             Text(
                 text = if (selectedFilter == LogFilter.ALL && trimmedQuery.isEmpty()) {
@@ -210,7 +213,7 @@ fun LogsScreen(
             ) {
                 Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Copy")
+                Text(stringResource(R.string.action_copy))
             }
             OutlinedButton(
                 onClick = onClearLogs,
@@ -219,7 +222,7 @@ fun LogsScreen(
             ) {
                 Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Clear")
+                Text(stringResource(R.string.action_clear))
             }
         }
 
@@ -237,7 +240,9 @@ fun LogsScreen(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = if (logs.isEmpty()) "No log entries yet" else "No matching log entries",
+                        text = stringResource(
+                            if (logs.isEmpty()) R.string.logs_empty_default else R.string.logs_empty_filtered,
+                        ),
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.inkMuted,
                     )
@@ -273,11 +278,11 @@ fun LogsScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = "Jump to latest logs",
+                                contentDescription = stringResource(R.string.cd_jump_latest_logs),
                                 modifier = Modifier.size(18.dp),
                             )
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("Latest")
+                            Text(stringResource(R.string.logs_action_latest))
                         }
                     }
                 }

@@ -37,7 +37,7 @@ export function extractShareRedirectFromHtml(html: string): string | undefined {
   return undefined;
 }
 
-export interface InstagramCandidate {
+interface InstagramCandidate {
   readonly url?: string;
   readonly width?: number;
   readonly height?: number;
@@ -56,7 +56,7 @@ export interface InstagramNode {
   readonly caption?: { readonly text?: string };
 }
 
-export interface InstagramOembed {
+interface InstagramOembed {
   readonly title?: string;
   readonly author_name?: string;
   readonly author_url?: string;
@@ -187,7 +187,7 @@ function thumbnailCandidate(
 }
 
 function containerFor(url: string, fallback: ContainerFormat): ContainerFormat {
-  let pathname = url;
+  let pathname: string;
   try {
     const parsed = new URL(url);
     pathname = parsed.pathname;
@@ -196,7 +196,9 @@ function containerFor(url: string, fallback: ContainerFormat): ContainerFormat {
     if (stp.includes('dst-webp')) return 'webp';
     if (stp.includes('dst-png')) return 'png';
     if (stp.includes('dst-avif')) return 'avif';
-  } catch {}
+  } catch {
+    pathname = url;
+  }
   const extension = /\.([a-z0-9]{2,5})(?:[?#]|$)/i.exec(pathname)?.[1]?.toLowerCase();
   if (extension === 'jpeg' || extension === 'jpg') return 'jpg';
   if (extension === 'png' || extension === 'webp' || extension === 'avif') return extension;
@@ -214,7 +216,7 @@ export interface ImportedEntry {
   readonly d?: number;
 }
 
-export interface InstagramSlide {
+interface InstagramSlide {
   readonly entry: ImportedEntry;
   readonly title: string;
   readonly thumbnailUrl?: string;
@@ -270,7 +272,7 @@ export function slidesFrom(node: InstagramNode, limit: number): InstagramSlide[]
     .filter((slide): slide is InstagramSlide => slide !== undefined);
 }
 
-export function itemFromEntry(entry: ImportedEntry, index: number): ResolvedItem {
+function itemFromEntry(entry: ImportedEntry, index: number): ResolvedItem {
   const dimensions = {
     ...(entry.w ? { width: entry.w } : {}),
     ...(entry.h ? { height: entry.h } : {}),

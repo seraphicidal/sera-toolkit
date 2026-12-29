@@ -6,8 +6,10 @@ import dev.sera.node.model.SeraJson
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrl
 
+private const val INSTAGRAM_SHARE_HOP_TIMEOUT_MS = 4_000L
+private const val INSTAGRAM_SHARE_MAX_BYTES = 128L * 1024L
 private val INSTAGRAM_SHARE_AGENTS = listOf(INSTAGRAM_EMBED_AGENT, "curl/8.7.1")
 private val SHARE_LINK_TAG_REGEX = Regex("""<link\b[^>]*>""", RegexOption.IGNORE_CASE)
 private val SHARE_META_TAG_REGEX = Regex("""<meta\b[^>]*>""", RegexOption.IGNORE_CASE)
@@ -172,14 +174,15 @@ class InstagramExtractor(
         context: ExtractionExecutionContext,
     ): HttpUrl {
         var current = url
+        val hopTimeoutMs = minOf(context.resolveTimeoutMs, INSTAGRAM_SHARE_HOP_TIMEOUT_MS)
         for (hop in 0 until 4) {
             var location: String? = null
             for (userAgent in INSTAGRAM_SHARE_AGENTS) {
                 val response = httpFetcher.fetchNoFollow(
                     url = current,
-                    maxBytes = 256L * 1024L,
+                    maxBytes = INSTAGRAM_SHARE_MAX_BYTES,
                     allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
-                    timeoutMs = context.resolveTimeoutMs,
+                    timeoutMs = hopTimeoutMs,
                     userAgent = userAgent,
                     isCancelled = context.isCancelled,
                 )
@@ -202,7 +205,7 @@ class InstagramExtractor(
                     val fromNext = try {
                         validateShareCandidate(
                             nextParam,
-                            "https://www.instagram.com/".toHttpUrlOrNull()!!,
+                            "https://www.instagram.com/".toHttpUrl(),
                             context,
                         )
                     } catch (error: SeraException) {
@@ -247,7 +250,7 @@ class InstagramExtractor(
         if (mediaId == null) {
             throw seraError(SeraErrorCode.UNSUPPORTED_SOURCE, detail = "instagram: no shortcode")
         }
-        val endpoint = "https://www.instagram.com/api/v1/media/$mediaId/info/".toHttpUrlOrNull()!!
+        val endpoint = "https://www.instagram.com/api/v1/media/$mediaId/info/".toHttpUrl()
 
         val igConfig = context.hotConfig?.instagram
         val appId = igConfig?.webApiAppId?.takeIf { it.isNotBlank() } ?: INSTAGRAM_APP_ID

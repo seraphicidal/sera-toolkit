@@ -341,10 +341,12 @@ export abstract class YtdlpProvider implements MediaProvider {
   protected fallbackTitle(url: URL): string {
     const segment = url.pathname.split('/').filter(Boolean).pop();
     if (!segment) return this.label;
-    let decoded = segment;
+    let decoded: string;
     try {
       decoded = decodeURIComponent(segment);
-    } catch {}
+    } catch {
+      decoded = segment;
+    }
     return decoded.replace(/[-_]+/g, ' ');
   }
 }
@@ -568,7 +570,7 @@ function buildFallbackPlans(
   ];
 }
 
-export function collectEntries(info: YtdlpInfo): YtdlpInfo[] {
+function collectEntries(info: YtdlpInfo): YtdlpInfo[] {
   if (!info.entries?.length) return [info];
   const out: YtdlpInfo[] = [];
   for (const entry of info.entries) {
@@ -582,7 +584,7 @@ export function collectEntries(info: YtdlpInfo): YtdlpInfo[] {
   return out.length ? out : [info];
 }
 
-export function pickThumbnail(info: YtdlpInfo): string | undefined {
+function pickThumbnail(info: YtdlpInfo): string | undefined {
   const direct = str(info.thumbnail);
   const candidates = (info.thumbnails ?? []).filter((t): t is YtdlpThumbnail & { url: string } =>
     Boolean(t?.url),
@@ -597,7 +599,7 @@ export function pickThumbnail(info: YtdlpInfo): string | undefined {
   return [...candidates].sort((a, b) => score(b) - score(a))[0]?.url ?? direct;
 }
 
-export function parseTimestamp(info: YtdlpInfo): string | undefined {
+function parseTimestamp(info: YtdlpInfo): string | undefined {
   const epoch = num(info.timestamp) ?? num(info.release_timestamp);
   if (epoch !== undefined && Number.isFinite(epoch) && epoch > 0 && epoch < 8_640_000_000_000) {
     return new Date(epoch * 1000).toISOString();
@@ -609,9 +611,7 @@ export function parseTimestamp(info: YtdlpInfo): string | undefined {
   return undefined;
 }
 
-export function buildMetadata(
-  info: YtdlpInfo,
-): Record<string, string | number | boolean> | undefined {
+function buildMetadata(info: YtdlpInfo): Record<string, string | number | boolean> | undefined {
   const metadata: Record<string, string | number | boolean> = {};
   const views = num(info.view_count);
   const likes = num(info.like_count);

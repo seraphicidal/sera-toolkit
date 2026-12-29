@@ -2,7 +2,7 @@ import type { ImportRequest } from '@sera/contracts/types';
 
 export const FRAGMENT_VERSION = '2';
 
-export const MAX_IMPORT_FRAGMENT_LENGTH = 65_536;
+const MAX_IMPORT_FRAGMENT_LENGTH = 65_536;
 
 const IMPORT_MEDIA_HOSTS = ['cdninstagram.com', 'fbcdn.net'];
 
@@ -78,19 +78,25 @@ function mediaUrlsOf(node: unknown): string[] {
   return out;
 }
 
-export type ImportFragment =
+type ImportFragment =
   | { readonly ok: true; readonly request: ImportRequest }
   | { readonly ok: false; readonly reason: 'off-cdn' | 'too-large' };
 
 const IMPORT_FRAGMENT_PATTERN = /[#&](?:v|p)=/;
 
+function stripWindowHash(target: Window): void {
+  try {
+    target.history.replaceState(null, '', target.location.pathname + target.location.search);
+  } catch {
+    return;
+  }
+}
+
 export function readImportFragment(target: Window): ImportFragment | undefined {
   const hash = target.location.hash;
   if (!IMPORT_FRAGMENT_PATTERN.test(hash)) return undefined;
 
-  try {
-    target.history.replaceState(null, '', target.location.pathname + target.location.search);
-  } catch {}
+  stripWindowHash(target);
 
   if (!new RegExp(`[#&]v=${FRAGMENT_VERSION}(?:&|$)`).test(hash)) return undefined;
   const tooLong = hash.length > MAX_IMPORT_FRAGMENT_LENGTH;

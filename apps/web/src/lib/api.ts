@@ -37,10 +37,16 @@ interface MediaCacheEntry {
   readonly fetchRef: typeof fetch;
 }
 
+interface MediaPrefetchEntry {
+  readonly promise: Promise<MediaInfo>;
+  readonly controller: AbortController;
+  readonly fetchRef: typeof fetch;
+}
+
 let serviceInfoCache: ServiceInfoCacheEntry | undefined;
 let serviceInfoInFlight: ServiceInfoInFlight | undefined;
 const mediaCache = new Map<string, MediaCacheEntry>();
-const mediaPrefetchInFlight = new Map<string, AbortController>();
+const mediaPrefetchInFlight = new Map<string, MediaPrefetchEntry>();
 
 export function resetServiceInfoCache(): void {
   serviceInfoCache = undefined;
@@ -48,14 +54,6 @@ export function resetServiceInfoCache(): void {
     serviceInfoInFlight.controller.abort();
     serviceInfoInFlight = undefined;
   }
-}
-
-export function resetMediaCache(): void {
-  mediaCache.clear();
-  for (const controller of mediaPrefetchInFlight.values()) {
-    controller.abort();
-  }
-  mediaPrefetchInFlight.clear();
 }
 
 export function seedServiceInfoCache(data: ServiceInfo): void {
@@ -310,17 +308,64 @@ function setCachedMedia(key: string, data: MediaInfo, fetchRef: typeof fetch): v
   }
 }
 
+function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(createAbortError(signal));
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      reject(createAbortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
+}
+
 export async function resolveMedia(
   url: string,
   signal?: AbortSignal,
   options?: { readonly force?: boolean },
 ): Promise<MediaInfo> {
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
   const key = url.trim();
-  if (!options?.force) {
+  const fetchRef = globalThis.fetch;
+  if (options?.force) {
+    const stale = mediaPrefetchInFlight.get(key);
+    if (stale) {
+      stale.controller.abort();
+      mediaPrefetchInFlight.delete(key);
+    }
+  } else {
     const cached = getCachedMedia(key);
     if (cached) return cached;
+    const inFlight = mediaPrefetchInFlight.get(key);
+    if (inFlight?.fetchRef === fetchRef && !inFlight.controller.signal.aborted) {
+      try {
+        return await awaitWithSignal(inFlight.promise, signal);
+      } catch (caught) {
+        if (signal?.aborted || !inFlight.controller.signal.aborted) {
+          throw caught;
+        }
+      }
+    }
   }
-  const fetchRef = globalThis.fetch;
   const data = await callWithTimeout<MediaInfo>(
     '/api/media/info',
     RESOLVE_TIMEOUT_MS,
@@ -336,11 +381,16 @@ export async function resolveMedia(
 
 export function prefetchMedia(url: string): void {
   const key = url.trim();
-  if (!key || getCachedMedia(key) || mediaPrefetchInFlight.has(key)) return;
-  const controller = new AbortController();
-  mediaPrefetchInFlight.set(key, controller);
   const fetchRef = globalThis.fetch;
-  void callWithTimeout<MediaInfo>(
+  if (!key || getCachedMedia(key)) return;
+  const existing = mediaPrefetchInFlight.get(key);
+  if (existing) {
+    if (existing.fetchRef === fetchRef && !existing.controller.signal.aborted) return;
+    existing.controller.abort();
+    mediaPrefetchInFlight.delete(key);
+  }
+  const controller = new AbortController();
+  const promise = callWithTimeout<MediaInfo>(
     '/api/media/info',
     RESOLVE_TIMEOUT_MS,
     {
@@ -353,13 +403,15 @@ export function prefetchMedia(url: string): void {
       if (!controller.signal.aborted) {
         setCachedMedia(key, data, fetchRef);
       }
+      return data;
     })
-    .catch(() => undefined)
     .finally(() => {
-      if (mediaPrefetchInFlight.get(key) === controller) {
+      if (mediaPrefetchInFlight.get(key)?.controller === controller) {
         mediaPrefetchInFlight.delete(key);
       }
     });
+  void promise.catch(() => undefined);
+  mediaPrefetchInFlight.set(key, { promise, controller, fetchRef });
 }
 
 export function importMedia(request: ImportRequest, signal?: AbortSignal): Promise<MediaInfo> {

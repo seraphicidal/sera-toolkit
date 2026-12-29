@@ -226,7 +226,7 @@ export function recommendedLabel(
   return recommended ?? fallback;
 }
 
-export interface QualityLabelSummary {
+interface QualityLabelSummary {
   readonly label: string;
   readonly option: DownloadOption;
   readonly sizeBytes?: number;
@@ -308,7 +308,7 @@ export function summarizeQualityLabels(
   return summaries;
 }
 
-export interface ResolvedSelection {
+interface ResolvedSelection {
   readonly optionIds: string[];
   readonly totalBytes?: number;
   readonly anyApproximate: boolean;

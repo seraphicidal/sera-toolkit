@@ -22,12 +22,16 @@ import dev.sera.toolkit.domain.runCatchingCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
@@ -163,6 +167,7 @@ class DownloadWorker(
 
     companion object {
         internal const val PROGRESS_NOTIFICATION_THROTTLE_MS = 600L
+        internal const val DEFAULT_MAX_CONCURRENT_TASKS = 3
         private val orphanCleanupStarted = AtomicBoolean(false)
 
         private data class TaskMetadataPatch(
@@ -177,6 +182,13 @@ class DownloadWorker(
             val statusText: String,
             val percent: Int,
             val indeterminate: Boolean,
+        )
+
+        private data class ClaimOutcome(
+            val task: DownloadTaskRecord?,
+            val hasMoreQueued: Boolean,
+            val retryRequested: Boolean = false,
+            val stopQueue: Boolean = false,
         )
 
         internal suspend fun runDownloadQueue(
@@ -214,10 +226,9 @@ class DownloadWorker(
                 hint: String?,
             ) -> Unit,
             nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+            maxConcurrency: Int = DEFAULT_MAX_CONCURRENT_TASKS,
         ): Result {
-            if (!coordinator.hasActiveTasks()) {
-                onCleanupOrphanedPending()
-            }
+            val concurrency = maxConcurrency.coerceAtLeast(1)
 
             taskStore.updateDownloadTasks { tasks ->
                 tasks.map { task ->
@@ -229,9 +240,12 @@ class DownloadWorker(
                 }
             }
 
+            val foregroundMutex = Mutex()
             var enteredForeground = false
+            val shouldRetry = AtomicBoolean(false)
+            val stopClaiming = AtomicBoolean(false)
 
-            while (true) {
+            suspend fun claimNextTask(): ClaimOutcome {
                 val currentSettings = taskStore.currentSettings()
                 if (currentSettings.wifiOnly && isNetworkMetered()) {
                     val hasQueued = taskStore.currentDownloadTasks().any {
@@ -239,26 +253,29 @@ class DownloadWorker(
                     }
                     if (hasQueued) {
                         if (constrainedUnmetered) {
-                            return Result.retry()
+                            return ClaimOutcome(null, hasMoreQueued = false, retryRequested = true, stopQueue = true)
                         }
                         coordinator.scheduleWorker(wifiOnly = true, replaceIfIdle = true)
                     }
-                    return Result.success()
+                    return ClaimOutcome(null, hasMoreQueued = false, stopQueue = true)
                 }
+
                 var claimedTask: DownloadTaskRecord? = null
+                var hasMoreQueued = false
                 try {
                     taskStore.updateDownloadTasks { tasks ->
                         claimedTask?.let { coordinator.finishTask(it.id) }
                         claimedTask = null
-                        val candidate = tasks
-                            .filter {
-                                it.status == DownloadTaskStatus.QUEUED &&
-                                    !coordinator.isTaskCancelledByUser(it.id)
-                            }
-                            .minByOrNull { it.createdAtEpochMs }
+                        hasMoreQueued = false
+                        val queued = tasks.filter {
+                            it.status == DownloadTaskStatus.QUEUED &&
+                                !coordinator.isTaskCancelledByUser(it.id)
+                        }
+                        val candidate = queued.minByOrNull { it.createdAtEpochMs }
                         if (candidate == null) {
                             tasks
                         } else {
+                            hasMoreQueued = queued.size > 1
                             val running = candidate.copy(
                                 status = DownloadTaskStatus.RUNNING,
                                 step = "Starting…",
@@ -281,82 +298,183 @@ class DownloadWorker(
                             }
                         }
                         coordinator.finishTask(orphaned.id)
-                        if (!userCancelled) {
-                            return Result.retry()
-                        }
-                        return Result.success()
+                        return ClaimOutcome(
+                            task = null,
+                            hasMoreQueued = false,
+                            retryRequested = !userCancelled,
+                            stopQueue = true,
+                        )
                     }
                     throw e
                 } catch (t: Throwable) {
                     claimedTask?.let { coordinator.finishTask(it.id) }
                     throw t
                 }
-
-                val nextTask = claimedTask ?: break
-
-                try {
-                    if (coordinator.isTaskCancelledByUser(nextTask.id)) {
-                        continue
-                    }
-
-                    val initialNotifyAtMonoMs = nowMillis()
-                    if (!enteredForeground) {
-                        val fgResult = runCatchingCancellable {
-                            onSetForeground(
-                                nextTask.id,
-                                nextTask.title,
-                                nextTask.step,
-                                0,
-                                true,
-                            )
-                        }
-                        if (fgResult.isSuccess) {
-                            enteredForeground = true
-                        }
-                    } else {
-                        runCatchingCancellable {
-                            onUpdateProgressNotification(
-                                nextTask.id,
-                                nextTask.title,
-                                nextTask.step,
-                                0,
-                                true,
-                            )
-                        }
-                    }
-
-                    if (coordinator.isTaskCancelledByUser(nextTask.id)) {
-                        continue
-                    }
-
-                    executeSingleTask(
-                        task = nextTask,
-                        pipeline = pipeline,
-                        taskStore = taskStore,
-                        coordinator = coordinator,
-                        initialNotificationAtMonoMs = initialNotifyAtMonoMs,
-                        onUpdateProgressNotification = onUpdateProgressNotification,
-                        onPostCompletion = onPostCompletion,
-                        onPostFailure = onPostFailure,
-                        nowMillis = nowMillis,
-                    )
-                } catch (e: CancellationException) {
-                    val userCancelled = coordinator.isTaskCancelledByUser(nextTask.id)
-                    if (!userCancelled) {
-                        withContext(NonCancellable) {
-                            requeueIfStillRunning(taskStore, nextTask.id)
-                        }
-                        return Result.retry()
-                    }
-                    if (!currentCoroutineContext().isActive) {
-                        return Result.success()
-                    }
-                } finally {
-                    coordinator.finishTask(nextTask.id)
-                }
+                return ClaimOutcome(task = claimedTask, hasMoreQueued = hasMoreQueued)
             }
 
-            return Result.success()
+            try {
+                coroutineScope {
+                    val cleanupJob = if (!coordinator.hasActiveTasks()) {
+                        launch(Dispatchers.IO) {
+                            runCatchingCancellable { onCleanupOrphanedPending() }
+                        }
+                    } else {
+                        null
+                    }
+                    val slotEvents = Channel<Unit>(Channel.CONFLATED)
+                    val queueWatcherJob = launch {
+                        taskStore.tasks.collect { tasks ->
+                            if (
+                                !stopClaiming.get() &&
+                                tasks.any {
+                                    it.status == DownloadTaskStatus.QUEUED &&
+                                        !coordinator.isTaskCancelledByUser(it.id)
+                                }
+                            ) {
+                                slotEvents.trySend(Unit)
+                            }
+                        }
+                    }
+                    val activeJobs = mutableSetOf<Job>()
+                    try {
+                        while (true) {
+                            activeJobs.removeAll { it.isCompleted }
+
+                            while (!stopClaiming.get() && activeJobs.size < concurrency) {
+                                val claim = claimNextTask()
+                                if (claim.retryRequested) {
+                                    shouldRetry.set(true)
+                                }
+                                if (claim.stopQueue) {
+                                    stopClaiming.set(true)
+                                    break
+                                }
+                                val nextTask = claim.task ?: break
+                                if (coordinator.isTaskCancelledByUser(nextTask.id)) {
+                                    coordinator.finishTask(nextTask.id)
+                                    if (!claim.hasMoreQueued) break
+                                    continue
+                                }
+
+                                val initialNotifyAtMonoMs = nowMillis()
+                                val promotedOk = try {
+                                    foregroundMutex.withLock {
+                                        if (!enteredForeground) {
+                                            val fgResult = runCatchingCancellable {
+                                                onSetForeground(
+                                                    nextTask.id,
+                                                    nextTask.title,
+                                                    nextTask.step,
+                                                    0,
+                                                    true,
+                                                )
+                                            }
+                                            if (fgResult.isSuccess) {
+                                                enteredForeground = true
+                                            }
+                                        } else {
+                                            runCatchingCancellable {
+                                                onUpdateProgressNotification(
+                                                    nextTask.id,
+                                                    nextTask.title,
+                                                    nextTask.step,
+                                                    0,
+                                                    true,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    true
+                                } catch (e: CancellationException) {
+                                    val userCancelled = coordinator.isTaskCancelledByUser(nextTask.id)
+                                    if (!userCancelled) {
+                                        withContext(NonCancellable) {
+                                            requeueIfStillRunning(taskStore, nextTask.id)
+                                        }
+                                        shouldRetry.set(true)
+                                        stopClaiming.set(true)
+                                    }
+                                    coordinator.finishTask(nextTask.id)
+                                    if (!currentCoroutineContext().isActive) {
+                                        throw e
+                                    }
+                                    false
+                                }
+                                if (!promotedOk) break
+
+                                if (coordinator.isTaskCancelledByUser(nextTask.id)) {
+                                    coordinator.finishTask(nextTask.id)
+                                    if (!claim.hasMoreQueued) break
+                                    continue
+                                }
+
+                                val runnerJob = launch {
+                                    try {
+                                        executeSingleTask(
+                                            task = nextTask,
+                                            pipeline = pipeline,
+                                            taskStore = taskStore,
+                                            coordinator = coordinator,
+                                            initialNotificationAtMonoMs = initialNotifyAtMonoMs,
+                                            onUpdateProgressNotification = onUpdateProgressNotification,
+                                            onPostCompletion = onPostCompletion,
+                                            onPostFailure = onPostFailure,
+                                            nowMillis = nowMillis,
+                                        )
+                                    } catch (e: CancellationException) {
+                                        val userCancelled = coordinator.isTaskCancelledByUser(nextTask.id)
+                                        if (!userCancelled) {
+                                            withContext(NonCancellable) {
+                                                requeueIfStillRunning(taskStore, nextTask.id)
+                                            }
+                                            shouldRetry.set(true)
+                                            stopClaiming.set(true)
+                                        }
+                                        if (!currentCoroutineContext().isActive) {
+                                            throw e
+                                        }
+                                    } finally {
+                                        coordinator.finishTask(nextTask.id)
+                                        slotEvents.trySend(Unit)
+                                    }
+                                }
+                                activeJobs.add(runnerJob)
+                                if (!claim.hasMoreQueued) break
+                            }
+
+                            activeJobs.removeAll { it.isCompleted }
+                            if (activeJobs.isEmpty()) {
+                                if (stopClaiming.get()) break
+                                val anyRemaining = taskStore.currentDownloadTasks().any {
+                                    it.status == DownloadTaskStatus.QUEUED &&
+                                        !coordinator.isTaskCancelledByUser(it.id)
+                                }
+                                if (!anyRemaining) break
+                            } else if (stopClaiming.get()) {
+                                activeJobs.toList().forEach { it.join() }
+                                break
+                            } else {
+                                slotEvents.receive()
+                            }
+                        }
+                    } finally {
+                        queueWatcherJob.cancel()
+                        cleanupJob?.cancel()
+                        slotEvents.close()
+                    }
+                }
+            } catch (e: CancellationException) {
+                if (shouldRetry.get()) {
+                    return Result.retry()
+                }
+                if (!currentCoroutineContext().isActive) {
+                    return Result.success()
+                }
+                throw e
+            }
+
+            return if (shouldRetry.get()) Result.retry() else Result.success()
         }
 
         private suspend fun requeueIfStillRunning(

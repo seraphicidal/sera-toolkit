@@ -96,7 +96,9 @@ export class TwitterProvider extends YtdlpProvider {
           html += text;
           if (html.length > 64 * 1024) break;
         }
-      } catch {}
+      } catch {
+        html = '';
+      }
       discard(response.body);
       const match =
         /content=["']\d+;\s*url=([^"'>]+)["']/i.exec(html) ??
@@ -172,32 +174,16 @@ export class TwitterProvider extends YtdlpProvider {
     _url: URL,
     _context: ProviderContext,
   ): readonly ExtractionStrategy[] {
-    let prefetchedFx: Promise<ResolvedMedia> | undefined;
-    const fxFor = (target: URL, ctx: ProviderContext): Promise<ResolvedMedia> => {
-      if (!prefetchedFx) {
-        prefetchedFx = this.viaFxTwitter(target, ctx);
-        prefetchedFx.catch(() => undefined);
-      }
-      return prefetchedFx;
-    };
-
     return [
       {
-        id: 'syndication',
-        label: "the endpoint X's embed widget calls",
-        run: (target, ctx) => {
-          void fxFor(target, ctx);
-          return this.viaSyndication(target, ctx);
-        },
-      },
-      {
-        id: 'fxtwitter',
-        label: 'the FixTweet API',
-        run: (target, ctx) => fxFor(target, ctx),
+        id: 'syndication-fx-race',
+        label: 'the X syndication and FixTweet APIs',
+        run: (target, ctx) => this.viaHedgedSyndicationAndFx(target, ctx),
       },
       {
         id: 'gallerydl',
         label: 'the gallery scraper',
+        available: (ctx) => this.resolveState.get(ctx)?.sawEmptyPost !== true,
         run: (target, ctx) => this.viaGalleryDl(target, ctx),
       },
       {
@@ -206,6 +192,73 @@ export class TwitterProvider extends YtdlpProvider {
         run: (target, ctx) => this.runExtractor(target, ctx),
       },
     ];
+  }
+
+  private async viaHedgedSyndicationAndFx(
+    url: URL,
+    context: ProviderContext,
+  ): Promise<ResolvedMedia> {
+    const HEDGE_DELAY_MS = 150;
+    const syndicationPromise = this.viaSyndication(url, context).then(
+      (media) => ({ ok: true as const, media }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+
+    let fxPromise:
+      | Promise<
+          | { readonly ok: true; readonly media: ResolvedMedia }
+          | { readonly ok: false; readonly error: unknown }
+        >
+      | undefined;
+    const startFx = () => {
+      fxPromise ??= this.viaFxTwitter(url, context).then(
+        (media) => ({ ok: true as const, media }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+      return fxPromise;
+    };
+
+    let hedgeTimer: ReturnType<typeof setTimeout> | undefined;
+    const firstTurn = await Promise.race([
+      syndicationPromise.then((res) => ({ source: 'syndication' as const, res })),
+      new Promise<{ readonly source: 'hedge' }>((resolve) => {
+        hedgeTimer = setTimeout(() => resolve({ source: 'hedge' }), HEDGE_DELAY_MS);
+        hedgeTimer.unref();
+      }),
+    ]);
+    if (hedgeTimer) clearTimeout(hedgeTimer);
+
+    if (firstTurn.source === 'syndication') {
+      if (firstTurn.res.ok) return firstTurn.res.media;
+      const synErr = firstTurn.res.error;
+      if (
+        context.signal?.aborted ||
+        (synErr instanceof SeraError &&
+          (synErr.code === 'CANCELLED' || synErr.code === 'BLOCKED_ADDRESS'))
+      ) {
+        throw synErr;
+      }
+      const fxRes = await startFx();
+      if (fxRes.ok) return fxRes.media;
+      throw fxRes.error;
+    }
+
+    const activeFx = startFx();
+    const raced = await Promise.race([
+      syndicationPromise.then((res) => ({ source: 'syndication' as const, res })),
+      activeFx.then((res) => ({ source: 'fxtwitter' as const, res })),
+    ]);
+
+    if (raced.res.ok) return raced.res.media;
+
+    const other = raced.source === 'syndication' ? await activeFx : await syndicationPromise;
+    if (other.ok) return other.media;
+
+    const fxOutcome = raced.source === 'fxtwitter' ? raced.res : other;
+    if (!fxOutcome.ok) {
+      throw fxOutcome.error;
+    }
+    throw raced.res.error;
   }
 
   private async viaSyndication(url: URL, context: ProviderContext): Promise<ResolvedMedia> {
@@ -336,6 +389,17 @@ export class TwitterProvider extends YtdlpProvider {
     if (!media.length) {
       const state = this.resolveState.get(context);
       if (state) state.sawEmptyPost = true;
+      const explicitEmptyMedia =
+        tweet.media !== undefined &&
+        (Array.isArray(tweet.media.all) ||
+          Array.isArray(tweet.media.photos) ||
+          Array.isArray(tweet.media.videos));
+      if (explicitEmptyMedia && !tweet.quote) {
+        throw seraError('MEDIA_UNAVAILABLE', {
+          message: 'That post has no media to download.',
+          detail: 'fxtwitter: post declared zero media attachments',
+        });
+      }
       throw seraError('UNSUPPORTED_SOURCE', {
         message: 'That post has no media to download.',
         detail: 'fxtwitter: post contains no media',
@@ -696,7 +760,9 @@ function containerFor(url: string, defaultContainer: ContainerFormat = 'mp4'): C
   try {
     const rawFormat = new URL(url).searchParams.get('format')?.trim().toLowerCase();
     if (rawFormat) formatParam = rawFormat;
-  } catch {}
+  } catch {
+    formatParam = undefined;
+  }
   const extension = formatParam ?? /\.([a-z0-9]{2,5})(?:[?#]|$)/i.exec(url)?.[1]?.toLowerCase();
   if (extension === 'jpeg' || extension === 'jpg') return 'jpg';
   if (extension === 'png' || extension === 'webp' || extension === 'gif' || extension === 'mp4') {

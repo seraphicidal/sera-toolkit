@@ -7,9 +7,15 @@ import dev.sera.node.model.ResolvedMedia
 import dev.sera.node.model.ResolvedPlan
 import dev.sera.node.model.SeraJson
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.selects.select
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.math.PI
 import kotlin.math.abs
@@ -191,14 +197,9 @@ class TwitterExtractor(
         onRawJson: (String?) -> Unit,
     ): List<ExtractionStrategy> = listOf(
         ExtractionStrategy(
-            id = "syndication",
-            label = "the endpoint X's embed widget calls",
-            run = { viaSyndication(url, context) },
-        ),
-        ExtractionStrategy(
-            id = "fxtwitter",
-            label = "the FixTweet API",
-            run = { viaFxTwitter(url, context) },
+            id = "syndication-fx-race",
+            label = "X embed and FixTweet endpoints",
+            run = { viaSyndicationOrFxHedged(url, context) },
         ),
         ExtractionStrategy(
             id = "ytdlp",
@@ -206,6 +207,83 @@ class TwitterExtractor(
             run = { runExtractor(url, context, onRawJson).media },
         ),
     )
+
+    private suspend fun viaSyndicationOrFxHedged(
+        url: HttpUrl,
+        context: ExtractionExecutionContext,
+    ): ResolvedMedia = coroutineScope {
+        val syndication = async {
+            runCatchingCancellable { viaSyndication(url, context) }
+        }
+        val hedgeTimer = async { delay(TWITTER_HEDGE_DELAY_MS) }
+        val firstWin = select<Result<ResolvedMedia>?> {
+            syndication.onAwait { it }
+            hedgeTimer.onAwait { null }
+        }
+        hedgeTimer.cancel()
+        if (firstWin != null && firstWin.isSuccess) {
+            return@coroutineScope firstWin.getOrThrow()
+        }
+        if (firstWin != null) {
+            val err = firstWin.exceptionOrNull()
+            if (err is SeraException && (err.code == SeraErrorCode.CANCELLED || err.code == SeraErrorCode.BLOCKED_ADDRESS)) {
+                throw err
+            }
+        }
+
+        val fx = async(start = CoroutineStart.DEFAULT) {
+            runCatchingCancellable { viaFxTwitter(url, context) }
+        }
+
+        val syndicationResult: Result<ResolvedMedia>
+        val fxResult: Result<ResolvedMedia>
+        if (firstWin != null) {
+            syndicationResult = firstWin
+            fxResult = fx.await()
+        } else {
+            val winnerIsSyndication = select<Boolean> {
+                syndication.onAwait { true }
+                fx.onAwait { false }
+            }
+            if (winnerIsSyndication) {
+                syndicationResult = syndication.await()
+                if (syndicationResult.isSuccess) {
+                    fx.cancel()
+                    return@coroutineScope syndicationResult.getOrThrow()
+                }
+                fxResult = fx.await()
+            } else {
+                fxResult = fx.await()
+                if (fxResult.isSuccess) {
+                    syndication.cancel()
+                    return@coroutineScope fxResult.getOrThrow()
+                }
+                syndicationResult = syndication.await()
+            }
+        }
+
+        if (syndicationResult.isSuccess) return@coroutineScope syndicationResult.getOrThrow()
+        if (fxResult.isSuccess) return@coroutineScope fxResult.getOrThrow()
+
+        val fxError = fxResult.exceptionOrNull()
+        val synError = syndicationResult.exceptionOrNull()
+        if (fxError is SeraException && (
+                fxError.code == SeraErrorCode.CANCELLED ||
+                    fxError.code == SeraErrorCode.BLOCKED_ADDRESS ||
+                    fxError.code == SeraErrorCode.MEDIA_UNAVAILABLE
+                )
+        ) {
+            throw fxError
+        }
+        if (synError is SeraException && (
+                synError.code == SeraErrorCode.CANCELLED ||
+                    synError.code == SeraErrorCode.BLOCKED_ADDRESS
+                )
+        ) {
+            throw synError
+        }
+        throw synError ?: fxError ?: seraError(SeraErrorCode.UNSUPPORTED_SOURCE, detail = "twitter: endpoints returned no media")
+    }
 
     private suspend fun expandShortLink(
         url: HttpUrl,
@@ -303,7 +381,7 @@ class TwitterExtractor(
     ): SyndicatedTweet? {
         val id = TWEET_ID_REGEX.find(url.encodedPath)?.groupValues?.get(1) ?: return null
         val token = computeSyndicationToken(id)
-        val endpoint = "https://cdn.syndication.twimg.com/tweet-result".toHttpUrlOrNull()!!
+        val endpoint = "https://cdn.syndication.twimg.com/tweet-result".toHttpUrl()
             .newBuilder()
             .addQueryParameter("id", id)
             .addQueryParameter("token", token)
@@ -363,7 +441,7 @@ class TwitterExtractor(
     ): ResolvedMedia {
         val tweetId = TWEET_ID_REGEX.find(url.encodedPath)?.groupValues?.get(1)
             ?: throw seraError(SeraErrorCode.UNSUPPORTED_SOURCE, detail = "fxtwitter: no tweet id")
-        val endpoint = "https://api.fxtwitter.com/status/$tweetId".toHttpUrlOrNull()!!
+        val endpoint = "https://api.fxtwitter.com/status/$tweetId".toHttpUrl()
         val response = httpFetcher.fetchText(
             url = endpoint,
             maxBytes = 4L * 1024L * 1024L,
@@ -397,8 +475,9 @@ class TwitterExtractor(
         }
 
         if (media.isEmpty()) {
+            val explicitlyEmptyMedia = tweet.media != null && tweet.quote == null
             throw seraError(
-                SeraErrorCode.UNSUPPORTED_SOURCE,
+                if (explicitlyEmptyMedia) SeraErrorCode.MEDIA_UNAVAILABLE else SeraErrorCode.UNSUPPORTED_SOURCE,
                 message = "That post has no media to download.",
                 detail = "fxtwitter: post contains no media",
             )
@@ -436,6 +515,7 @@ class TwitterExtractor(
     }
 }
 
+private const val TWITTER_HEDGE_DELAY_MS = 150L
 private const val BASE36_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
 private val SYNDICATION_TOKEN_STRIP_REGEX = Regex("""0+|\.""")
 

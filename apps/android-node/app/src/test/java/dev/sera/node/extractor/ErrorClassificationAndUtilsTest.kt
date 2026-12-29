@@ -63,10 +63,6 @@ class ErrorClassificationAndUtilsTest {
             classifyFailure(seraError(SeraErrorCode.DRM_PROTECTED, detail = "Sign in to confirm you're not a bot")),
         )
 
-        assertTrue(isEgressProblem(FailureClass.DATACENTER_BLOCKED))
-        assertTrue(isEgressProblem(FailureClass.BOT_DETECTION))
-        assertTrue(isEgressProblem(FailureClass.PO_TOKEN_REQUIRED))
-        assertFalse(isEgressProblem(FailureClass.STREAM_403))
         assertTrue(isDefinitive(FailureClass.PRIVATE_CONTENT))
         assertFalse(isDefinitive(FailureClass.DATACENTER_BLOCKED))
     }

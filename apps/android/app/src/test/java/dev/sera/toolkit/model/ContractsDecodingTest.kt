@@ -269,17 +269,4 @@ class ContractsDecodingTest {
         assertEquals(1001L, job.progress.bytesDownloaded)
         assertEquals(5000L, job.progress.bytesTotal)
     }
-
-    @Test
-    fun legalReportRequestAlwaysEncodesGoodFaithConfirmed() {
-        val req = LegalReportRequest(
-            targetUrl = "https://example.com/bad",
-            category = LegalReportCategory.COPYRIGHT,
-            explanation = "Detailed legal infringement notice for test verification.",
-            notifierName = "Tester",
-            notifierEmail = "tester@example.com",
-        )
-        val encoded = SeraJson.encodeToString(LegalReportRequest.serializer(), req)
-        assertTrue(encoded.contains("\"goodFaithConfirmed\":true"))
-    }
 }

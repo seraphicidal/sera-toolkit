@@ -16,4 +16,7 @@ apps/android-node/.gradle
 apps/android-node/.kotlin
 apps/android-node/build
 apps/android-node/app/build
+packages/android-shared/.gradle
+packages/android-shared/.kotlin
+packages/android-shared/build
 *.apk

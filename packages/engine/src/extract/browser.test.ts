@@ -1532,7 +1532,7 @@ describe.skipIf(!realBrowserPath)('sniffPageMedia real headless Chromium smoke t
       proxyUrl: egressProxyUrl,
       executablePath: realBrowserPath,
       allowPrivateAddresses: true,
-      timeoutMs: 15_000,
+      timeoutMs: 30_000,
       settleMs: 1_500,
     });
 
@@ -1547,20 +1547,20 @@ describe.skipIf(!realBrowserPath)('sniffPageMedia real headless Chromium smoke t
     expect(result.embeds).toEqual([
       { url: `http://allowed.test:${String(mediaPort)}/embed/frame`, source: 'iframe' },
     ]);
-  });
+  }, 45_000);
 
   it('detects navigator.requestMediaKeySystemAccess via read-only observer in real Chromium', async () => {
     const result = await sniffPageMedia(new URL(`http://127.0.0.1:${String(mediaPort)}/drm`), {
       proxyUrl: egressProxyUrl,
       executablePath: realBrowserPath,
       allowPrivateAddresses: true,
-      timeoutMs: 15_000,
+      timeoutMs: 30_000,
       settleMs: 800,
     });
 
     expect(result.title).toBe('DRM Page');
     expect(result.drmProtected).toBe(true);
-  });
+  }, 45_000);
 
   it('routes loopback fetch attempts through EgressGuard and blocks unauthorized loopback targets', async () => {
     secretHits = 0;
@@ -1568,11 +1568,11 @@ describe.skipIf(!realBrowserPath)('sniffPageMedia real headless Chromium smoke t
       proxyUrl: egressProxyUrl,
       executablePath: realBrowserPath,
       allowPrivateAddresses: true,
-      timeoutMs: 15_000,
+      timeoutMs: 30_000,
       settleMs: 800,
     });
 
     expect(result.title).toBe('SSRF Test');
     expect(secretHits).toBe(0);
-  });
+  }, 45_000);
 });

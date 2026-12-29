@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { themeScript } from './theme-script';
 
-export const themeScriptHash = createHash('sha256').update(themeScript).digest('base64');
+const themeScriptHash = createHash('sha256').update(themeScript).digest('base64');
 
-export interface CspOptions {
+interface CspOptions {
   readonly nonce?: string;
   readonly isDev?: boolean;
   readonly forceHttps?: boolean;

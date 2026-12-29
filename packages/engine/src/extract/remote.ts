@@ -1,4 +1,3 @@
-import { classifyFailure, isDefinitive } from './failure.js';
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -12,122 +11,47 @@ import type {
   RemoteTaskItem,
   RemoteTaskKind,
 } from '@sera/contracts/types';
-import { seraError, SeraError } from '../errors.js';
+import { seraError, type SeraError } from '../errors.js';
 import type { Logger } from '../logging.js';
 import type { ResolvedMedia } from '../providers/types.js';
-import { urlExtension } from '../security/url.js';
-import type { ExtractionBackend, NetworkClass, ResolveContext } from './router.js';
+import {
+  compareNodePriority,
+  hasAlternativeNodeByStatus,
+  isLanOrAndroidNode,
+  isUntrustedForLanNode,
+  isWildcardProviders,
+  nodeSupportsProvider,
+  requiredFeatures,
+  resolveNodeRole,
+  type NodeMetadata,
+  type RemoteExtraction,
+  type RemoteFile,
+} from './remote-policy.js';
+import { remoteBackend, remoteBackends, sessionBackend } from './remote-backends.js';
+import type { NetworkClass } from './router.js';
 
-export type {
-  NodeFeature,
-  NodeRole,
-  NodeStatus,
-  NodeTransport,
-  RemoteProgress,
-  RemoteTask,
-  RemoteTaskItem,
-  RemoteTaskKind,
+export {
+  isLanOrAndroidNode,
+  isUntrustedForLanNode,
+  isWildcardProviders,
+  nodeSupportsProvider,
+  remoteBackend,
+  remoteBackends,
+  requiredFeatures,
+  resolveNodeRole,
+  sessionBackend,
+  type NodeFeature,
+  type NodeMetadata,
+  type NodeRole,
+  type NodeStatus,
+  type NodeTransport,
+  type RemoteExtraction,
+  type RemoteFile,
+  type RemoteProgress,
+  type RemoteTask,
+  type RemoteTaskItem,
+  type RemoteTaskKind,
 };
-
-export interface NodeMetadata {
-  readonly transport?: NodeTransport;
-  readonly role?: NodeRole;
-  readonly priority?: number;
-  readonly appVersion?: string;
-  readonly ytdlpVersion?: string;
-  readonly ffmpegVersion?: string;
-  readonly platform?: string;
-  readonly lan?: boolean;
-  readonly acceptKinds?: readonly RemoteTaskKind[];
-}
-
-const LAN_PLATFORMS = new Set(['android', 'ios', 'mobile']);
-const LAN_FEATURE_TAGS = new Set(['lan', 'home-lan', 'android']);
-const MANIFEST_EXTENSIONS = new Set(['m3u8', 'm3u', 'mpd', 'ism', 'isml']);
-const MANIFEST_PATH_PATTERN = /\.(?:m3u8?|mpd|isml?)(?:\/|$)/i;
-
-export function isLanOrAndroidNode(
-  node: Pick<NodeMetadata, 'platform' | 'lan' | 'transport' | 'appVersion'> & {
-    readonly features?: readonly string[];
-  },
-): boolean {
-  const platform = node.platform?.trim().toLowerCase();
-  if (platform && LAN_PLATFORMS.has(platform)) return true;
-  if (node.lan === true) return true;
-  if ((node.features ?? []).some((feature) => LAN_FEATURE_TAGS.has(feature.trim().toLowerCase()))) {
-    return true;
-  }
-  if (
-    !platform &&
-    node.lan !== false &&
-    (node.transport !== undefined || node.appVersion !== undefined)
-  ) {
-    return true;
-  }
-  return false;
-}
-
-function isManifestUrl(rawUrl: string): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return true;
-  }
-  const ext = urlExtension(parsed);
-  if (ext && MANIFEST_EXTENSIONS.has(ext.toLowerCase())) return true;
-  let decodedPath = parsed.pathname;
-  try {
-    decodedPath = decodeURIComponent(parsed.pathname);
-  } catch {}
-  return MANIFEST_PATH_PATTERN.test(decodedPath);
-}
-
-export function isUntrustedForLanNode(task: Pick<RemoteTask, 'providerId' | 'url'>): boolean {
-  if (task.providerId.trim().toLowerCase() === 'generic') return true;
-  return isManifestUrl(task.url);
-}
-
-export function nodeSupportsProvider(providers: readonly string[], providerId: string): boolean {
-  return (
-    providers.length === 0 ||
-    providers.includes('*') ||
-    providers.includes('all') ||
-    providers.includes(providerId)
-  );
-}
-
-export function isWildcardProviders(providers: readonly string[]): boolean {
-  return providers.length === 0 || providers.includes('*') || providers.includes('all');
-}
-
-export function resolveNodeRole(metadata?: NodeMetadata, previousRole?: NodeRole): NodeRole {
-  if (metadata?.role) return metadata.role;
-  if (metadata?.transport !== undefined || metadata?.appVersion !== undefined) {
-    return 'backup';
-  }
-  return previousRole ?? 'primary';
-}
-
-function roleRank(role: NodeRole): number {
-  return role === 'primary' ? 0 : 1;
-}
-
-function compareNodes(a: NodeRecord, b: NodeRecord): number {
-  const roleDiff = roleRank(a.role) - roleRank(b.role);
-  if (roleDiff !== 0) return roleDiff;
-  return b.priority - a.priority;
-}
-
-export function requiredFeatures(
-  task: Pick<RemoteTask, 'trim' | 'subtitles' | 'items' | 'requires'>,
-): NodeFeature[] {
-  const required: NodeFeature[] = [...(task.requires ?? [])];
-  if (task.trim) required.push('trim');
-  if (task.subtitles) required.push('subtitles');
-  if (task.items?.length) required.push('items');
-  return required;
-}
 
 interface Waiter {
   readonly node: NodeRecord;
@@ -169,6 +93,8 @@ interface Pending {
   unclaimedTimer?: NodeJS.Timeout;
   primaryGraceUntil?: number;
   primaryGraceTimer?: NodeJS.Timeout;
+  affinityGraceUntil?: number;
+  affinityGraceTimer?: NodeJS.Timeout;
   cancelled: boolean;
   claimedAt?: number;
   claimedBy?: string;
@@ -176,14 +102,10 @@ interface Pending {
   leaseTimer?: NodeJS.Timeout;
 }
 
-export interface RemoteFile {
-  readonly name: string;
-  readonly mimeType: string;
-  readonly path: string;
-}
-
 const DEFAULT_LEASE_SECONDS = 60;
 const DEFAULT_PRIMARY_GRACE_MS = 500;
+const DEFAULT_AFFINITY_GRACE_MS = 400;
+const DEFAULT_UNCLAIMED_TIMEOUT_MS = 30_000;
 
 function defaultLeaseMs(): number {
   const raw = process.env.SERA_EXTRACTION_LEASE_SECONDS;
@@ -200,38 +122,6 @@ function defaultPrimaryGraceMs(): number {
   if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_PRIMARY_GRACE_MS;
   return Math.min(60_000, parsed);
 }
-
-export interface RemoteExtraction {
-  status(): NodeStatus[];
-  refreshStatus?(): Promise<void>;
-  acknowledgeDispatch?(dispatchId: string): Promise<void>;
-  availableProviders(networkClass?: NetworkClass): string[];
-  hasHealthyNode(networkClass?: NetworkClass): boolean;
-  networkClasses(): NetworkClass[];
-  hasFeature(feature: NodeFeature, providerId?: string, except?: readonly string[]): boolean;
-  dispatch(
-    task: Omit<RemoteTask, 'id' | 'createdAt'>,
-    options?: {
-      onProgress?: (progress: RemoteProgress) => void;
-      onClaimed?: (nodeId: string) => void;
-      onTaskId?: (taskId: string) => void;
-      onDispatchId?: (dispatchId: string) => void;
-      signal?: AbortSignal;
-    },
-  ): Promise<ResolvedMedia>;
-  dispatchJob(
-    task: Omit<RemoteTask, 'id' | 'createdAt'>,
-    options?: {
-      onProgress?: (progress: RemoteProgress) => void;
-      onClaimed?: (nodeId: string) => void;
-      onTaskId?: (taskId: string) => void;
-      onDispatchId?: (dispatchId: string) => void;
-      signal?: AbortSignal;
-    },
-  ): Promise<readonly RemoteFile[]>;
-}
-
-const DEFAULT_UNCLAIMED_TIMEOUT_MS = 30_000;
 
 export class ExtractionNodeRegistry implements RemoteExtraction {
   private readonly queue: RemoteTask[] = [];
@@ -276,7 +166,9 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
     for (const listener of this.cleanupListeners) {
       try {
         listener(taskId);
-      } catch {}
+      } catch (error) {
+        this.logger.warn({ err: error, taskId }, 'cleanup listener threw');
+      }
     }
   }
 
@@ -353,22 +245,7 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
       );
     }
     if (topologyChanged) {
-      let releasedGrace = false;
-      for (const pending of this.pending.values()) {
-        if (
-          pending.claimedBy === undefined &&
-          pending.primaryGraceUntil !== undefined &&
-          !this.hasEligibleHealthyPrimary(pending.task)
-        ) {
-          if (pending.primaryGraceTimer) {
-            clearTimeout(pending.primaryGraceTimer);
-            pending.primaryGraceTimer = undefined;
-          }
-          pending.primaryGraceUntil = undefined;
-          releasedGrace = true;
-        }
-      }
-      if (releasedGrace) this.wakeWaiting();
+      this.releaseStaleGraces();
     }
     return record;
   }
@@ -397,18 +274,9 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
     for (const pending of this.pending.values()) {
       if (pending.claimedBy === nodeId) {
         toRequeue.push(pending);
-      } else if (
-        pending.claimedBy === undefined &&
-        pending.primaryGraceUntil !== undefined &&
-        !this.hasEligibleHealthyPrimary(pending.task)
-      ) {
-        if (pending.primaryGraceTimer) {
-          clearTimeout(pending.primaryGraceTimer);
-          pending.primaryGraceTimer = undefined;
-        }
-        pending.primaryGraceUntil = undefined;
       }
     }
+    this.releaseStaleGraces(false);
 
     for (const pending of toRequeue) {
       if (pending.leaseTimer) {
@@ -427,6 +295,45 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
       return true;
     }
     return false;
+  }
+
+  private clearPrimaryGrace(pending: Pending): void {
+    if (pending.primaryGraceTimer) {
+      clearTimeout(pending.primaryGraceTimer);
+      pending.primaryGraceTimer = undefined;
+    }
+    pending.primaryGraceUntil = undefined;
+  }
+
+  private clearAffinityGrace(pending: Pending): void {
+    if (pending.affinityGraceTimer) {
+      clearTimeout(pending.affinityGraceTimer);
+      pending.affinityGraceTimer = undefined;
+    }
+    pending.affinityGraceUntil = undefined;
+  }
+
+  private releaseStaleGraces(wake = true): boolean {
+    let released = false;
+    for (const pending of this.pending.values()) {
+      if (pending.claimedBy !== undefined) continue;
+      if (
+        pending.primaryGraceUntil !== undefined &&
+        !this.hasEligibleHealthyPrimary(pending.task)
+      ) {
+        this.clearPrimaryGrace(pending);
+        released = true;
+      }
+      if (
+        pending.affinityGraceUntil !== undefined &&
+        !this.hasEligiblePreferredNode(pending.task)
+      ) {
+        this.clearAffinityGrace(pending);
+        released = true;
+      }
+    }
+    if (released && wake) this.wakeWaiting();
+    return released;
   }
 
   private nodeAllowedForTask(
@@ -480,9 +387,30 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
     return this.eligibleHealthyPrimaries(task).length > 0;
   }
 
+  private eligiblePreferredNode(task: RemoteTask): NodeRecord | undefined {
+    const preferredId = task.preferredNodeId;
+    if (!preferredId) return undefined;
+    const node = this.nodes.get(preferredId);
+    if (!node || Date.now() - node.seen >= this.staleAfterMs) return undefined;
+    return this.accepts(node, task) ? node : undefined;
+  }
+
+  private hasEligiblePreferredNode(task: RemoteTask): boolean {
+    return this.eligiblePreferredNode(task) !== undefined;
+  }
+
   private canClaimNow(node: NodeRecord, pending: Pending): boolean {
     if (!this.accepts(node, pending.task)) return false;
-    if (node.role === 'primary') return true;
+    if (
+      pending.task.preferredNodeId &&
+      node.id !== pending.task.preferredNodeId &&
+      pending.affinityGraceUntil !== undefined &&
+      Date.now() < pending.affinityGraceUntil &&
+      this.hasEligiblePreferredNode(pending.task)
+    ) {
+      return false;
+    }
+    if (node.role === 'primary' || node.id === pending.task.preferredNodeId) return true;
     if (
       pending.primaryGraceUntil !== undefined &&
       Date.now() < pending.primaryGraceUntil &&
@@ -494,10 +422,7 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
   }
 
   private armPrimaryGrace(pending: Pending): void {
-    if (pending.primaryGraceTimer) {
-      clearTimeout(pending.primaryGraceTimer);
-      pending.primaryGraceTimer = undefined;
-    }
+    this.clearPrimaryGrace(pending);
     const primaries = this.eligibleHealthyPrimaries(pending.task);
     if (this.primaryGraceMs > 0 && primaries.length > 0) {
       const now = Date.now();
@@ -523,6 +448,29 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
     pending.primaryGraceUntil = undefined;
   }
 
+  private armAffinityGrace(pending: Pending): void {
+    this.clearAffinityGrace(pending);
+    const preferred = this.eligiblePreferredNode(pending.task);
+    if (!preferred) return;
+    const graceMs = Math.min(
+      this.primaryGraceMs > 0 ? this.primaryGraceMs : DEFAULT_AFFINITY_GRACE_MS,
+      DEFAULT_AFFINITY_GRACE_MS,
+    );
+    const remainingMs = this.staleAfterMs - (Date.now() - preferred.seen);
+    const delayMs = Math.min(graceMs, Math.max(0, remainingMs));
+    if (delayMs <= 0) return;
+    pending.affinityGraceUntil = Date.now() + delayMs;
+    pending.affinityGraceTimer = setTimeout(() => {
+      pending.affinityGraceTimer = undefined;
+      pending.affinityGraceUntil = undefined;
+      if (this.pending.get(pending.task.id) !== pending || pending.claimedBy !== undefined) {
+        return;
+      }
+      this.wakeWaiting();
+    }, delayMs);
+    pending.affinityGraceTimer.unref();
+  }
+
   private inFlightFor(nodeId: string, kind?: RemoteTask['kind']): number {
     let count = 0;
     for (const pending of this.pending.values()) {
@@ -540,6 +488,18 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
     return this.inFlightFor(node.id) < node.capacity;
   }
 
+  private findClaimableTaskIndex(node: NodeRecord): number {
+    let fallbackIndex = -1;
+    for (let i = 0; i < this.queue.length; i += 1) {
+      const task = this.queue[i]!;
+      const pending = this.pending.get(task.id);
+      if (!pending || !this.canClaimNow(node, pending)) continue;
+      if (task.preferredNodeId === node.id) return i;
+      if (fallbackIndex === -1) fallbackIndex = i;
+    }
+    return fallbackIndex;
+  }
+
   claim(
     nodeId: string,
     providers: readonly string[],
@@ -555,10 +515,7 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
     }
     const node = this.register(nodeId, providers, capacity, networkClass, features, metadata);
 
-    const ready = this.queue.findIndex((task) => {
-      const pending = this.pending.get(task.id);
-      return pending !== undefined && this.canClaimNow(node, pending);
-    });
+    const ready = this.findClaimableTaskIndex(node);
     if (ready !== -1) {
       const [task] = this.queue.splice(ready, 1);
       this.markClaimed(task!, node.id);
@@ -923,6 +880,7 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
           clearTimeout(pending.timer);
           clearTimeout(pending.unclaimedTimer);
           clearTimeout(pending.primaryGraceTimer);
+          clearTimeout(pending.affinityGraceTimer);
           clearTimeout(pending.leaseTimer);
           this.pending.delete(id);
           this.sweepSettled();
@@ -978,48 +936,57 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
         this.queue.push(full);
         this.armUnclaimed(pending);
         this.armPrimaryGrace(pending);
+        this.armAffinityGrace(pending);
         this.wakeWaiting();
       },
     );
   }
 
   private wakeWaiting(): void {
-    if (!this.waiting.length || !this.queue.length) return;
-    const ordered = [...this.waiting].sort((a, b) => compareNodes(a.node, b.node));
-    for (const waiter of ordered) {
-      const waiterIndex = this.waiting.indexOf(waiter);
-      if (waiterIndex === -1) continue;
-      const index = this.queue.findIndex((task) => {
-        const pending = this.pending.get(task.id);
-        return pending !== undefined && this.canClaimNow(waiter.node, pending);
+    for (;;) {
+      if (!this.waiting.length || !this.queue.length) return;
+      const preferredIds = new Set(
+        this.queue.map((task) => task.preferredNodeId).filter((id): id is string => Boolean(id)),
+      );
+      const ordered = [...this.waiting].sort((a, b) => {
+        const aPreferred = preferredIds.has(a.node.id) ? 0 : 1;
+        const bPreferred = preferredIds.has(b.node.id) ? 0 : 1;
+        if (aPreferred !== bPreferred) return aPreferred - bPreferred;
+        return compareNodePriority(a.node, b.node);
       });
-      if (index === -1) continue;
+      let claimedAny = false;
+      for (const waiter of ordered) {
+        const waiterIndex = this.waiting.indexOf(waiter);
+        if (waiterIndex === -1) continue;
+        const index = this.findClaimableTaskIndex(waiter.node);
+        if (index === -1) continue;
 
-      const [task] = this.queue.splice(index, 1);
-      this.waiting.splice(waiterIndex, 1);
-      clearTimeout(waiter.timer);
-      waiter.cleanup?.();
-      this.markClaimed(task!, waiter.node.id);
-      waiter.resolve(task);
+        const [task] = this.queue.splice(index, 1);
+        this.waiting.splice(waiterIndex, 1);
+        clearTimeout(waiter.timer);
+        waiter.cleanup?.();
+        this.markClaimed(task!, waiter.node.id, false);
+        waiter.resolve(task);
+        claimedAny = true;
+      }
+      if (!claimedAny || !this.releaseStaleGraces(false)) return;
     }
   }
 
-  private markClaimed(task: RemoteTask, nodeId: string): void {
+  private markClaimed(task: RemoteTask, nodeId: string, wake = true): void {
     const pending = this.pending.get(task.id);
     if (pending) {
       if (pending.unclaimedTimer) {
         clearTimeout(pending.unclaimedTimer);
         pending.unclaimedTimer = undefined;
       }
-      if (pending.primaryGraceTimer) {
-        clearTimeout(pending.primaryGraceTimer);
-        pending.primaryGraceTimer = undefined;
-      }
-      pending.primaryGraceUntil = undefined;
+      this.clearPrimaryGrace(pending);
+      this.clearAffinityGrace(pending);
       pending.claimedAt = Date.now();
       pending.claimedBy = nodeId;
       pending.onClaimed?.(nodeId);
       this.renew(pending);
+      if (wake) this.releaseStaleGraces(true);
     }
   }
 
@@ -1057,7 +1024,7 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
     this.emitCleanup(previous.id);
     cleanupFiles(pending.files);
     const needed = requiredFeatures(previous);
-    const hasAlternativeNode =
+    const hasAlternative =
       silentNode !== undefined &&
       this.live(previous.networkClass).some(
         (node) =>
@@ -1067,11 +1034,12 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
           this.nodeAllowedForTask(node, previous) &&
           needed.every((feature) => node.features.includes(feature)),
       );
-    const avoid = hasAlternativeNode
+    const avoid = hasAlternative
       ? [...new Set([...(previous.avoid ?? []), silentNode])]
       : previous.avoid;
+    const { preferredNodeId: _droppedPreferred, ...previousWithoutPreferred } = previous;
     pending.task = {
-      ...previous,
+      ...previousWithoutPreferred,
       id: newTaskId(),
       ...(avoid?.length ? { avoid } : {}),
     };
@@ -1118,24 +1086,7 @@ export function hasAlternativeNode(
       requires: required,
     });
   }
-  const untrusted = isUntrustedForLanNode({ providerId, url });
-  const statuses = typeof registry.status === 'function' ? registry.status() : [];
-  return statuses.some(
-    (node) =>
-      node.healthy &&
-      !tried.includes(node.id) &&
-      (networkClass === undefined || node.networkClass === networkClass) &&
-      nodeSupportsProvider(node.providers, providerId) &&
-      required.every((feature) => (node.features ?? []).includes(feature)) &&
-      (!untrusted ||
-        !isLanOrAndroidNode({
-          ...(node.features ? { features: node.features } : {}),
-          ...(node.transport ? { transport: node.transport } : {}),
-          ...(node.appVersion ? { appVersion: node.appVersion } : {}),
-          ...(node.platform ? { platform: node.platform } : {}),
-          ...(node.lan !== undefined ? { lan: node.lan } : {}),
-        })),
-  );
+  return hasAlternativeNodeByStatus(registry, providerId, url, networkClass, tried, required);
 }
 
 function cleanupFiles(files: readonly RemoteFile[]): void {
@@ -1150,116 +1101,4 @@ function cleanupFiles(files: readonly RemoteFile[]): void {
 
 function newTaskId(): string {
   return randomUUID().replace(/-/g, '');
-}
-
-async function dispatchResolveWithFailover(
-  registry: RemoteExtraction,
-  url: URL,
-  providerId: string,
-  options: {
-    readonly networkClass?: NetworkClass;
-    readonly requires?: readonly NodeFeature[];
-    readonly stopOnAuthRequired?: boolean;
-    readonly signal?: AbortSignal;
-    readonly context?: ResolveContext;
-  },
-): Promise<ResolvedMedia> {
-  const tried: string[] = [];
-  for (;;) {
-    let claimedBy: string | undefined;
-    try {
-      return await registry.dispatch(
-        {
-          kind: 'resolve',
-          url: url.toString(),
-          providerId,
-          ...(options.networkClass ? { networkClass: options.networkClass } : {}),
-          ...(options.requires?.length ? { requires: options.requires } : {}),
-          ...(tried.length ? { avoid: [...tried] } : {}),
-          ...(options.context?.activityId ? { activityId: options.context.activityId } : {}),
-          ...(options.context?.requester ? { requester: options.context.requester } : {}),
-        },
-        {
-          onClaimed: (nodeId) => {
-            claimedBy = nodeId;
-            options.context?.onHandledBy?.(nodeId);
-          },
-          ...(options.signal ? { signal: options.signal } : {}),
-        },
-      );
-    } catch (error) {
-      const failure = classifyFailure(error);
-      const code = SeraError.from(error).code;
-      if (
-        !claimedBy ||
-        isDefinitive(failure) ||
-        (options.stopOnAuthRequired && code === 'PROVIDER_AUTH_REQUIRED') ||
-        options.signal?.aborted
-      ) {
-        throw error;
-      }
-      tried.push(claimedBy);
-      await registry.refreshStatus?.().catch(() => undefined);
-      if (
-        !hasAlternativeNode(
-          registry,
-          providerId,
-          url.toString(),
-          options.networkClass,
-          tried,
-          options.requires ?? [],
-        )
-      ) {
-        throw error;
-      }
-    }
-  }
-}
-
-export function remoteBackend(
-  registry: RemoteExtraction,
-  networkClass: NetworkClass = 'residential',
-): ExtractionBackend {
-  return {
-    id: networkClass,
-    kind: 'remote',
-    networkClass,
-    get providers() {
-      return registry.availableProviders(networkClass);
-    },
-    isHealthy: () => registry.hasHealthyNode(networkClass),
-    resolve: (url, providerId, signal, context) =>
-      dispatchResolveWithFailover(registry, url, providerId, {
-        networkClass,
-        stopOnAuthRequired: true,
-        ...(signal ? { signal } : {}),
-        ...(context ? { context } : {}),
-      }),
-  };
-}
-
-export function remoteBackends(registry: RemoteExtraction): ExtractionBackend[] {
-  return registry.networkClasses().map((networkClass) => remoteBackend(registry, networkClass));
-}
-
-export function sessionBackend(
-  registry: RemoteExtraction,
-  feature: NodeFeature,
-  providerId?: string,
-): ExtractionBackend {
-  return {
-    id: feature,
-    kind: 'remote',
-    networkClass: 'residential',
-    get providers() {
-      return registry.availableProviders();
-    },
-    isHealthy: () => registry.hasFeature(feature, providerId),
-    resolve: (url, providerId, signal, context) =>
-      dispatchResolveWithFailover(registry, url, providerId, {
-        requires: [feature],
-        ...(signal ? { signal } : {}),
-        ...(context ? { context } : {}),
-      }),
-  };
 }

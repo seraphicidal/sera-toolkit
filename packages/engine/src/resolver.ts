@@ -1,20 +1,19 @@
-import type { NodeFeature } from './extract/remote.js';
-import { createHash, createHmac } from 'node:crypto';
 import { join } from 'node:path';
 import { MAX_INFO_TOKEN_LENGTH } from '@sera/contracts';
-import type { DownloadOption, ImportRequest, MediaInfo, MediaItem } from '@sera/contracts/types';
+import type { DownloadOption, ImportRequest, MediaInfo } from '@sera/contracts/types';
 import type { Dispatcher } from 'undici';
 import type { EngineConfig } from './config.js';
 import { seraError, SeraError } from './errors.js';
-import { sniffPageMedia, type BrowserLauncher } from './extract/browser.js';
+import { closeWarmBrowserPool, sniffPageMedia, type BrowserLauncher } from './extract/browser.js';
 import { classifyFailure } from './extract/failure.js';
-import { dumpInfo, peekVersion } from './extract/ytdlp.js';
+import type { NodeFeature } from './extract/remote.js';
 import {
   ExtractionRouter,
   type ExtractionBackend,
   type ExtractionOutcome,
   type ResolveContext,
 } from './extract/router.js';
+import { closeYtdlpWorkers, dumpInfo, peekVersion } from './extract/ytdlp.js';
 import { str, type YtdlpInfo } from './extract/ytdlp-types.js';
 import { createLogger, logSafeUrl, type Logger } from './logging.js';
 import { buildManifestItem } from './providers/generic.js';
@@ -22,10 +21,7 @@ import { normalizeForProvider, ProviderRegistry } from './providers/index.js';
 import {
   assertCdnHosts,
   authorUrlFor,
-  cdnExpiry,
-  importExpired,
   INSTAGRAM_MEDIA_HOSTS,
-  isImportedEntries,
   mediaFromImport,
   shortcodeFrom,
   slideCount,
@@ -36,13 +32,26 @@ import {
 } from './providers/instagram-media.js';
 import {
   sanitizeFetchHeaders,
-  type DownloadPlan,
   type FetchHeaders,
   type ProviderContext,
-  type ResolvedItem,
   type ResolvedMedia,
-  planKey,
 } from './providers/types.js';
+import {
+  buildMediaInfo,
+  computeImportLifetime,
+  computeResolutionHash,
+  sanitizeRemoteMedia,
+  signStreamPath,
+  signThumbnailPath,
+  verifySignedInfoId,
+  verifySignedOptionId,
+  verifySignedStreamToken,
+  verifySignedThumbnailToken,
+  type ImportedSignature,
+  type InfoTokenPayload,
+  type OptionTokenPayload,
+  type VerifiedStreamTarget,
+} from './resolver-tokens.js';
 import { Denylist } from './security/denylist.js';
 import { EgressGuard } from './security/egress.js';
 import { createSafeDispatcher, discard, header, safeFetch, safeOpen } from './security/http.js';
@@ -56,59 +65,8 @@ import {
 } from './security/url.js';
 import { TtlCache } from './util/cache.js';
 import { InFlightCoalescer } from './util/coalesce.js';
-import { readToken, signToken, verifyToken } from './util/tokens.js';
 
-interface OptionTokenPayload {
-  readonly h: string;
-  readonly i: number;
-  readonly s?: string;
-  readonly k: string;
-  readonly d?: number;
-}
-
-interface InfoTokenPayload {
-  readonly u: string;
-  readonly p: string;
-  readonly o?: 'visitor';
-  readonly m?: readonly ImportedEntry[];
-  readonly t?: string;
-  readonly a?: string;
-  readonly x?: number;
-}
-
-interface ThumbTokenPayload {
-  readonly t: string;
-}
-
-interface StreamTokenPayload {
-  readonly st: 1;
-  readonly u: string;
-  readonly c: DownloadOption['container'];
-  readonly f: string;
-  readonly p: string;
-  readonly k: DownloadOption['kind'];
-  readonly hd?: FetchHeaders;
-}
-
-export interface VerifiedStreamTarget {
-  readonly url: string;
-  readonly container: DownloadOption['container'];
-  readonly filename: string;
-  readonly provider: string;
-  readonly kind: DownloadOption['kind'];
-  readonly headers?: FetchHeaders;
-}
-
-interface ImportedSignature {
-  readonly entries: readonly ImportedEntry[];
-  readonly title: string;
-  readonly author?: string;
-  readonly expiresAt?: number;
-}
-
-const IMPORT_UNSIGNED_TTL_SECONDS = 600;
-
-const IMPORT_MIN_REMAINING_SECONDS = 60;
+export type { InfoTokenPayload, OptionTokenPayload, VerifiedStreamTarget };
 
 export interface ResolverDependencies {
   readonly config: EngineConfig;
@@ -153,6 +111,19 @@ function estimateOutcomeBytes(outcome: ExtractionOutcome): number {
   return bytes;
 }
 
+function cacheKeyFor(providerId: string, canonicalUrl: string, referer?: string): string {
+  if (!referer) return `${providerId}|${canonicalUrl}`;
+  try {
+    const parsedReferer = new URL(referer);
+    if (parsedReferer.origin && parsedReferer.origin !== 'null') {
+      return `${providerId}|${canonicalUrl}|ref:${parsedReferer.origin}`;
+    }
+  } catch {
+    return `${providerId}|${canonicalUrl}`;
+  }
+  return `${providerId}|${canonicalUrl}`;
+}
+
 export class MediaResolver {
   readonly config: EngineConfig;
   readonly logger: Logger;
@@ -171,6 +142,7 @@ export class MediaResolver {
     sizeOf: estimateOutcomeBytes,
   });
   private readonly inFlightResolves = new InFlightCoalescer<ExtractionOutcome>();
+  private readonly router: ExtractionRouter;
 
   constructor(deps: ResolverDependencies) {
     this.config = deps.config;
@@ -213,6 +185,7 @@ export class MediaResolver {
         resolve: (url, providerId, signal, resolveContext) =>
           this.runProvider(url, providerId, signal, {
             ...(resolveContext?.referer ? { referer: resolveContext.referer } : {}),
+            ...(resolveContext?.hasResidentialFallback ? { hasResidentialFallback: true } : {}),
           }),
       },
       logger: this.logger,
@@ -276,14 +249,14 @@ export class MediaResolver {
   }
 
   async close(): Promise<void> {
+    closeYtdlpWorkers();
+    await closeWarmBrowserPool();
     await this.egress.close();
   }
 
   private extractorVersion(): string {
     return peekVersion(this.config.ytdlpPath) ?? 'unknown';
   }
-
-  private readonly router: ExtractionRouter;
 
   sourceOf(input: string): string {
     try {
@@ -294,6 +267,21 @@ export class MediaResolver {
     } catch {
       return 'other';
     }
+  }
+
+  private lookupCache(
+    providerId: string,
+    canonicalUrl: string,
+    referer?: string,
+  ): ExtractionOutcome | undefined {
+    const key = cacheKeyFor(providerId, canonicalUrl, referer);
+    const cached = this.cache.get(key);
+    if (!cached) return undefined;
+    if (!cached.remote || this.isCachedRemoteHealthy(cached, providerId)) {
+      return cached;
+    }
+    this.cache.delete(key);
+    return undefined;
   }
 
   async resolve(
@@ -311,9 +299,31 @@ export class MediaResolver {
       throw seraError('UNSUPPORTED_SOURCE', { detail: block.reason ?? 'host is on the deny list' });
     }
 
+    const provider = this.registry.detect(url);
+    if (!provider) {
+      throw seraError('UNSUPPORTED_SOURCE', { detail: `no provider for ${url.hostname}` });
+    }
+
+    const canonical = normalizeUrl(normalizeForProvider(provider, url));
+    if (this.isBlocked(canonical)) {
+      throw seraError('UNSUPPORTED_SOURCE', { detail: 'This URL has been blocked' });
+    }
+
+    const started = Date.now();
+    const cachedDirect = this.lookupCache(provider.id, canonical.toString(), context?.referer);
+    if (cachedDirect) {
+      context?.onHandledBy?.(
+        cachedDirect.handledBy ? `${cachedDirect.handledBy} (cached)` : 'cache',
+      );
+      return this.toMediaInfo(cachedDirect.media);
+    }
+
     if (!this.config.allowPrivateAddresses) {
       try {
         await this.egress.assertPublicDestination(url);
+        if (canonical.hostname !== url.hostname) {
+          await this.egress.assertPublicDestination(canonical);
+        }
       } catch (error) {
         if (error instanceof SeraError && error.code === 'BLOCKED_ADDRESS') {
           this.logger.warn(
@@ -324,20 +334,6 @@ export class MediaResolver {
         throw error;
       }
     }
-
-    const provider = this.registry.detect(url);
-    if (!provider) {
-      throw seraError('UNSUPPORTED_SOURCE', { detail: `no provider for ${url.hostname}` });
-    }
-
-    const canonical = normalizeUrl(normalizeForProvider(provider, url));
-    if (this.isBlocked(canonical)) {
-      throw seraError('UNSUPPORTED_SOURCE', { detail: 'This URL has been blocked' });
-    }
-    if (!this.config.allowPrivateAddresses && canonical.hostname !== url.hostname) {
-      await this.egress.assertPublicDestination(canonical);
-    }
-    const started = Date.now();
 
     let outcome: ExtractionOutcome;
     let used = provider;
@@ -447,7 +443,6 @@ export class MediaResolver {
           detail: 'import: the shortcode does not match the link',
         });
       }
-
       const count = slideCount(request.node);
       if (count > this.config.maxItemsPerJob) {
         throw seraError('TOO_LARGE', {
@@ -472,7 +467,11 @@ export class MediaResolver {
         this.importHosts,
       );
 
-      const { ttlSeconds, expiresAt } = this.importLifetime(entries, now);
+      const { ttlSeconds, expiresAt } = computeImportLifetime(
+        entries,
+        this.config.optionTtlSeconds,
+        now,
+      );
       const { title, author } = titleFor(request.node);
       const resolved = mediaFromImport({
         url: canonical.toString(),
@@ -545,29 +544,6 @@ export class MediaResolver {
     }
   }
 
-  private importLifetime(
-    entries: readonly ImportedEntry[],
-    now: number,
-  ): { ttlSeconds: number; expiresAt?: number } {
-    const nowSeconds = Math.floor(now / 1000);
-    const known = entries
-      .map((entry) => cdnExpiry(entry.url))
-      .filter((expiry): expiry is number => expiry !== undefined);
-    const expiresAt = known.length ? Math.min(...known) : undefined;
-
-    if (expiresAt !== undefined && expiresAt - nowSeconds < IMPORT_MIN_REMAINING_SECONDS) {
-      throw importExpired('import: the media links have expired, or are about to');
-    }
-
-    const bounds = [this.config.optionTtlSeconds];
-    if (expiresAt !== undefined) bounds.push(expiresAt - nowSeconds);
-    if (known.length < entries.length) bounds.push(IMPORT_UNSIGNED_TTL_SECONDS);
-    return {
-      ttlSeconds: Math.min(...bounds),
-      ...(expiresAt !== undefined ? { expiresAt } : {}),
-    };
-  }
-
   async resolveCanonical(
     canonical: URL,
     providerId: string,
@@ -579,6 +555,11 @@ export class MediaResolver {
       hostMatchesAny(canonical.hostname, this.config.blockedHosts)
     ) {
       throw seraError('UNSUPPORTED_SOURCE', { detail: 'This URL has been blocked' });
+    }
+    const cached = this.lookupCache(providerId, canonical.toString(), context?.referer);
+    if (cached) {
+      context?.onHandledBy?.(cached.handledBy ? `${cached.handledBy} (cached)` : 'cache');
+      return cached.media;
     }
     if (!this.config.allowPrivateAddresses) {
       await this.egress.assertPublicDestination(canonical);
@@ -597,18 +578,7 @@ export class MediaResolver {
       throw seraError('UNSUPPORTED_SOURCE', { detail: `unknown provider ${providerId}` });
     }
 
-    let refererOrigin: string | undefined;
-    if (context?.referer) {
-      try {
-        const parsedReferer = new URL(context.referer);
-        if (parsedReferer.origin && parsedReferer.origin !== 'null') {
-          refererOrigin = parsedReferer.origin;
-        }
-      } catch {}
-    }
-    const cacheKey = refererOrigin
-      ? `${providerId}|${canonical.toString()}|ref:${refererOrigin}`
-      : `${providerId}|${canonical.toString()}`;
+    const cacheKey = cacheKeyFor(providerId, canonical.toString(), context?.referer);
     const cached = this.cache.get(cacheKey);
     if (cached) {
       if (!cached.remote || this.isCachedRemoteHealthy(cached, providerId)) {
@@ -623,11 +593,22 @@ export class MediaResolver {
       async (coalescedSignal) => {
         const outcome = await this.router.resolve(canonical, providerId, coalescedSignal, context);
         const sanitizedMedia = outcome.remote
-          ? this.validateRemoteMedia(outcome.media, providerId, canonical)
+          ? sanitizeRemoteMedia(outcome.media, providerId, canonical, this.config, (target) =>
+              this.isBlocked(target),
+            )
           : outcome.media;
+        const preferredNodeId =
+          outcome.remote && outcome.handledBy && outcome.handledBy !== 'server'
+            ? outcome.handledBy
+            : undefined;
         const media: ResolvedMedia = {
           ...sanitizedMedia,
-          ...(outcome.remote ? { remoteBackend: outcome.backend } : { remoteBackend: undefined }),
+          ...(outcome.remote
+            ? {
+                remoteBackend: outcome.backend,
+                ...(preferredNodeId ? { preferredNodeId } : {}),
+              }
+            : { remoteBackend: undefined, preferredNodeId: undefined }),
         };
 
         if (!media.items.length) throw seraError('MEDIA_UNAVAILABLE');
@@ -659,10 +640,7 @@ export class MediaResolver {
             allowSecondary = false;
           }
           if (allowSecondary) {
-            const secondaryKey = refererOrigin
-              ? `${providerId}|${media.url}|ref:${refererOrigin}`
-              : `${providerId}|${media.url}`;
-            this.cache.set(secondaryKey, withMedia);
+            this.cache.set(cacheKeyFor(providerId, media.url, context?.referer), withMedia);
           }
         }
         return withMedia;
@@ -717,116 +695,11 @@ export class MediaResolver {
     return this.cache.size;
   }
 
-  private validateRemoteMedia(
-    media: ResolvedMedia,
-    expectedProviderId: string,
-    canonical: URL,
-  ): ResolvedMedia {
-    if (media.provider !== expectedProviderId) {
-      throw seraError('PROVIDER_UNAVAILABLE', {
-        detail: `remote: provider mismatch (${media.provider} != ${expectedProviderId})`,
-      });
-    }
-    const urlCheckOptions = {
-      allowPrivateAddresses: this.config.allowPrivateAddresses,
-      blockedHosts: this.config.blockedHosts,
-      allowUrl: (candidate: string | URL) => {
-        const parsed = typeof candidate === 'string' ? new URL(candidate) : candidate;
-        if (this.isBlocked(parsed)) {
-          throw seraError('UNSUPPORTED_SOURCE', { detail: 'remote: url is blocked' });
-        }
-        return parsed;
-      },
-    };
-    const safeMainUrl = validateProviderUrl(media.url, urlCheckOptions);
-    if (!safeMainUrl) {
-      throw seraError('PROVIDER_UNAVAILABLE', { detail: 'remote: invalid media url' });
-    }
-    const safeThumb = media.thumbnailUrl
-      ? validateProviderUrl(media.thumbnailUrl, urlCheckOptions)
-      : undefined;
-    const safeAuthorUrl = media.authorUrl
-      ? validateProviderUrl(media.authorUrl, urlCheckOptions)
-      : undefined;
-
-    const items: ResolvedItem[] = media.items.map((item) => {
-      const itemThumb = item.thumbnailUrl
-        ? validateProviderUrl(item.thumbnailUrl, urlCheckOptions)
-        : undefined;
-      const itemFallbackThumb = item.thumbnailFallbackUrl
-        ? validateProviderUrl(item.thumbnailFallbackUrl, urlCheckOptions)
-        : undefined;
-      const plans: DownloadPlan[] = [];
-      for (const plan of item.plans) {
-        const safeHeaders = sanitizeFetchHeaders(plan.fetch.headers, urlCheckOptions);
-        if (plan.fetch.via === 'direct') {
-          const validDirect = validateProviderUrl(plan.fetch.url, urlCheckOptions);
-          if (!validDirect) continue;
-          plans.push({
-            ...plan,
-            fetch: {
-              via: 'direct',
-              url: validDirect,
-              ...(safeHeaders ? { headers: safeHeaders } : {}),
-            },
-          });
-        } else {
-          const { headers: _droppedHeaders, ...restYtdlp } = plan.fetch;
-          if (plan.fetch.target !== undefined) {
-            const validTarget = validateProviderUrl(plan.fetch.target, urlCheckOptions);
-            if (!validTarget) continue;
-            plans.push({
-              ...plan,
-              fetch: {
-                ...restYtdlp,
-                target: validTarget,
-                ...(safeHeaders ? { headers: safeHeaders } : {}),
-              },
-            });
-          } else {
-            plans.push({
-              ...plan,
-              fetch: {
-                ...restYtdlp,
-                ...(safeHeaders ? { headers: safeHeaders } : {}),
-              },
-            });
-          }
-        }
-      }
-      if (!plans.length) {
-        throw seraError('PROVIDER_UNAVAILABLE', {
-          detail: 'remote: resolved item had no safe fetch plans',
-        });
-      }
-      const {
-        thumbnailUrl: _droppedThumb,
-        thumbnailFallbackUrl: _droppedFallback,
-        ...restItem
-      } = item;
-      return {
-        ...restItem,
-        ...(itemThumb ? { thumbnailUrl: itemThumb } : {}),
-        ...(itemFallbackThumb ? { thumbnailFallbackUrl: itemFallbackThumb } : {}),
-        plans,
-      };
-    });
-
-    const { thumbnailUrl: _droppedMediaThumb, authorUrl: _droppedAuthorUrl, ...restMedia } = media;
-    return {
-      ...restMedia,
-      url: canonical.toString(),
-      ...(safeThumb ? { thumbnailUrl: safeThumb } : {}),
-      ...(safeAuthorUrl ? { authorUrl: safeAuthorUrl } : {}),
-      items,
-    };
-  }
-
   private async runProvider(
     canonical: URL,
     providerId: string,
     signal?: AbortSignal,
-    options: { allowDegraded?: boolean; referer?: string } = {},
+    options: { allowDegraded?: boolean; referer?: string; hasResidentialFallback?: boolean } = {},
   ): Promise<
     | ResolvedMedia
     | { readonly media: ResolvedMedia; readonly rawInfoJson?: string; readonly rawInfoUrl?: string }
@@ -847,6 +720,7 @@ export class MediaResolver {
     };
     const context: ProviderContext = {
       ...baseContext,
+      ...(options.hasResidentialFallback ? { hasResidentialFallback: true } : {}),
       resetRawInfo,
       probe: async (url, probeOptions) => {
         capturedRawInfo = undefined;
@@ -1069,143 +943,7 @@ export class MediaResolver {
     resolved: ResolvedMedia,
     options: { readonly ttlSeconds?: number; readonly imported?: ImportedSignature } = {},
   ): MediaInfo {
-    const ttl = options.ttlSeconds ?? this.config.optionTtlSeconds;
-    const { imported } = options;
-    const hash = this.resolutionHash(resolved.url, resolved.provider, imported?.entries);
-    const items: MediaItem[] = resolved.items.map((item) =>
-      this.toMediaItem(resolved, item, ttl, hash),
-    );
-
-    const infoId = signToken<InfoTokenPayload>(
-      {
-        u: resolved.url,
-        p: resolved.provider,
-        ...(imported
-          ? {
-              o: 'visitor' as const,
-              m: imported.entries,
-              t: imported.title,
-              ...(imported.author ? { a: imported.author } : {}),
-              ...(imported.expiresAt !== undefined ? { x: imported.expiresAt } : {}),
-            }
-          : {}),
-      },
-      this.config.secret,
-      ttl,
-    );
-
-    return {
-      id: infoId,
-      provider: resolved.provider,
-      providerLabel: resolved.providerLabel,
-      url: resolved.url,
-      type: resolved.type,
-      title: resolved.title,
-      ...(resolved.description ? { description: resolved.description } : {}),
-      ...(resolved.author ? { author: resolved.author } : {}),
-      ...(resolved.authorUrl ? { authorUrl: resolved.authorUrl } : {}),
-      ...(resolved.thumbnailUrl ? { thumbnail: this.thumbnailPath(resolved.thumbnailUrl) } : {}),
-      ...(resolved.duration !== undefined ? { duration: resolved.duration } : {}),
-      ...(resolved.createdAt ? { createdAt: resolved.createdAt } : {}),
-      items,
-      ...(resolved.metadata ? { metadata: resolved.metadata } : {}),
-      expiresIn: ttl,
-    };
-  }
-
-  private toMediaItem(
-    resolved: ResolvedMedia,
-    item: ResolvedItem,
-    ttl: number,
-    hash: string,
-  ): MediaItem {
-    const itemId = `${resolved.provider}:${item.index}`;
-    const options: DownloadOption[] = item.plans.map((plan) =>
-      this.toDownloadOption(resolved, item, plan, itemId, ttl, hash),
-    );
-
-    return {
-      id: itemId,
-      index: item.index + 1,
-      kind: item.kind,
-      ...(item.title ? { title: item.title } : {}),
-      ...(item.thumbnailUrl ? { thumbnail: this.thumbnailPath(item.thumbnailUrl) } : {}),
-      ...(item.width ? { width: item.width } : {}),
-      ...(item.height ? { height: item.height } : {}),
-      ...(item.duration !== undefined ? { duration: item.duration } : {}),
-      ...(item.container ? { container: item.container } : {}),
-      ...(item.filesizeBytes !== undefined ? { filesizeBytes: item.filesizeBytes } : {}),
-      ...(item.isLive ? { isLive: true } : {}),
-      ...(item.subtitles?.length ? { subtitles: item.subtitles } : {}),
-      options,
-    };
-  }
-
-  private toDownloadOption(
-    resolved: ResolvedMedia,
-    item: ResolvedItem,
-    plan: DownloadPlan,
-    itemId: string,
-    ttl: number,
-    hash: string,
-  ): DownloadOption {
-    const id = signToken<OptionTokenPayload>(
-      {
-        h: hash,
-        i: item.index,
-        ...(item.sourceId ? { s: item.sourceId } : {}),
-        k: planKey(plan),
-        ...(item.duration !== undefined ? { d: item.duration } : {}),
-      },
-      this.config.secret,
-      ttl,
-    );
-
-    const canStreamDirect =
-      plan.fetch.via === 'direct' &&
-      !plan.requiresConversion &&
-      !plan.convert &&
-      !resolved.remoteBackend &&
-      plan.kind !== 'audio';
-
-    const streamTitle =
-      item.title && item.title.length > 0
-        ? item.title
-        : resolved.title.length > 0
-          ? resolved.title
-          : resolved.provider;
-
-    const streamUrl = canStreamDirect
-      ? this.streamPath(
-          plan.fetch.url,
-          plan.container,
-          streamTitle.slice(0, 120),
-          resolved.provider,
-          plan.kind,
-          ttl,
-          plan.fetch.headers,
-        )
-      : undefined;
-
-    return {
-      id,
-      itemId,
-      kind: plan.kind,
-      container: plan.container,
-      label: plan.label,
-      ...(plan.detail ? { detail: plan.detail } : {}),
-      ...(plan.width ? { width: plan.width } : {}),
-      ...(plan.height ? { height: plan.height } : {}),
-      ...(plan.fps ? { fps: plan.fps } : {}),
-      ...(plan.audioBitrateKbps ? { audioBitrateKbps: plan.audioBitrateKbps } : {}),
-      ...(plan.videoCodec ? { videoCodec: plan.videoCodec } : {}),
-      ...(plan.audioCodec ? { audioCodec: plan.audioCodec } : {}),
-      ...(plan.filesizeBytes !== undefined ? { filesizeBytes: plan.filesizeBytes } : {}),
-      ...(plan.filesizeIsApproximate ? { filesizeIsApproximate: true } : {}),
-      requiresConversion: plan.requiresConversion,
-      recommended: plan.recommended,
-      ...(streamUrl ? { streamUrl } : {}),
-    };
+    return buildMediaInfo(resolved, this.config, options);
   }
 
   streamPath(
@@ -1217,142 +955,42 @@ export class MediaResolver {
     ttl = this.config.optionTtlSeconds,
     headers?: FetchHeaders,
   ): string {
-    const token = signToken<StreamTokenPayload>(
-      {
-        st: 1,
-        u: url,
-        c: container,
-        f: filename,
-        p: provider,
-        k: kind,
-        ...(headers && Object.keys(headers).length ? { hd: headers } : {}),
-      },
+    return signStreamPath(
       this.config.secret,
+      url,
+      container,
+      filename,
+      provider,
+      kind,
       ttl,
+      headers,
     );
-    return `/api/media/stream/${encodeURIComponent(token)}`;
   }
 
   verifyStreamToken(token: string): VerifiedStreamTarget {
-    const payload = verifyToken<StreamTokenPayload>(token, this.config.secret);
-    if (
-      payload.st !== 1 ||
-      typeof payload.u !== 'string' ||
-      typeof payload.c !== 'string' ||
-      typeof payload.f !== 'string' ||
-      typeof payload.p !== 'string' ||
-      typeof payload.k !== 'string' ||
-      !/^https?:\/\//i.test(payload.u)
-    ) {
-      throw seraError('EXPIRED', { detail: 'malformed stream token' });
-    }
-    const { url } = parseUserUrl(payload.u, {
-      allowPrivateAddresses: this.config.allowPrivateAddresses,
-    });
-    if (hostMatchesAny(url.hostname, this.config.blockedHosts)) {
-      throw seraError('BLOCKED_ADDRESS', { detail: 'host is on the deny list' });
-    }
-    if (this.denylist.isBlocked(url).blocked) {
-      throw seraError('UNSUPPORTED_SOURCE', { detail: 'Blocked media host' });
-    }
-    const headers = sanitizeFetchHeaders(payload.hd, {
-      allowPrivateAddresses: this.config.allowPrivateAddresses,
-      blockedHosts: this.config.blockedHosts,
-    });
-    return {
-      url: url.toString(),
-      container: payload.c,
-      filename: payload.f,
-      provider: payload.p,
-      kind: payload.k,
-      ...(headers ? { headers } : {}),
-    };
+    return verifySignedStreamToken(token, this.config, this.denylist);
   }
 
   thumbnailPath(url: string): string {
-    const token = signToken<ThumbTokenPayload>(
-      { t: url },
-      this.config.secret,
-      this.config.optionTtlSeconds,
-    );
-    return `/api/thumb/${encodeURIComponent(token)}`;
+    return signThumbnailPath(this.config.secret, url, this.config.optionTtlSeconds);
   }
 
   verifyThumbnailToken(token: string): string {
-    const payload = verifyToken<ThumbTokenPayload>(token, this.config.secret);
-    if (
-      'u' in payload ||
-      'p' in payload ||
-      'h' in payload ||
-      'm' in payload ||
-      typeof payload.t !== 'string' ||
-      !/^https?:\/\//i.test(payload.t)
-    ) {
-      throw seraError('NOT_FOUND', { detail: 'thumbnail token without url' });
-    }
-    const { url } = parseUserUrl(payload.t, {
-      allowPrivateAddresses: this.config.allowPrivateAddresses,
-    });
-    if (hostMatchesAny(url.hostname, this.config.blockedHosts)) {
-      throw seraError('BLOCKED_ADDRESS', { detail: 'host is on the deny list' });
-    }
-    if (this.denylist.isBlocked(url).blocked) {
-      throw seraError('UNSUPPORTED_SOURCE', { detail: 'Blocked thumbnail host' });
-    }
-    return url.toString();
+    return verifySignedThumbnailToken(token, this.config, this.denylist);
   }
 
   verifyInfoId(infoId: string, now = Date.now()): InfoTokenPayload {
-    const payload = readToken<InfoTokenPayload>(infoId, this.config.secret, MAX_INFO_TOKEN_LENGTH);
-    if ('h' in payload || typeof payload.u !== 'string' || typeof payload.p !== 'string') {
-      throw seraError('EXPIRED', { detail: 'malformed info token' });
-    }
-
-    const imported = payload.o !== undefined || payload.m !== undefined;
-    if (
-      imported &&
-      (payload.o !== 'visitor' || !isImportedEntries(payload.m) || typeof payload.t !== 'string')
-    ) {
-      throw seraError('EXPIRED', { detail: 'malformed import token' });
-    }
-
-    if (payload.e * 1000 < now) {
-      throw imported
-        ? importExpired('import token past its expiry')
-        : seraError('EXPIRED', { detail: 'token past its expiry' });
-    }
-
-    if (payload.m) {
-      assertCdnHosts(
-        payload.m.map((entry) => entry.url),
-        this.importHosts,
-      );
-    }
-    return payload;
+    return verifySignedInfoId(infoId, this.config.secret, this.importHosts, now);
   }
 
   verifyOptionId(optionId: string): OptionTokenPayload {
-    const payload = verifyToken<OptionTokenPayload>(optionId, this.config.secret);
-    if (
-      'u' in payload ||
-      't' in payload ||
-      typeof payload.h !== 'string' ||
-      typeof payload.i !== 'number' ||
-      typeof payload.k !== 'string'
-    ) {
-      throw seraError('EXPIRED', { detail: 'malformed option token' });
-    }
-    return payload;
+    return verifySignedOptionId(optionId, this.config.secret);
   }
 
   resolutionHash(url: string, provider: string, imported?: readonly ImportedEntry[]): string {
-    const hmac = createHmac('sha256', this.config.secret).update(`${provider}\u0000${url}`);
-    if (imported) hmac.update(NUL).update('visitor').update(NUL).update(importDigest(imported));
-    return hmac.digest('base64url').slice(0, 22);
+    return computeResolutionHash(this.config.secret, url, provider, imported);
   }
 }
-
-const NUL = Buffer.alloc(1);
 
 function parseContentRangeTotal(value: string | undefined): number | undefined {
   if (!value) return undefined;
@@ -1361,18 +999,3 @@ function parseContentRangeTotal(value: string | undefined): number | undefined {
   const parsed = Number(match[1]);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
-
-function importDigest(entries: readonly ImportedEntry[]): string {
-  const canonical = entries.map((entry) => [
-    entry.s,
-    entry.kind,
-    entry.url,
-    entry.w ?? null,
-    entry.h ?? null,
-    entry.container,
-    entry.d ?? null,
-  ]);
-  return createHash('sha256').update(JSON.stringify(canonical)).digest('base64url');
-}
-
-export type { OptionTokenPayload, InfoTokenPayload };

@@ -53,11 +53,11 @@ android {
         versionCode = buildConfigOption(
             listOf("SERA_VERSION_CODE", "SERA_ANDROID_VERSION_CODE"),
             listOf("SERA_ANDROID_VERSION_CODE", "SERA_VERSION_CODE"),
-        )?.toIntOrNull() ?: 15
+        )?.toIntOrNull() ?: 16
         versionName = buildConfigOption(
             listOf("SERA_VERSION_NAME", "SERA_ANDROID_VERSION_NAME"),
             listOf("SERA_ANDROID_VERSION_NAME", "SERA_VERSION_NAME"),
-        ) ?: "1.8.5"
+        ) ?: "1.8.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -157,6 +157,7 @@ tasks.matching {
 }
 
 dependencies {
+    implementation(project(":shared"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)

@@ -1,6 +1,6 @@
 import { isSafeDownloadPath } from './format';
 
-export interface HistoryEntryFile {
+interface HistoryEntryFile {
   readonly name: string;
   readonly downloadPath: string;
 }
@@ -25,7 +25,7 @@ export const HISTORY_EVENT = 'sera-history-change';
 
 type Store = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
-export function browserStore(): Store | undefined {
+function browserStore(): Store | undefined {
   try {
     return typeof window === 'undefined' ? undefined : window.localStorage;
   } catch {
@@ -114,7 +114,9 @@ function write(store: Store | undefined, entries: readonly HistoryEntry[]): Hist
     if (!entries.length) {
       try {
         store.removeItem(HISTORY_KEY);
-      } catch {}
+      } catch {
+        stored = [];
+      }
     } else {
       const trySave = (candidate: readonly HistoryEntry[]): 'ok' | 'quota' | 'other' => {
         try {

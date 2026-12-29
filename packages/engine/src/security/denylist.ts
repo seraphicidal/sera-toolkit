@@ -89,7 +89,9 @@ export class Denylist {
     for (const listener of this.listeners) {
       try {
         listener();
-      } catch {}
+      } catch {
+        continue;
+      }
     }
   }
 
@@ -132,7 +134,9 @@ export class Denylist {
         this.rebuildSets();
         this.lastMtimeMs = info.mtimeMs;
         if (changed) this.notify();
-      } catch {}
+      } catch {
+        return;
+      }
     })().finally(() => {
       this.reloadInFlight = undefined;
     });
