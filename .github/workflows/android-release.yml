@@ -205,12 +205,14 @@ jobs:
           -PSERA_VERSION_NAME="$VERSION_NAME"
           --stacktrace
 
-      - name: Package release APK
+      - name: Package release APK and manifest
         id: pkg
         env:
           VERSION_CODE: ${{ steps.meta.outputs.version_code }}
           VERSION_NAME: ${{ steps.meta.outputs.version_name }}
           SAFE_VERSION_NAME: ${{ steps.meta.outputs.safe_version_name }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          RELEASE_NOTES: ${{ steps.meta.outputs.release_notes }}
         run: |
           node -e '
             const crypto = require("node:crypto");
@@ -274,8 +276,28 @@ jobs:
             const outApk = path.join(outDir, assetName);
             fs.copyFileSync(sourceApk, outApk);
 
+            const serverUrl = (process.env.GITHUB_SERVER_URL || "https://github.com").replace(/\/+$/, "");
+            const repo = process.env.GITHUB_REPOSITORY;
+            const releaseTag = process.env.RELEASE_TAG;
+            const apkUrl = `${serverUrl}/${repo}/releases/download/${encodeURIComponent(releaseTag)}/${encodeURIComponent(assetName)}`;
+
+            const manifest = {
+              versionCode: expectedCode,
+              versionName: expectedName,
+              sha256,
+              assetName,
+              apkUrl,
+            };
+            const notes = (process.env.RELEASE_NOTES || "").trim();
+            if (notes) {
+              manifest.releaseNotes = notes.slice(0, 8000);
+            }
+            const outManifest = path.join(outDir, "android-app-manifest.json");
+            fs.writeFileSync(outManifest, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+
             const lines = [
               `apk_path=${outApk}`,
+              `manifest_path=${outManifest}`,
               `asset_name=${assetName}`,
               `sha256=${sha256}`,
               `size_bytes=${buf.length}`,
@@ -288,7 +310,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ steps.meta.outputs.release_tag }}
-          path: ${{ steps.pkg.outputs.apk_path }}
+          path: |
+            ${{ steps.pkg.outputs.apk_path }}
+            ${{ steps.pkg.outputs.manifest_path }}
           if-no-files-found: error
           retention-days: 30
 
@@ -302,6 +326,7 @@ jobs:
           VERSION_CODE: ${{ steps.meta.outputs.version_code }}
           PRERELEASE: ${{ steps.meta.outputs.prerelease }}
           APK_PATH: ${{ steps.pkg.outputs.apk_path }}
+          MANIFEST_PATH: ${{ steps.pkg.outputs.manifest_path }}
           RELEASE_NOTES: ${{ steps.meta.outputs.release_notes }}
         run: |
           title="SERA.toolkit Android v${VERSION_NAME} (build ${VERSION_CODE})"
@@ -313,7 +338,7 @@ jobs:
           fi
 
           if gh release view "$RELEASE_TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "$APK_PATH" --repo "$REPO" --clobber
+            gh release upload "$RELEASE_TAG" "$APK_PATH" "$MANIFEST_PATH" --repo "$REPO" --clobber
             edit_args=(
               "$RELEASE_TAG"
               --repo "$REPO"
@@ -333,6 +358,7 @@ jobs:
             create_args=(
               "$RELEASE_TAG"
               "$APK_PATH"
+              "$MANIFEST_PATH"
               --repo "$REPO"
               --title "$title"
             )

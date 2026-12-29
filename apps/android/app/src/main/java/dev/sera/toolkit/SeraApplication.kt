@@ -6,6 +6,7 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import dev.sera.toolkit.data.AppSelfUpdater
 import dev.sera.toolkit.data.DeviceDownloadManager
 import dev.sera.toolkit.data.GitHubUpdateChecker
 import dev.sera.toolkit.data.SeraApiClient
@@ -30,6 +31,9 @@ class SeraApplication : Application(), ImageLoaderFactory {
             .followSslRedirects(false)
             .build()
         GitHubUpdateChecker(githubClient)
+    }
+    val appSelfUpdater: AppSelfUpdater by lazy {
+        AppSelfUpdater(apiClient.httpClient)
     }
 
     override fun newImageLoader(): ImageLoader {

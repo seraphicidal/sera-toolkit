@@ -19,7 +19,7 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlin.math.roundToLong
 
-const val SERA_APP_VERSION = "2.0.0"
+const val SERA_APP_VERSION = "2.0.1"
 
 val SeraJson: Json = Json {
     ignoreUnknownKeys = true

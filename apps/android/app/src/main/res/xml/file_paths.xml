@@ -3,6 +3,9 @@
     <files-path
         name="downloads"
         path="SERA/" />
+    <files-path
+        name="updates"
+        path="updates/" />
     <cache-path
         name="share"
         path="share/" />

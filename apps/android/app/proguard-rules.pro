@@ -12,3 +12,10 @@
 -keep,includedescriptorclasses class dev.sera.toolkit.data.DownloadTaskStatus$Companion { *; }
 -keep,includedescriptorclasses class dev.sera.toolkit.data.GitHubReleaseDto { *; }
 -keep,includedescriptorclasses class dev.sera.toolkit.data.GitHubReleaseDto$Companion { *; }
+-keep,includedescriptorclasses class dev.sera.toolkit.data.GitHubReleaseDto$$serializer { *; }
+-keep,includedescriptorclasses class dev.sera.toolkit.data.GitHubReleaseAssetDto { *; }
+-keep,includedescriptorclasses class dev.sera.toolkit.data.GitHubReleaseAssetDto$Companion { *; }
+-keep,includedescriptorclasses class dev.sera.toolkit.data.GitHubReleaseAssetDto$$serializer { *; }
+-keep,includedescriptorclasses class dev.sera.toolkit.data.AndroidAppManifestDto { *; }
+-keep,includedescriptorclasses class dev.sera.toolkit.data.AndroidAppManifestDto$Companion { *; }
+-keep,includedescriptorclasses class dev.sera.toolkit.data.AndroidAppManifestDto$$serializer { *; }

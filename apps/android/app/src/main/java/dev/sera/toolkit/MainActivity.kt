@@ -16,6 +16,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -36,16 +38,20 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -79,7 +85,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
@@ -87,6 +98,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import dev.sera.toolkit.data.DeviceDownloadManager
+import dev.sera.toolkit.data.UpdateCheckResult
 import dev.sera.toolkit.data.UserSettings
 import dev.sera.toolkit.domain.Formatters
 import dev.sera.toolkit.domain.HealthLight
@@ -94,11 +106,13 @@ import dev.sera.toolkit.domain.HealthModel
 import dev.sera.toolkit.domain.HealthState
 import dev.sera.toolkit.model.ServiceInfo
 import dev.sera.toolkit.ui.AboutScreen
+import dev.sera.toolkit.ui.AppUpdateInstallState
 import dev.sera.toolkit.ui.DownloadsScreen
 import dev.sera.toolkit.ui.HomeScreen
 import dev.sera.toolkit.ui.MainViewModel
 import dev.sera.toolkit.ui.PendingMainDownloadAction
 import dev.sera.toolkit.ui.SettingsScreen
+import dev.sera.toolkit.ui.UpdateCheckState
 import dev.sera.toolkit.ui.theme.LocalSeraPalette
 import dev.sera.toolkit.ui.theme.SeraTheme
 import dev.sera.toolkit.ui.theme.isSeraDarkTheme
@@ -240,6 +254,44 @@ private fun MainAppShell(
     val currentRoute = backStackEntry?.destination?.route ?: AppDestination.HOME.route
 
     val activeDownloadCount by viewModel.activeDownloadCount.collectAsStateWithLifecycle()
+    val updateCheckState by viewModel.updateCheckState.collectAsStateWithLifecycle()
+    val updateInstallState by viewModel.updateInstallState.collectAsStateWithLifecycle()
+    val dismissedUpdateTag by viewModel.dismissedUpdateTag.collectAsStateWithLifecycle()
+    val availableUpdate =
+        (updateCheckState as? UpdateCheckState.Completed)?.result as? UpdateCheckResult.UpdateAvailable
+    val hasAvailableUpdate = availableUpdate != null && updateInstallState !is AppUpdateInstallState.Installed
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.onResumeAfterInstallPermissionCheck()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    val onStartInAppUpdate: (UpdateCheckResult.UpdateAvailable) -> Unit = remember(viewModel, context) {
+        { update ->
+            val permissionIntent = viewModel.requestOrStartInAppUpdate(update)
+            if (permissionIntent != null) {
+                runCatching { context.startActivity(permissionIntent) }.onFailure {
+                    viewModel.emitSnackbar("Could not open Android install permission settings.")
+                }
+            }
+        }
+    }
+
+    val onLaunchPendingInstall: (Intent) -> Unit = remember(viewModel, context) {
+        { intent ->
+            runCatching { context.startActivity(intent) }.onFailure {
+                viewModel.emitSnackbar("Could not open the Android installer.")
+            }
+        }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     var showHealthDialog by rememberSaveable { mutableStateOf(false) }
@@ -374,6 +426,28 @@ private fun MainAppShell(
                 ),
             )
             HorizontalDivider(color = palette.line)
+            if (
+                availableUpdate != null &&
+                currentDestination != AppDestination.ABOUT &&
+                updateInstallState !is AppUpdateInstallState.Installed &&
+                (dismissedUpdateTag != availableUpdate.tagName || updateInstallState !is AppUpdateInstallState.Idle)
+            ) {
+                UpdateAvailableBanner(
+                    update = availableUpdate,
+                    installState = updateInstallState,
+                    onUpdateClick = {
+                        if (availableUpdate.canInstallInApp) {
+                            onStartInAppUpdate(availableUpdate)
+                        } else {
+                            onOpenExternalUrl(availableUpdate.htmlUrl)
+                        }
+                    },
+                    onCancelClick = viewModel::cancelInAppUpdate,
+                    onLaunchPendingInstall = onLaunchPendingInstall,
+                    onDismiss = { viewModel.dismissUpdateBanner(availableUpdate.tagName) },
+                )
+                HorizontalDivider(color = palette.line)
+            }
         }
     }
 
@@ -413,6 +487,10 @@ private fun MainAppShell(
                 navController = navController,
                 startDestination = AppDestination.HOME.route,
                 modifier = contentModifier.fillMaxSize(),
+                enterTransition = { EnterTransition.None },
+                exitTransition = { ExitTransition.None },
+                popEnterTransition = { EnterTransition.None },
+                popExitTransition = { ExitTransition.None },
             ) {
                 composable(AppDestination.HOME.route) {
                     val homeState by viewModel.homeState.collectAsStateWithLifecycle()
@@ -476,11 +554,16 @@ private fun MainAppShell(
                 }
                 composable(AppDestination.ABOUT.route) {
                     val settings by viewModel.settings.collectAsStateWithLifecycle()
-                    val updateCheckState by viewModel.updateCheckState.collectAsStateWithLifecycle()
+                    val aboutUpdateCheckState by viewModel.updateCheckState.collectAsStateWithLifecycle()
+                    val aboutUpdateInstallState by viewModel.updateInstallState.collectAsStateWithLifecycle()
                     AboutScreen(
                         serverUrl = settings.serverUrl,
-                        updateCheckState = updateCheckState,
-                        onCheckForUpdates = viewModel::checkForUpdates,
+                        updateCheckState = aboutUpdateCheckState,
+                        updateInstallState = aboutUpdateInstallState,
+                        onCheckForUpdates = { viewModel.checkForUpdates(silent = false) },
+                        onStartInAppUpdate = onStartInAppUpdate,
+                        onCancelInAppUpdate = viewModel::cancelInAppUpdate,
+                        onLaunchPendingInstall = onLaunchPendingInstall,
                         onOpenExternalUrl = onOpenExternal,
                     )
                 }
@@ -509,7 +592,11 @@ private fun MainAppShell(
                         selected = currentRoute == dest.route,
                         onClick = { navigateToTab(dest.route) },
                         icon = {
-                            DestinationIcon(dest = dest, activeCount = activeDownloadCount)
+                            DestinationIcon(
+                                dest = dest,
+                                activeCount = activeDownloadCount,
+                                hasUpdate = hasAvailableUpdate,
+                            )
                         },
                         label = { Text(text = stringResource(dest.labelRes)) },
                     )
@@ -544,7 +631,11 @@ private fun MainAppShell(
                                 selected = currentRoute == dest.route,
                                 onClick = { navigateToTab(dest.route) },
                                 icon = {
-                                    DestinationIcon(dest = dest, activeCount = activeDownloadCount)
+                                    DestinationIcon(
+                                        dest = dest,
+                                        activeCount = activeDownloadCount,
+                                        hasUpdate = hasAvailableUpdate,
+                                    )
                                 },
                                 label = { Text(text = stringResource(dest.labelRes)) },
                             )
@@ -559,18 +650,192 @@ private fun MainAppShell(
 }
 
 @Composable
-private fun DestinationIcon(dest: AppDestination, activeCount: Int) {
+private fun DestinationIcon(
+    dest: AppDestination,
+    activeCount: Int,
+    hasUpdate: Boolean,
+) {
     val label = stringResource(dest.labelRes)
-    if (dest == AppDestination.DOWNLOADS && activeCount > 0) {
-        BadgedBox(
-            badge = {
-                Badge { Text(text = activeCount.toString()) }
-            },
-        ) {
+    val palette = LocalSeraPalette.current
+    when {
+        dest == AppDestination.DOWNLOADS && activeCount > 0 -> {
+            BadgedBox(
+                badge = {
+                    Badge { Text(text = activeCount.toString()) }
+                },
+            ) {
+                Icon(imageVector = dest.icon, contentDescription = label)
+            }
+        }
+        dest == AppDestination.ABOUT && hasUpdate -> {
+            BadgedBox(
+                badge = {
+                    Badge(containerColor = palette.accent)
+                },
+            ) {
+                Icon(imageVector = dest.icon, contentDescription = label)
+            }
+        }
+        else -> {
             Icon(imageVector = dest.icon, contentDescription = label)
         }
-    } else {
-        Icon(imageVector = dest.icon, contentDescription = label)
+    }
+}
+
+@Composable
+private fun UpdateAvailableBanner(
+    update: UpdateCheckResult.UpdateAvailable,
+    installState: AppUpdateInstallState,
+    onUpdateClick: () -> Unit,
+    onCancelClick: () -> Unit,
+    onLaunchPendingInstall: (Intent) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalSeraPalette.current
+    val isError = installState is AppUpdateInstallState.Error
+    val containerColor = if (isError) palette.dangerWash else palette.accentWash
+    val accentTint = if (isError) palette.danger else palette.accent
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(containerColor)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.SystemUpdate,
+                contentDescription = null,
+                tint = accentTint,
+                modifier = Modifier.size(18.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                val primaryText = when (installState) {
+                    is AppUpdateInstallState.Downloading -> {
+                        val total = installState.totalBytes
+                        if (total != null && total > 0L) {
+                            stringResource(
+                                R.string.about_update_downloading_progress,
+                                Formatters.formatBytes(installState.bytesDownloaded),
+                                Formatters.formatBytes(total),
+                            )
+                        } else {
+                            stringResource(R.string.about_update_downloading)
+                        }
+                    }
+                    is AppUpdateInstallState.Verifying -> stringResource(R.string.about_update_verifying)
+                    is AppUpdateInstallState.Installing -> stringResource(R.string.about_update_installing)
+                    is AppUpdateInstallState.NeedsPermission -> stringResource(R.string.about_update_grant_permission)
+                    is AppUpdateInstallState.PendingConfirmation -> stringResource(
+                        R.string.about_update_confirm_hint,
+                        update.versionName,
+                    )
+                    is AppUpdateInstallState.Error -> installState.message
+                    is AppUpdateInstallState.Idle,
+                    is AppUpdateInstallState.Installed,
+                    -> stringResource(R.string.about_update_banner_title, update.versionName)
+                }
+                Text(
+                    text = primaryText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = if (isError) palette.danger else palette.ink,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            when (installState) {
+                is AppUpdateInstallState.Downloading,
+                is AppUpdateInstallState.Verifying,
+                is AppUpdateInstallState.Installing,
+                -> {
+                    TextButton(onClick = onCancelClick) {
+                        Text(text = stringResource(R.string.action_cancel))
+                    }
+                }
+                is AppUpdateInstallState.PendingConfirmation -> {
+                    TextButton(onClick = { onLaunchPendingInstall(installState.confirmIntent) }) {
+                        Text(text = stringResource(R.string.about_update_tap_to_install))
+                    }
+                }
+                is AppUpdateInstallState.NeedsPermission -> {
+                    TextButton(onClick = onUpdateClick) {
+                        Text(text = stringResource(R.string.about_update_grant_permission))
+                    }
+                }
+                is AppUpdateInstallState.Error -> {
+                    TextButton(onClick = onUpdateClick) {
+                        Text(text = stringResource(R.string.action_retry))
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = stringResource(R.string.action_dismiss),
+                            tint = palette.inkMuted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                AppUpdateInstallState.Idle,
+                is AppUpdateInstallState.Installed,
+                -> {
+                    TextButton(onClick = onUpdateClick) {
+                        Text(text = stringResource(R.string.about_update_banner_action))
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = stringResource(R.string.action_dismiss),
+                            tint = palette.inkMuted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        when (installState) {
+            is AppUpdateInstallState.Downloading -> {
+                val total = installState.totalBytes
+                if (total != null && total > 0L) {
+                    val fraction = (installState.bytesDownloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = palette.accent,
+                        trackColor = palette.surface,
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = palette.accent,
+                        trackColor = palette.surface,
+                    )
+                }
+            }
+            is AppUpdateInstallState.Verifying,
+            is AppUpdateInstallState.Installing,
+            -> {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = palette.accent,
+                    trackColor = palette.surface,
+                )
+            }
+            else -> Unit
+        }
     }
 }
 

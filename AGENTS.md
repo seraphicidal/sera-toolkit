@@ -61,6 +61,10 @@ SERA.toolkit is a universal media toolkit for resolving, downloading, trimming, 
 - **Error handling**: Throw `seraError(code, options)` from `packages/engine/src/errors.ts`; Fastify's `errorHandlerPlugin` maps `SeraError`, `ZodError`, and `AbortError` to `ApiErrorBody`.
 - **Stateless HMAC tokens**: Never persist user URLs or format choices in DBs; `MediaResolver` signs `infoId`, `optionId`, and thumbnail tokens via `packages/engine/src/util/tokens.ts`.
 - **Privacy**: Client IPs are `/64`-masked and daily-HMAC-hashed in `apps/api/src/plugins/client.ts`; logs use `logSafeUrl()` and `maskSecrets()`.
+- **Versioning (mandatory on every push/release)**: Never push updates to any app or the website without bumping its semver patch version by `+0.0.1` (e.g. `2.0.0` → `2.0.1`); never bump only a build number / `versionCode` while leaving `versionName` or `package.json` `version` unchanged:
+  - Website / API / Engine / Worker / Extractor: bump `"version"` in root `package.json` and affected workspace `package.json` files.
+  - `apps/android` (`SERA.toolkit`): bump default `versionName` in `apps/android/app/build.gradle.kts` (and `SERA_APP_VERSION` in `Contracts.kt`).
+  - `apps/android-node` (`SERA Android Node`): bump default `versionName` in `apps/android-node/app/build.gradle.kts`.
 
 ## Gotchas
 

@@ -1,11 +1,16 @@
 package dev.sera.toolkit.ui
 
 import android.app.Application
+import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.sera.toolkit.BuildConfig
 import dev.sera.toolkit.R
 import dev.sera.toolkit.SeraApplication
+import dev.sera.toolkit.data.ApkDownloadOutcome
+import dev.sera.toolkit.data.AppSelfUpdater
+import dev.sera.toolkit.data.AppUpdateInstallBus
+import dev.sera.toolkit.data.AppUpdateInstallEvent
 import dev.sera.toolkit.data.DEFAULT_SERVER_URL
 import dev.sera.toolkit.data.DownloadTaskRecord
 import dev.sera.toolkit.data.DownloadTaskStatus
@@ -186,6 +191,27 @@ sealed interface UpdateCheckState {
     data class Completed(val result: UpdateCheckResult) : UpdateCheckState
 }
 
+sealed interface AppUpdateInstallState {
+    data object Idle : AppUpdateInstallState
+    data class NeedsPermission(val update: UpdateCheckResult.UpdateAvailable) : AppUpdateInstallState
+    data class Downloading(
+        val update: UpdateCheckResult.UpdateAvailable,
+        val bytesDownloaded: Long,
+        val totalBytes: Long?,
+    ) : AppUpdateInstallState
+    data class Verifying(val update: UpdateCheckResult.UpdateAvailable) : AppUpdateInstallState
+    data class Installing(val update: UpdateCheckResult.UpdateAvailable) : AppUpdateInstallState
+    data class PendingConfirmation(
+        val update: UpdateCheckResult.UpdateAvailable,
+        val confirmIntent: Intent,
+    ) : AppUpdateInstallState
+    data class Installed(val versionName: String) : AppUpdateInstallState
+    data class Error(
+        val update: UpdateCheckResult.UpdateAvailable,
+        val message: String,
+    ) : AppUpdateInstallState
+}
+
 data class SnackbarEvent(
     val message: String,
     val openDownloadsAction: Boolean = false,
@@ -228,6 +254,10 @@ class MainViewModel internal constructor(
     private val downloadCoordinator: DownloadCoordinator,
     private val updateCheckerProvider: () -> GitHubUpdateChecker,
     private val stringProvider: (Int, Array<out Any>) -> String,
+    private val appSelfUpdaterProvider: () -> AppSelfUpdater = {
+        AppSelfUpdater(apiClient.httpClient)
+    },
+    private val autoCheckUpdates: Boolean = false,
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(application as SeraApplication)
 
@@ -240,9 +270,12 @@ class MainViewModel internal constructor(
         stringProvider = { resId, args ->
             if (args.isEmpty()) app.getString(resId) else app.getString(resId, *args)
         },
+        appSelfUpdaterProvider = { app.appSelfUpdater },
+        autoCheckUpdates = true,
     )
 
     private val updateChecker get() = updateCheckerProvider()
+    private val appSelfUpdater get() = appSelfUpdaterProvider()
 
     private fun resolveString(resId: Int, vararg args: Any): String = stringProvider(resId, args)
 
@@ -312,12 +345,22 @@ class MainViewModel internal constructor(
     private val _updateCheckState = MutableStateFlow<UpdateCheckState>(UpdateCheckState.Idle)
     val updateCheckState: StateFlow<UpdateCheckState> = _updateCheckState.asStateFlow()
 
+    private val _updateInstallState = MutableStateFlow<AppUpdateInstallState>(AppUpdateInstallState.Idle)
+    val updateInstallState: StateFlow<AppUpdateInstallState> = _updateInstallState.asStateFlow()
+
+    private val _dismissedUpdateTag = MutableStateFlow<String?>(null)
+    val dismissedUpdateTag: StateFlow<String?> = _dismissedUpdateTag.asStateFlow()
+
     private val _snackbarEvents = MutableSharedFlow<SnackbarEvent>(extraBufferCapacity = 8)
     val snackbarEvents: SharedFlow<SnackbarEvent> = _snackbarEvents.asSharedFlow()
 
     private var analyzeJob: Job? = null
     private var statusJob: Job? = null
     private var connectionTestJob: Job? = null
+    private var updateCheckJob: Job? = null
+    private var updateInstallJob: Job? = null
+    private var awaitingInstallPermissionUpdate: UpdateCheckResult.UpdateAvailable? = null
+    private var activeInstallUpdate: UpdateCheckResult.UpdateAvailable? = null
 
     val maxItemsPerJob: Int
         get() = _serviceInfo.value?.limits?.maxItemsPerJob?.coerceIn(1, 200) ?: MAX_SELECTED_ITEMS
@@ -341,6 +384,51 @@ class MainViewModel internal constructor(
                     _serviceInfo.value = null
                     refreshServerStatus(serverUrl)
                 }
+        }
+
+        viewModelScope.launch {
+            AppUpdateInstallBus.events.collect { event ->
+                val matchedUpdate = activeInstallUpdate
+                    ?: ((_updateCheckState.value as? UpdateCheckState.Completed)?.result as? UpdateCheckResult.UpdateAvailable)
+                when (event) {
+                    is AppUpdateInstallEvent.PendingUserAction -> {
+                        if (matchedUpdate != null) {
+                            _updateInstallState.value = AppUpdateInstallState.PendingConfirmation(
+                                update = matchedUpdate,
+                                confirmIntent = event.confirmIntent,
+                            )
+                        }
+                    }
+                    is AppUpdateInstallEvent.Succeeded -> {
+                        activeInstallUpdate = null
+                        val versionLabel = event.versionName
+                            ?.takeIf { it.isNotBlank() }
+                            ?: matchedUpdate?.versionName
+                            ?: event.versionCode.toString()
+                        _updateInstallState.value = AppUpdateInstallState.Installed(versionLabel)
+                        emitSnackbar(resolveString(R.string.about_update_installed, versionLabel))
+                    }
+                    is AppUpdateInstallEvent.Failed -> {
+                        activeInstallUpdate = null
+                        if (event.cancelled) {
+                            _updateInstallState.value = AppUpdateInstallState.Idle
+                            emitSnackbar(resolveString(R.string.about_update_cancelled))
+                        } else if (matchedUpdate != null) {
+                            _updateInstallState.value = AppUpdateInstallState.Error(
+                                update = matchedUpdate,
+                                message = event.message,
+                            )
+                        } else {
+                            _updateInstallState.value = AppUpdateInstallState.Idle
+                            emitSnackbar(event.message)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (autoCheckUpdates) {
+            checkForUpdates(silent = true)
         }
     }
 
@@ -854,14 +942,146 @@ class MainViewModel internal constructor(
         }
     }
 
-    fun checkForUpdates() {
-        viewModelScope.launch {
-            _updateCheckState.value = UpdateCheckState.Checking
+    fun checkForUpdates(silent: Boolean = false) {
+        updateCheckJob?.cancel()
+        updateCheckJob = viewModelScope.launch {
+            if (!silent) {
+                _updateCheckState.value = UpdateCheckState.Checking
+            }
             val result = updateChecker.checkForUpdates(
                 currentVersionName = BuildConfig.VERSION_NAME,
                 currentVersionCode = BuildConfig.VERSION_CODE,
             )
+            if (silent && result is UpdateCheckResult.Error) {
+                return@launch
+            }
+            if (!silent && result is UpdateCheckResult.UpdateAvailable) {
+                _dismissedUpdateTag.value = null
+            }
             _updateCheckState.value = UpdateCheckState.Completed(result)
+        }
+    }
+
+    fun dismissUpdateBanner(tagName: String) {
+        _dismissedUpdateTag.value = tagName
+    }
+
+    fun requestOrStartInAppUpdate(update: UpdateCheckResult.UpdateAvailable): Intent? {
+        val currentState = _updateInstallState.value
+        if (
+            currentState is AppUpdateInstallState.Downloading ||
+            currentState is AppUpdateInstallState.Verifying ||
+            currentState is AppUpdateInstallState.Installing
+        ) {
+            return null
+        }
+
+        if (!update.canInstallInApp) {
+            _updateInstallState.value = AppUpdateInstallState.Error(
+                update = update,
+                message = "In-app update metadata is missing for this release. Use the release page instead.",
+            )
+            return null
+        }
+
+        val app = getApplication<Application>()
+        if (!appSelfUpdater.canInstallPackages(app)) {
+            awaitingInstallPermissionUpdate = update
+            _updateInstallState.value = AppUpdateInstallState.NeedsPermission(update)
+            return appSelfUpdater.createInstallUnknownAppsIntent(app)
+        }
+
+        awaitingInstallPermissionUpdate = null
+        launchDownloadAndInstall(update)
+        return null
+    }
+
+    fun onResumeAfterInstallPermissionCheck() {
+        val pending = awaitingInstallPermissionUpdate ?: return
+        val app = getApplication<Application>()
+        if (appSelfUpdater.canInstallPackages(app)) {
+            awaitingInstallPermissionUpdate = null
+            launchDownloadAndInstall(pending)
+        }
+    }
+
+    fun cancelInAppUpdate() {
+        updateInstallJob?.cancel()
+        updateInstallJob = null
+        awaitingInstallPermissionUpdate = null
+        activeInstallUpdate = null
+        _updateInstallState.value = AppUpdateInstallState.Idle
+    }
+
+    private fun launchDownloadAndInstall(update: UpdateCheckResult.UpdateAvailable) {
+        val apkUrl = update.apkUrl ?: return
+        val expectedSha256 = update.apkSha256 ?: return
+        val versionCode = update.versionCode ?: return
+
+        updateInstallJob?.cancel()
+        activeInstallUpdate = update
+        updateInstallJob = viewModelScope.launch {
+            val app = getApplication<Application>()
+            _updateInstallState.value = AppUpdateInstallState.Downloading(
+                update = update,
+                bytesDownloaded = 0L,
+                totalBytes = update.apkSizeBytes,
+            )
+
+            try {
+                val outcome = appSelfUpdater.downloadAndVerifyApk(
+                    apkUrl = apkUrl,
+                    expectedSha256 = expectedSha256,
+                    versionCode = versionCode,
+                    updatesDir = appSelfUpdater.updatesDirectory(app),
+                    userAgentVersion = BuildConfig.VERSION_NAME,
+                    onProgress = { downloaded, total ->
+                        _updateInstallState.value = AppUpdateInstallState.Downloading(
+                            update = update,
+                            bytesDownloaded = downloaded,
+                            totalBytes = total ?: update.apkSizeBytes,
+                        )
+                    },
+                    onVerifying = {
+                        _updateInstallState.value = AppUpdateInstallState.Verifying(update)
+                    },
+                )
+
+                when (outcome) {
+                    is ApkDownloadOutcome.Failed -> {
+                        activeInstallUpdate = null
+                        _updateInstallState.value = AppUpdateInstallState.Error(
+                            update = update,
+                            message = outcome.reason,
+                        )
+                    }
+                    is ApkDownloadOutcome.Verified -> {
+                        _updateInstallState.value = AppUpdateInstallState.Installing(update)
+                        val committed = appSelfUpdater.installApkWithPackageInstaller(
+                            context = app,
+                            apkFile = outcome.file,
+                            expectedVersionCode = versionCode,
+                            versionName = update.versionName,
+                        )
+                        if (!committed) {
+                            activeInstallUpdate = null
+                            _updateInstallState.value = AppUpdateInstallState.Error(
+                                update = update,
+                                message = "Could not start the Android package installer.",
+                            )
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                activeInstallUpdate = null
+                throw cancelled
+            } catch (_: Exception) {
+                activeInstallUpdate = null
+                _updateInstallState.value = AppUpdateInstallState.Error(
+                    update = update,
+                    message = "Update failed unexpectedly.",
+                )
+            }
         }
     }
 
