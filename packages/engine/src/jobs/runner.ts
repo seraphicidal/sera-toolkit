@@ -587,6 +587,7 @@ export class JobRunner {
         : undefined;
 
       try {
+        let deferredConversion: ConversionSpec | undefined;
         const { path: downloaded, plan: used } = await this.fetchWithFallback({
           workspace,
           resolved,
@@ -597,6 +598,9 @@ export class JobRunner {
           fileProgress,
           budget,
           verifiedPaths,
+          onDeferredConversion: (conversion) => {
+            deferredConversion = conversion;
+          },
           ...(rawInfoJson ? { rawInfoJson } : {}),
           ...(sharedInfoJsonPath ? { loadInfoJsonPath: sharedInfoJsonPath } : {}),
           ...(sharedInfoJsonUrl !== undefined ? { rawInfoUrl: sharedInfoJsonUrl } : {}),
@@ -607,10 +611,11 @@ export class JobRunner {
         });
         let itemBytes = await budget.recordFile(index, downloaded);
 
+        const effectiveConvert = used.convert ?? deferredConversion;
         const canSinglePassConvertAndTag =
-          used.convert?.kind === 'audio' &&
+          effectiveConvert?.kind === 'audio' &&
           used.kind === 'audio' &&
-          TAGGABLE_AUDIO.has(used.convert.container);
+          TAGGABLE_AUDIO.has(effectiveConvert.container);
 
         let singlePassTagged = false;
         let audioTagging: AudioTaggingInput | undefined;
@@ -640,10 +645,10 @@ export class JobRunner {
           singlePassTagged = true;
         }
 
-        const converted = used.convert
+        const converted = effectiveConvert
           ? await this.convertOne({
               input: downloaded,
-              spec: used.convert,
+              spec: effectiveConvert,
               workspace,
               index,
               report: itemReport,
@@ -654,7 +659,7 @@ export class JobRunner {
               signal: itemSignal,
             })
           : downloaded;
-        if (used.convert) {
+        if (effectiveConvert) {
           if (converted !== downloaded) {
             await rm(downloaded, { force: true }).catch(() => undefined);
           }
@@ -808,6 +813,7 @@ export class JobRunner {
     fileProgress: (fraction: number, extra?: Partial<JobProgress>) => JobProgress;
     budget?: SharedByteBudget;
     verifiedPaths?: Set<string>;
+    onDeferredConversion?: (conversion: ConversionSpec | undefined) => void;
     rawInfoJson?: string;
     loadInfoJsonPath?: string;
     rawInfoUrl?: string;
@@ -819,6 +825,7 @@ export class JobRunner {
     const candidates = [args.plan, ...lowerQualityAlternatives(args.item, args.plan)];
 
     for (const [attempt, plan] of candidates.entries()) {
+      args.onDeferredConversion?.(undefined);
       try {
         return { path: await this.fetchOne({ ...args, plan }), plan };
       } catch (error) {
@@ -852,6 +859,7 @@ export class JobRunner {
     fileProgress: (fraction: number, extra?: Partial<JobProgress>) => JobProgress;
     budget?: SharedByteBudget;
     verifiedPaths?: Set<string>;
+    onDeferredConversion?: (conversion: ConversionSpec | undefined) => void;
     rawInfoJson?: string;
     loadInfoJsonPath?: string;
     rawInfoUrl?: string;
@@ -994,6 +1002,9 @@ export class JobRunner {
       if (fastDirect) {
         if (fastDirect.freshlyMuxed) {
           args.verifiedPaths?.add(fastDirect.path);
+        }
+        if (fastDirect.deferredConversion) {
+          args.onDeferredConversion?.(fastDirect.deferredConversion);
         }
         return fastDirect.path;
       }

@@ -33,6 +33,17 @@ private val VALID_SUBTITLE_LANG = Regex("""^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$""")
 private val VALID_AUDIO_ID = Regex("""^[A-Za-z0-9_.-]+$""")
 private val VALID_SINGLE_FORMAT_ID = Regex("""^[A-Za-z0-9_.-]+$""")
 private val SAFE_DIRECT_FORMAT_HEADERS = setOf("user-agent", "referer", "origin", "accept", "accept-language")
+private val DIRECT_AUDIO_CONTAINERS = setOf("mp3", "m4a", "opus", "wav", "flac")
+private val QUALITY_KBPS_REGEX = Regex("""^(\d{2,4})[Kk]$""")
+
+private fun parseAudioBitrateKbps(planBitrate: Double?, quality: String?): Int? {
+    if (planBitrate != null && planBitrate.isFinite() && planBitrate >= 32.0) {
+        return planBitrate.roundToLong().toInt().coerceIn(32, 512)
+    }
+    val raw = quality?.trim() ?: return null
+    val match = QUALITY_KBPS_REGEX.matchEntire(raw) ?: return null
+    return match.groupValues[1].toIntOrNull()?.takeIf { it in 32..512 }
+}
 
 data class TaskSelection(
     val itemIndex: Int,
@@ -48,6 +59,8 @@ data class MatchedSelection(
 internal data class DirectFormatCandidate(
     val url: String,
     val headers: Map<String, String>,
+    val sourceExt: String? = null,
+    val deferredConversion: ConversionSpec.Audio? = null,
 )
 
 fun taskSelections(task: RemoteTask, itemCount: Int): List<TaskSelection> {
@@ -157,12 +170,16 @@ internal fun assertSubtitlesOffered(item: ResolvedItem, subtitles: RemoteSubtitl
 internal fun findDirectFormatCandidate(
     rawRoot: JsonObject?,
     item: ResolvedItem,
+    plan: ResolvedPlan? = null,
     fetchPlan: FetchPlan.Ytdlp,
     allowPrivateAddresses: Boolean,
 ): DirectFormatCandidate? {
     if (rawRoot == null) return null
-    if (fetchPlan.merge != null || fetchPlan.remux != null || fetchPlan.audio != null) return null
-    val selector = fetchPlan.selector.trim()
+    if (fetchPlan.merge != null || fetchPlan.remux != null) return null
+    val audioSpec = fetchPlan.audio
+    if (audioSpec != null && audioSpec.format.lowercase() !in DIRECT_AUDIO_CONTAINERS) return null
+    val rawSelector = fetchPlan.selector.trim()
+    val selector = if (audioSpec != null) rawSelector.substringBefore('/').trim() else rawSelector
     if (!VALID_SINGLE_FORMAT_ID.matches(selector)) return null
 
     val entryObj: JsonObject = run {
@@ -197,6 +214,8 @@ internal fun findDirectFormatCandidate(
 
     val protocol = (formatObj["protocol"].asStr() ?: "https").lowercase()
     if (protocol != "https" && protocol != "http") return null
+    val fragments = formatObj["fragments"] as? JsonArray
+    if (fragments != null && fragments.isNotEmpty()) return null
     val rawUrl = formatObj["url"].asStr() ?: return null
     val safeUrl = validateProviderUrl(rawUrl, allowPrivateAddresses = allowPrivateAddresses) ?: return null
 
@@ -215,7 +234,19 @@ internal fun findDirectFormatCandidate(
     fetchPlan.headers?.referer?.takeIf { it.isNotBlank() }?.let { headers["Referer"] = it }
     fetchPlan.headers?.origin?.takeIf { it.isNotBlank() }?.let { headers["Origin"] = it }
     fetchPlan.headers?.userAgent?.takeIf { it.isNotBlank() }?.let { headers["User-Agent"] = it }
-    return DirectFormatCandidate(url = safeUrl, headers = headers)
+    val sourceExt = formatObj["ext"].asStr()?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+    val deferredConversion = audioSpec?.let { spec ->
+        ConversionSpec.Audio(
+            container = spec.format.lowercase(),
+            bitrateKbps = parseAudioBitrateKbps(plan?.audioBitrateKbps, spec.quality),
+        )
+    }
+    return DirectFormatCandidate(
+        url = safeUrl,
+        headers = headers,
+        sourceExt = sourceExt,
+        deferredConversion = deferredConversion,
+    )
 }
 
 internal fun outputFilenameFor(

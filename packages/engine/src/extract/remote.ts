@@ -103,8 +103,8 @@ interface Pending {
 }
 
 const DEFAULT_LEASE_SECONDS = 60;
-const DEFAULT_PRIMARY_GRACE_MS = 500;
-const DEFAULT_AFFINITY_GRACE_MS = 400;
+const DEFAULT_PRIMARY_GRACE_MS = 1_500;
+const DEFAULT_AFFINITY_GRACE_MS = 1_000;
 const DEFAULT_UNCLAIMED_TIMEOUT_MS = 30_000;
 
 function defaultLeaseMs(): number {

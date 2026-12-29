@@ -2,7 +2,7 @@ import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { JobProgress, JobState } from '@sera/contracts/types';
 import type { EngineConfig } from '../config.js';
-import { muxStreams } from '../convert/ffmpeg.js';
+import { muxStreams, type ConversionSpec } from '../convert/ffmpeg.js';
 import { seraError, SeraError } from '../errors.js';
 import { downloadDirect } from '../extract/direct-download.js';
 import type { YtdlpFormat, YtdlpInfo } from '../extract/ytdlp-types.js';
@@ -14,6 +14,21 @@ import type { SharedByteBudget } from './runner-helpers.js';
 const DOWNLOAD_SHARE = 0.85;
 const PAIR_SELECTOR_RE = /^([A-Za-z0-9_.-]+)\+([A-Za-z0-9_.-]+)$/;
 const SINGLE_SELECTOR_RE = /^([A-Za-z0-9_.-]+)$/;
+const DIRECT_AUDIO_CONTAINERS = new Set(['mp3', 'm4a', 'aac', 'opus', 'ogg', 'wav', 'flac']);
+
+function parseAudioBitrateKbps(
+  planBitrate: number | undefined,
+  quality: string | undefined,
+): number | undefined {
+  if (typeof planBitrate === 'number' && Number.isFinite(planBitrate) && planBitrate >= 32) {
+    return Math.round(planBitrate);
+  }
+  if (!quality) return undefined;
+  const match = /^(\d{2,4})[Kk]$/.exec(quality.trim());
+  if (!match?.[1]) return undefined;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isFinite(parsed) && parsed >= 32 && parsed <= 512 ? parsed : undefined;
+}
 
 interface FormatHttpSource {
   readonly id: string;
@@ -113,12 +128,25 @@ export async function tryParallelHttpsDownload(args: {
   readonly fileProgress: (fraction: number, extra?: Partial<JobProgress>) => JobProgress;
   readonly report: (update: { state: JobState; step: string; progress: JobProgress }) => void;
   readonly signal?: AbortSignal;
-}): Promise<{ readonly path: string; readonly freshlyMuxed: boolean } | undefined> {
+}): Promise<
+  | {
+      readonly path: string;
+      readonly freshlyMuxed: boolean;
+      readonly deferredConversion?: ConversionSpec;
+    }
+  | undefined
+> {
   const { plan, config, resolver, scratch, index, step, signal } = args;
   if (plan.fetch.via !== 'ytdlp') return undefined;
   if (!args.rawInfoJson || !resolver.dispatcher) return undefined;
   if (config.proxyFor(args.provider)) return undefined;
-  if (plan.fetch.audio || plan.fetch.remux) return undefined;
+  if (plan.fetch.remux) return undefined;
+  if (
+    plan.fetch.audio &&
+    (plan.fetch.merge || !DIRECT_AUDIO_CONTAINERS.has(plan.fetch.audio.format))
+  ) {
+    return undefined;
+  }
 
   let parsedInfo: YtdlpInfo;
   try {
@@ -302,7 +330,8 @@ export async function tryParallelHttpsDownload(args: {
     }
   }
 
-  const singleMatch = SINGLE_SELECTOR_RE.exec(selector);
+  const primaryCandidate = plan.fetch.audio ? (selector.split('/')[0]?.trim() ?? '') : selector;
+  const singleMatch = SINGLE_SELECTOR_RE.exec(primaryCandidate);
   if (singleMatch?.[1] && !plan.fetch.merge) {
     const source = findDirectHttpsFormat(
       parsedInfo.formats,
@@ -352,6 +381,22 @@ export async function tryParallelHttpsDownload(args: {
           });
         },
       });
+      if (plan.fetch.audio) {
+        const container = plan.fetch.audio.format as Extract<
+          ConversionSpec,
+          { kind: 'audio' }
+        >['container'];
+        const bitrateKbps = parseAudioBitrateKbps(plan.audioBitrateKbps, plan.fetch.audio.quality);
+        return {
+          path: output,
+          freshlyMuxed: false,
+          deferredConversion: {
+            kind: 'audio',
+            container,
+            ...(bitrateKbps !== undefined ? { bitrateKbps } : {}),
+          },
+        };
+      }
       return { path: output, freshlyMuxed: false };
     } catch (error) {
       await rm(output, { force: true }).catch(() => undefined);

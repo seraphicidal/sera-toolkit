@@ -1,6 +1,6 @@
 {
   "name": "sera-toolkit",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "private": true,
   "description": "SERA.toolkit: a universal media toolkit for downloading and converting publicly accessible media.",
   "license": "MIT",

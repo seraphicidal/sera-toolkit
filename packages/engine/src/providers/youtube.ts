@@ -93,6 +93,16 @@ export class YouTubeProvider extends YtdlpProvider {
           'DATACENTER_BLOCKED',
         ] as const);
 
+    if (!configured) {
+      ladder.push({
+        id: 'ytdlp:manifests',
+        label: 'the extractor (full manifests)',
+        answers: altAnswers,
+        run: (target, ctx) =>
+          this.runExtractor(target, { ...ctx, config: withPlayerClient(ctx.config, 'default') }),
+      });
+    }
+
     for (const client of ALTERNATE_CLIENTS) {
       if (configured === client) continue;
       ladder.push({
@@ -108,15 +118,17 @@ export class YouTubeProvider extends YtdlpProvider {
 
   protected override extractorArgs(_url: URL, context: ProviderContext): readonly string[] {
     const clients = context.config.youtube.playerClients;
-    return clients ? [`youtube:player_client=${clients}`] : [];
+    return clients && clients !== 'default' ? [`youtube:player_client=${clients}`] : [];
   }
 
-  protected override probeExtractorArgs(url: URL, context: ProviderContext): readonly string[] {
+  protected override probeExtractorArgs(_url: URL, context: ProviderContext): readonly string[] {
     const clients = context.config.youtube.playerClients;
     const args: string[] = [
-      clients
-        ? `youtube:player_client=${clients};skip=translated_subs`
-        : 'youtube:skip=translated_subs',
+      !clients
+        ? 'youtube:skip=translated_subs,hls,dash'
+        : clients === 'default'
+          ? 'youtube:skip=translated_subs'
+          : `youtube:player_client=${clients};skip=translated_subs`,
     ];
     const provider = context.config.youtube.potProviderUrl;
     if (provider) {

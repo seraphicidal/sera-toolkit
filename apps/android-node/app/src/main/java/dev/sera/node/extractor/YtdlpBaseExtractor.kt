@@ -133,6 +133,8 @@ abstract class YtdlpBaseExtractor(
         url: HttpUrl,
         context: ExtractionExecutionContext,
         onRawJson: ((String?) -> Unit)? = null,
+        enableJsRuntime: Boolean = true,
+        skipManifests: Boolean = false,
     ): ExtractorResolveResult {
         val reqHeaders = requestHeaders(url, context)
         val parsed = executor.dumpInfo(
@@ -148,6 +150,8 @@ abstract class YtdlpBaseExtractor(
                 timeoutMs = context.resolveTimeoutMs,
                 maxEntries = context.maxItemsPerJob,
                 allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
+                enableJsRuntime = enableJsRuntime,
+                skipManifests = skipManifests,
                 isCancelled = context.isCancelled,
             ),
         )

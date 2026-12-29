@@ -12,8 +12,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.JsonElement
-import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
 import java.io.IOException
@@ -31,11 +29,11 @@ private data class WarmWorkerRequestPayload(
 )
 
 @Serializable
-private data class WarmWorkerResponsePayload(
+private data class WarmWorkerResponseHeader(
     val id: Int? = null,
     val ready: Boolean? = null,
     val ok: Boolean? = null,
-    val info: JsonElement? = null,
+    val hasInfo: Boolean? = null,
     val code: Int? = null,
     val stderr: String? = null,
 )
@@ -43,16 +41,87 @@ private data class WarmWorkerResponsePayload(
 private class WarmPythonWorkerProcess(
     val process: Process,
     val stdin: BufferedWriter,
-    val stdout: BufferedReader,
+    val stdout: InputStreamReader,
     val zipPath: String,
     val zipLastModified: Long,
     var requestCount: Int = 0,
     var lastUsedAtMs: Long = System.currentTimeMillis(),
 ) {
     private val closed = AtomicBoolean(false)
+    private val readBuf = CharArray(16_384)
+    private var bufPos = 0
+    private var bufLen = 0
+    private val stderrLock = Any()
+    private val stderrTail = StringBuilder()
+
+    init {
+        val stderrThread = Thread(
+            {
+                runCatching {
+                    InputStreamReader(process.errorStream, Charsets.UTF_8).use { reader ->
+                        val chunk = CharArray(2048)
+                        while (true) {
+                            val n = reader.read(chunk)
+                            if (n <= 0) break
+                            synchronized(stderrLock) {
+                                stderrTail.append(chunk, 0, n)
+                                if (stderrTail.length > 4096) {
+                                    stderrTail.delete(0, stderrTail.length - 4096)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "sera-ytdlp-warm-stderr",
+        )
+        stderrThread.isDaemon = true
+        stderrThread.start()
+    }
 
     val isAlive: Boolean
         get() = !closed.get() && process.isAlive
+
+    fun readStderrTail(): String = synchronized(stderrLock) { stderrTail.toString() }
+
+    fun readBoundedLine(maxChars: Int): String? {
+        val sb = StringBuilder()
+        while (true) {
+            if (bufPos >= bufLen) {
+                val read = stdout.read(readBuf, 0, readBuf.size)
+                if (read <= 0) {
+                    return if (sb.isEmpty()) null else sb.toString()
+                }
+                bufPos = 0
+                bufLen = read
+            }
+            var newlineAt = -1
+            for (i in bufPos until bufLen) {
+                if (readBuf[i] == '\n') {
+                    newlineAt = i
+                    break
+                }
+            }
+            if (newlineAt >= 0) {
+                val count = newlineAt - bufPos
+                if (sb.length + count > maxChars) {
+                    throw IOException("yt-dlp warm worker response exceeded maximum size")
+                }
+                sb.append(readBuf, bufPos, count)
+                bufPos = newlineAt + 1
+                if (sb.isNotEmpty() && sb[sb.length - 1] == '\r') {
+                    sb.setLength(sb.length - 1)
+                }
+                return sb.toString()
+            }
+            val remaining = bufLen - bufPos
+            if (sb.length + remaining > maxChars) {
+                throw IOException("yt-dlp warm worker response exceeded maximum size")
+            }
+            sb.append(readBuf, bufPos, remaining)
+            bufPos = bufLen
+        }
+    }
 
     fun destroy() {
         if (!closed.compareAndSet(false, true)) return
@@ -120,7 +189,7 @@ internal class YtdlpWarmWorkerPool(
                         url = url,
                     ),
                 )
-                val response = withTimeout(timeoutMs.coerceAtLeast(5_000L)) {
+                val (header, rawInfoJson) = withTimeout(timeoutMs.coerceAtLeast(5_000L)) {
                     withImmediateCancelHook(
                         onCancel = { worker.destroy() },
                         isCancelled = isCancelled,
@@ -129,9 +198,19 @@ internal class YtdlpWarmWorkerPool(
                             worker.stdin.write(payload)
                             worker.stdin.write("\n")
                             worker.stdin.flush()
-                            val line = readBoundedLine(worker.stdout, MAX_RESPONSE_CHARS)
+                            val headerLine = worker.readBoundedLine(MAX_HEADER_CHARS)
                                 ?: throw IOException("yt-dlp warm worker closed stdout unexpectedly")
-                            SeraJson.decodeFromString(WarmWorkerResponsePayload.serializer(), line)
+                            val parsedHeader = SeraJson.decodeFromString(
+                                WarmWorkerResponseHeader.serializer(),
+                                headerLine,
+                            )
+                            val infoLine = if (parsedHeader.ok == true && parsedHeader.hasInfo == true) {
+                                worker.readBoundedLine(MAX_RESPONSE_CHARS)
+                                    ?: throw IOException("yt-dlp warm worker closed stdout before info payload")
+                            } else {
+                                null
+                            }
+                            parsedHeader to infoLine
                         }
                     }
                 }
@@ -139,7 +218,7 @@ internal class YtdlpWarmWorkerPool(
                     worker.destroy()
                     throw seraError(SeraErrorCode.CANCELLED)
                 }
-                if (response.id != reqId) {
+                if (header.id != reqId) {
                     worker.destroy()
                     return@withPermit null
                 }
@@ -147,13 +226,13 @@ internal class YtdlpWarmWorkerPool(
                 worker.lastUsedAtMs = nowMs()
                 reusable = worker.isAlive && worker.requestCount < maxRequestsPerWorker
 
-                if (response.ok == true && response.info != null) {
-                    val rawJson = SeraJson.encodeToString(JsonElement.serializer(), response.info)
-                    parseYtdlpInfo(rawJson)
+                if (header.ok == true && rawInfoJson != null) {
+                    parseYtdlpInfo(rawInfoJson)
                 } else {
+                    val stderr = header.stderr?.takeIf { it.isNotBlank() } ?: worker.readStderrTail()
                     throw classifyYtdlpFailure(
-                        response.stderr.orEmpty(),
-                        response.code ?: 1,
+                        stderr,
+                        header.code ?: 1,
                     )
                 }
             } catch (error: TimeoutCancellationException) {
@@ -229,7 +308,7 @@ internal class YtdlpWarmWorkerPool(
                     pb.environment().putAll(envProvider())
                     val proc = pb.start()
                     val writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
-                    val reader = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8))
+                    val reader = InputStreamReader(proc.inputStream, Charsets.UTF_8)
                     val worker = WarmPythonWorkerProcess(
                         process = proc,
                         stdin = writer,
@@ -243,9 +322,9 @@ internal class YtdlpWarmWorkerPool(
                         onCancel = { worker.destroy() },
                         isCancelled = isCancelled,
                     ) {
-                        val readyLine = readBoundedLine(reader, 16_384)
+                        val readyLine = worker.readBoundedLine(16_384)
                             ?: throw IOException("yt-dlp warm worker exited before ready")
-                        val parsed = SeraJson.decodeFromString(WarmWorkerResponsePayload.serializer(), readyLine)
+                        val parsed = SeraJson.decodeFromString(WarmWorkerResponseHeader.serializer(), readyLine)
                         if (parsed.ready != true) {
                             throw IOException("yt-dlp warm worker did not emit ready frame")
                         }
@@ -288,6 +367,7 @@ internal class YtdlpWarmWorkerPool(
         private const val DEFAULT_MAX_REQUESTS_PER_WORKER = 80
         private const val DEFAULT_IDLE_TTL_MS = 180_000L
         private const val DEFAULT_STARTUP_TIMEOUT_MS = 10_000L
+        private const val MAX_HEADER_CHARS = 65_536
         private const val MAX_RESPONSE_CHARS = 18 * 1024 * 1024
 
         private val PYTHON_WORKER_SCRIPT = listOf(
@@ -297,6 +377,22 @@ internal class YtdlpWarmWorkerPool(
             "    sys.path.insert(0, zip_path)",
             "import yt_dlp",
             "real_stdout = sys.stdout",
+            "STRIP_KEYS = {'heatmap', 'chapters', 'comments', 'tags', 'categories', 'cast', 'creators', 'subtitles_info', 'automatic_captions_info'}",
+            "def compact_record(rec):",
+            "    if not isinstance(rec, dict):",
+            "        return rec",
+            "    out = {}",
+            "    for k, v in rec.items():",
+            "        if k in STRIP_KEYS:",
+            "            continue",
+            "        if k == 'formats' and isinstance(v, list):",
+            "            out[k] = [f for f in v if isinstance(f, dict) and f.get('ext') != 'mhtml' and f.get('protocol') != 'mhtml']",
+            "            continue",
+            "        if k == 'entries' and isinstance(v, list):",
+            "            out[k] = [compact_record(e) for e in v]",
+            "            continue",
+            "        out[k] = v",
+            "    return out",
             "def emit(obj):",
             "    real_stdout.write(json.dumps(obj, separators=(',', ':'), ensure_ascii=False) + '\\n')",
             "    real_stdout.flush()",
@@ -337,9 +433,12 @@ internal class YtdlpWarmWorkerPool(
             "        ydl_opts['logger'] = logger",
             "        with yt_dlp.YoutubeDL(ydl_opts) as ydl:",
             "            raw_info = ydl.extract_info(url, download=False)",
-            "            info = ydl.sanitize_info(raw_info)",
+            "            info = compact_record(ydl.sanitize_info(raw_info))",
+            "        info_line = json.dumps(info, separators=(',', ':'), ensure_ascii=False)",
             "        sys.stdout = real_stdout",
-            "        emit({'id': req_id, 'ok': True, 'info': info})",
+            "        real_stdout.write(json.dumps({'id': req_id, 'ok': True, 'hasInfo': True}, separators=(',', ':')) + '\\n')",
+            "        real_stdout.write(info_line + '\\n')",
+            "        real_stdout.flush()",
             "    except BaseException as exc:",
             "        sys.stdout = real_stdout",
             "        if isinstance(exc, SystemExit):",
@@ -363,23 +462,6 @@ internal class YtdlpWarmWorkerPool(
                 flags.add(token)
             }
             return flags
-        }
-
-        private fun readBoundedLine(reader: BufferedReader, maxChars: Int): String? {
-            val sb = StringBuilder()
-            while (true) {
-                val ch = reader.read()
-                if (ch == -1) {
-                    return if (sb.isEmpty()) null else sb.toString()
-                }
-                if (ch == '\n'.code) {
-                    return sb.toString().trimEnd('\r')
-                }
-                if (sb.length >= maxChars) {
-                    throw IOException("yt-dlp warm worker response exceeded maximum size")
-                }
-                sb.append(ch.toChar())
-            }
         }
     }
 }

@@ -90,6 +90,7 @@ object YtdlpCommandBuilder {
         useExtractors: String? = null,
         mode: String = "download",
         includeDefaultRemoteComponents: Boolean = true,
+        enableJsRuntime: Boolean = true,
     ): MutableList<String> {
         val args = if (mode == "resolve") {
             mutableListOf(
@@ -125,7 +126,9 @@ object YtdlpCommandBuilder {
         if (!runtimePaths.ffmpegLocation.isNullOrBlank()) {
             args.addAll(listOf("--ffmpeg-location", runtimePaths.ffmpegLocation))
         }
-        if (!runtimePaths.quickjsPath.isNullOrBlank()) {
+        if (!enableJsRuntime) {
+            args.add("--no-js-runtimes")
+        } else if (!runtimePaths.quickjsPath.isNullOrBlank()) {
             args.addAll(listOf("--js-runtimes", "quickjs:${runtimePaths.quickjsPath}"))
         }
         val safeExtra = filterSafeExtraArgs(extraArgs)
@@ -134,16 +137,20 @@ object YtdlpCommandBuilder {
             flag == "--remote-components" || flag == "--no-remote-components"
         }
         if (!hasRemoteOverride) {
-            val effectiveComponents = remoteComponents
-                .map { it.trim() }
-                .filter { it.isNotEmpty() && VALID_REMOTE_COMPONENT.matches(it) }
-            if (effectiveComponents.isNotEmpty()) {
-                args.addAll(listOf("--remote-components", effectiveComponents.joinToString(",")))
-            } else if (
-                includeDefaultRemoteComponents &&
-                (runtimePaths.ejsCacheDir != null || !runtimePaths.quickjsPath.isNullOrBlank())
-            ) {
-                args.addAll(listOf("--remote-components", "ejs:github"))
+            if (!enableJsRuntime) {
+                args.add("--no-remote-components")
+            } else {
+                val effectiveComponents = remoteComponents
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && VALID_REMOTE_COMPONENT.matches(it) }
+                if (effectiveComponents.isNotEmpty()) {
+                    args.addAll(listOf("--remote-components", effectiveComponents.joinToString(",")))
+                } else if (
+                    includeDefaultRemoteComponents &&
+                    (runtimePaths.ejsCacheDir != null || !runtimePaths.quickjsPath.isNullOrBlank())
+                ) {
+                    args.addAll(listOf("--remote-components", "ejs:github"))
+                }
             }
         }
         if (runtimePaths.ejsCacheDir != null) {
@@ -166,11 +173,12 @@ object YtdlpCommandBuilder {
         runtimePaths: YtdlpRuntimePaths,
     ): List<String> {
         val youtubeTarget = isYoutubeUrl(url)
+        val skipValue = if (options.skipManifests) "translated_subs,hls,dash" else "translated_subs"
         val probeExtractorArgs = if (
             youtubeTarget &&
             options.extractorArgs.none { it.startsWith("youtube:", ignoreCase = true) && it.contains("skip=", ignoreCase = true) }
         ) {
-            options.extractorArgs + "youtube:skip=translated_subs"
+            options.extractorArgs + "youtube:skip=$skipValue"
         } else {
             options.extractorArgs
         }
@@ -183,6 +191,7 @@ object YtdlpCommandBuilder {
             useExtractors = options.useExtractors,
             mode = "resolve",
             includeDefaultRemoteComponents = youtubeTarget,
+            enableJsRuntime = options.enableJsRuntime,
         )
         if (options.playlist) {
             args.remove("--no-playlist")

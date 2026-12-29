@@ -1,7 +1,14 @@
 package dev.sera.node.extractor
 
+import dev.sera.node.model.AudioExtractSpec
+import dev.sera.node.model.ConversionSpec
+import dev.sera.node.model.FetchPlan
 import dev.sera.node.model.NodeRuntimeConfig
+import dev.sera.node.model.ResolvedItem
+import dev.sera.node.model.ResolvedPlan
+import dev.sera.node.model.SeraJson
 import dev.sera.node.service.NodeServicePolicy
+import kotlinx.serialization.json.JsonObject
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import okhttp3.HttpUrl
@@ -40,7 +47,7 @@ class Phase1SpeedUpgradesTest {
 
     private fun createMockYtdlpZip(targetFile: File) {
         val initPy = """
-import collections, os
+import collections, os, sys
 
 ParsedOptions = collections.namedtuple('ParsedOptions', ('parser', 'options', 'urls', 'ydl_opts'))
 
@@ -58,6 +65,8 @@ class YoutubeDL:
         return False
 
     def extract_info(self, url, download=False):
+        sys.stderr.write('noise' * 20000 + '\n')
+        sys.stderr.flush()
         return {
             'id': 'warm-test',
             'title': 'pid:' + str(os.getpid()),
@@ -261,5 +270,49 @@ class YoutubeDL:
         assertNotNull(thrown)
         assertEquals(SeraErrorCode.MEDIA_UNAVAILABLE, thrown?.code)
         assertEquals(0, ytdlpCalls.get())
+    }
+
+    @Test
+    fun findsDirectAudioFormatCandidateAndBuildsDeferredAudioConversion() {
+        val rawRoot = SeraJson.parseToJsonElement(
+            """
+            {
+              "formats": [
+                {
+                  "format_id": "251",
+                  "ext": "webm",
+                  "protocol": "https",
+                  "url": "https://cdn.example.com/audio.webm"
+                }
+              ]
+            }
+            """.trimIndent(),
+        ) as JsonObject
+        val fetchPlan = FetchPlan.Ytdlp(
+            selector = "251/bestaudio/best",
+            audio = AudioExtractSpec(format = "mp3", quality = "192K"),
+        )
+        val plan = ResolvedPlan(
+            kind = "audio",
+            container = "mp3",
+            label = "MP3",
+            audioBitrateKbps = 192.0,
+            requiresConversion = true,
+            recommended = true,
+            fetch = fetchPlan,
+        )
+        val item = ResolvedItem(index = 0, kind = "audio", plans = listOf(plan))
+
+        val candidate = findDirectFormatCandidate(
+            rawRoot = rawRoot,
+            item = item,
+            plan = plan,
+            fetchPlan = fetchPlan,
+            allowPrivateAddresses = false,
+        )
+        assertNotNull(candidate)
+        assertEquals("https://cdn.example.com/audio.webm", candidate?.url)
+        assertEquals("webm", candidate?.sourceExt)
+        assertEquals(ConversionSpec.Audio(container = "mp3", bitrateKbps = 192), candidate?.deferredConversion)
     }
 }

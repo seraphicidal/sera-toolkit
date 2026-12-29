@@ -83,13 +83,45 @@ class YoutubeExtractor(
     ): List<ExtractionStrategy> {
         val configured = configuredPlayerClients(context)
         val ladder = ArrayList<ExtractionStrategy>()
+        val fastNoJs = configured == null
         ladder.add(
             ExtractionStrategy(
                 id = "ytdlp",
                 label = if (configured != null) "the extractor ($configured)" else "the extractor",
-                run = { runExtractor(url, context, onRawJson).media },
+                run = {
+                    runExtractor(
+                        url = url,
+                        context = context,
+                        onRawJson = onRawJson,
+                        enableJsRuntime = !fastNoJs,
+                        skipManifests = fastNoJs,
+                    ).media
+                },
             ),
         )
+        if (fastNoJs) {
+            ladder.add(
+                ExtractionStrategy(
+                    id = "ytdlp:ejs",
+                    label = "the extractor (js runtime)",
+                    answers = setOf(
+                        FailureClass.FORMAT_UNAVAILABLE,
+                        FailureClass.PO_TOKEN_REQUIRED,
+                        FailureClass.BOT_DETECTION,
+                        FailureClass.DATACENTER_BLOCKED,
+                    ),
+                    run = {
+                        runExtractor(
+                            url = url,
+                            context = context,
+                            onRawJson = onRawJson,
+                            enableJsRuntime = true,
+                            skipManifests = false,
+                        ).media
+                    },
+                ),
+            )
+        }
         for (client in ALTERNATE_CLIENTS) {
             if (configured == client) continue
             ladder.add(
@@ -109,7 +141,13 @@ class YoutubeExtractor(
                                 youtube = context.hotConfig.youtube.copy(playerClients = listOf(client)),
                             ),
                         )
-                        runExtractor(url, overridden, onRawJson).media
+                        runExtractor(
+                            url = url,
+                            context = overridden,
+                            onRawJson = onRawJson,
+                            enableJsRuntime = true,
+                            skipManifests = false,
+                        ).media
                     },
                 ),
             )

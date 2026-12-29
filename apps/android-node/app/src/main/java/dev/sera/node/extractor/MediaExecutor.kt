@@ -16,6 +16,8 @@ data class YtdlpProbeOptions(
     val timeoutMs: Long = 60_000L,
     val maxEntries: Int? = null,
     val allowPrivateAddresses: Boolean = false,
+    val enableJsRuntime: Boolean = true,
+    val skipManifests: Boolean = false,
     val isCancelled: () -> Boolean = { false },
 )
 

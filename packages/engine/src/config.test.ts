@@ -61,18 +61,18 @@ describe('production secret and worker token hardening', () => {
     expect(withExplicit.extractionNodes.workerToken).toBe('worker-secret-token');
   });
 
-  it('defaults extraction node routing to cloud-first with 500ms primary grace window', () => {
+  it('defaults extraction node routing to cloud-first with 1500ms primary grace window', () => {
     const defaults = loadConfig(base);
     expect(defaults.extractionNodes.preferNodes).toBe(false);
-    expect(defaults.extractionNodes.primaryGraceMs).toBe(500);
+    expect(defaults.extractionNodes.primaryGraceMs).toBe(1_500);
 
     const custom = loadConfig({
       ...base,
       SERA_EXTRACTION_PREFER_NODES: 'true',
-      SERA_EXTRACTION_PRIMARY_GRACE_MS: '1500',
+      SERA_EXTRACTION_PRIMARY_GRACE_MS: '2500',
     });
     expect(custom.extractionNodes.preferNodes).toBe(true);
-    expect(custom.extractionNodes.primaryGraceMs).toBe(1_500);
+    expect(custom.extractionNodes.primaryGraceMs).toBe(2_500);
   });
 
   it('defaults SERA_TRUSTED_EDGE to none, accepts cloudflare/vercel, rejects unknown values, and fails closed on SERA_TRUST_PROXY=0', () => {

@@ -324,6 +324,12 @@ class SeraToolsManager internal constructor(
         if (pythonHomeDir.isDirectory) {
             env["PYTHONHOME"] = pythonHomeDir.absolutePath
         }
+        val basePath = System.getenv("PATH").orEmpty()
+        env["PATH"] = if (basePath.isNotEmpty()) {
+            "$basePath:${nativeLibDir.absolutePath}"
+        } else {
+            nativeLibDir.absolutePath
+        }
         env["HOME"] = appContext.noBackupFilesDir.absolutePath
         return env
     }

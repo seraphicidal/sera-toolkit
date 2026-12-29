@@ -258,6 +258,17 @@ describe('Phase 1 speed upgrades', () => {
       expect(second.id).toBe('warm123');
       expect(first.title).toBe(second.title);
       expect(first.title).toMatch(/^pid-\d+$/);
+
+      const exeSiblingPath = join(dir, 'yt-dlp.exe');
+      const pyzSiblingPath = join(dir, 'yt-dlp.pyz');
+      await writeFile(exeSiblingPath, Buffer.from('MZfake-exe', 'utf8'));
+      await writeFile(pyzSiblingPath, zipapp);
+      const viaSibling = await dumpInfo('https://example.com/v3', {
+        binary: exeSiblingPath,
+        timeoutMs: 15_000,
+      });
+      expect(viaSibling.id).toBe('warm123');
+      expect(viaSibling.title).toMatch(/^pid-\d+$/);
     } finally {
       closeYtdlpWorkers();
       await rm(dir, { recursive: true, force: true });

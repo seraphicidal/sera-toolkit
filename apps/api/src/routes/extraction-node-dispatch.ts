@@ -4,6 +4,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { dispatchSchema, type RemoteProgress } from '@sera/contracts';
 import { seraError, SeraError, type SeraEngine } from '@sera/engine';
 import { z } from 'zod';
+import { clientAbortSignal } from '../plugins/disconnect.js';
 import type { TaskUploadManager } from './extraction-node-upload.js';
 
 const dispatchPollQuerySchema = z.object({
@@ -208,6 +209,7 @@ export function createDispatchManager(
           const isUnchanged = () => progressUnchanged() && claimedUnchanged();
 
           if (isUnchanged()) {
+            const disconnectSignal = clientAbortSignal(request, reply);
             await new Promise<void>((resolve) => {
               let settled = false;
               const settle = () => {
@@ -227,15 +229,15 @@ export function createDispatchManager(
               const cleanup = () => {
                 clearTimeout(timer);
                 entry.listeners.delete(listener);
-                request.signal.removeEventListener('abort', onAbort);
+                disconnectSignal.removeEventListener('abort', onAbort);
               };
               const timer = setTimeout(settle, waitMs);
-              if (request.signal.aborted) {
+              if (disconnectSignal.aborted) {
                 settle();
                 return;
               }
               entry.listeners.add(listener);
-              request.signal.addEventListener('abort', onAbort, { once: true });
+              disconnectSignal.addEventListener('abort', onAbort, { once: true });
             });
           }
         }

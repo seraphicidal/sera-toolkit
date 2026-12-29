@@ -163,48 +163,78 @@ async function fetchYtdlp() {
   const asset = spec.assets[PLATFORM_KEY];
   if (!asset) fail(`no yt-dlp asset for ${PLATFORM_KEY}`);
 
+  const zipappAsset = spec.assets['android-arm64'] ?? 'yt-dlp';
   const target = join(TOOLS_DIR, `yt-dlp${EXE}`);
+  const pyzTarget = join(TOOLS_DIR, 'yt-dlp.pyz');
   const versionFile = join(TOOLS_DIR, 'yt-dlp.version');
   const installed = existsSync(versionFile) ? readFileSync(versionFile, 'utf8').trim() : undefined;
-  if (existsSync(target) && !FORCE && installed === spec.version) {
+  const needPrimary = FORCE || !existsSync(target) || installed !== spec.version;
+  const needCompanionZipapp = !ZIPAPP && (needPrimary || !existsSync(pyzTarget));
+
+  if (!needPrimary && !needCompanionZipapp) {
     log(`yt-dlp ${installed} already present, skipping`);
     return;
   }
 
-  log(`fetching yt-dlp ${spec.version} (${asset})`);
-  const [binary, sums] = await Promise.all([
-    fetchBuffer(releaseUrl(spec.repo, spec.version, asset), 'yt-dlp'),
-    fetchBuffer(releaseUrl(spec.repo, spec.version, spec.checksumAsset), 'yt-dlp checksums'),
-  ]);
+  const sumsBuffer = await fetchBuffer(
+    releaseUrl(spec.repo, spec.version, spec.checksumAsset),
+    'yt-dlp checksums',
+  );
+  const checksums = parseChecksums(sumsBuffer.toString('utf8'));
 
-  const expected = parseChecksums(sums.toString('utf8')).get(asset);
-  if (!expected) fail(`no checksum published for ${asset}`);
-  const actual = sha256(binary);
-  if (actual !== expected)
-    fail(`checksum mismatch for ${asset}\n  expected ${expected}\n  actual   ${actual}`);
-  log(`yt-dlp checksum verified (${actual.slice(0, 16)}…)`);
+  if (needPrimary) {
+    log(`fetching yt-dlp ${spec.version} (${asset})`);
+    const binary = await fetchBuffer(releaseUrl(spec.repo, spec.version, asset), 'yt-dlp');
+    const expected = checksums.get(asset);
+    if (!expected) fail(`no checksum published for ${asset}`);
+    const actual = sha256(binary);
+    if (actual !== expected)
+      fail(`checksum mismatch for ${asset}\n  expected ${expected}\n  actual   ${actual}`);
+    log(`yt-dlp checksum verified (${actual.slice(0, 16)}…)`);
 
-  if (ZIPAPP) {
-    const staging = join(TOOLS_DIR, 'yt-dlp.pyz.download');
-    writeFileSync(staging, binary);
-    installBinary(staging, 'yt-dlp.pyz');
-    const launcher = join(TOOLS_DIR, 'yt-dlp.launcher');
-    writeFileSync(
-      launcher,
-      [
-        `#!${TERMUX_PREFIX}/bin/sh`,
-        `exec "${TERMUX_PREFIX}/bin/python3" "\${0%/*}/yt-dlp.pyz" "$@"`,
-        '',
-      ].join('\n'),
-    );
-    installBinary(launcher, 'yt-dlp');
-  } else {
-    const staging = join(TOOLS_DIR, `yt-dlp${EXE}.download`);
-    writeFileSync(staging, binary);
-    installBinary(staging, `yt-dlp${EXE}`);
+    if (ZIPAPP) {
+      const staging = join(TOOLS_DIR, 'yt-dlp.pyz.download');
+      writeFileSync(staging, binary);
+      installBinary(staging, 'yt-dlp.pyz');
+      const launcher = join(TOOLS_DIR, 'yt-dlp.launcher');
+      writeFileSync(
+        launcher,
+        [
+          `#!${TERMUX_PREFIX}/bin/sh`,
+          `exec "${TERMUX_PREFIX}/bin/python3" "\${0%/*}/yt-dlp.pyz" "$@"`,
+          '',
+        ].join('\n'),
+      );
+      installBinary(launcher, 'yt-dlp');
+    } else {
+      const staging = join(TOOLS_DIR, `yt-dlp${EXE}.download`);
+      writeFileSync(staging, binary);
+      installBinary(staging, `yt-dlp${EXE}`);
+    }
+    writeFileSync(versionFile, `${spec.version}\n`);
+    log(`installed .tools/yt-dlp${EXE} ${spec.version}${installed ? ` (was ${installed})` : ''}`);
   }
-  writeFileSync(versionFile, `${spec.version}\n`);
-  log(`installed .tools/yt-dlp${EXE} ${spec.version}${installed ? ` (was ${installed})` : ''}`);
+
+  if (needCompanionZipapp) {
+    const expectedZip = checksums.get(zipappAsset);
+    if (expectedZip) {
+      log(`fetching yt-dlp warm zipapp ${spec.version} (${zipappAsset})`);
+      const zipBuffer = await fetchBuffer(
+        releaseUrl(spec.repo, spec.version, zipappAsset),
+        'yt-dlp zipapp',
+      );
+      const actualZip = sha256(zipBuffer);
+      if (actualZip !== expectedZip) {
+        fail(
+          `checksum mismatch for ${zipappAsset}\n  expected ${expectedZip}\n  actual   ${actualZip}`,
+        );
+      }
+      const stagingZip = join(TOOLS_DIR, 'yt-dlp.pyz.download');
+      writeFileSync(stagingZip, zipBuffer);
+      installBinary(stagingZip, 'yt-dlp.pyz');
+      log(`installed .tools/yt-dlp.pyz ${spec.version} (${actualZip.slice(0, 16)}…)`);
+    }
+  }
 }
 
 async function fetchFfmpeg() {

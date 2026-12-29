@@ -25,6 +25,7 @@ import {
   extractionInternalRateLimit,
   type NodeAuthIdentity,
 } from '../plugins/extraction-auth.js';
+import { clientAbortSignal } from '../plugins/disconnect.js';
 import { createDispatchManager } from './extraction-node-dispatch.js';
 import { createTaskUploadManager } from './extraction-node-upload.js';
 import {
@@ -201,6 +202,7 @@ export function registerExtractionNodeRoutes(
             : undefined);
 
       const wasHealthy = extractionNodes.isNodeHealthy(nodeId);
+      const disconnectSignal = clientAbortSignal(request, reply);
       const claimPromise = extractionNodes.claim(
         nodeId,
         providers,
@@ -219,7 +221,7 @@ export function registerExtractionNodeRoutes(
           ...(effectiveLan !== undefined ? { lan: effectiveLan } : {}),
           ...(acceptKinds?.length ? { acceptKinds } : {}),
         },
-        request.signal,
+        disconnectSignal,
       );
       if (!wasHealthy) engine.resetHealthCache();
       const task = await claimPromise;

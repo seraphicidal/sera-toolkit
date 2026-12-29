@@ -2644,4 +2644,73 @@ describe('AN-17 interim guard against dispatching untrusted sources to Android/L
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it('holds real HTTP POST /internal/extraction/claim open for claimHoldMs and wakes primary before backup', async () => {
+    const started = Date.now();
+    const idleRes = await fetch(`http://127.0.0.1:${String(port)}/internal/extraction/claim`, {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        nodeId: 'tcp-idle-node',
+        providers: ['youtube'],
+        capacity: 1,
+        role: 'primary',
+      }),
+    });
+    const elapsedMs = Date.now() - started;
+    expect(idleRes.status).toBe(204);
+    expect(elapsedMs).toBeGreaterThanOrEqual(750);
+
+    const primaryClaimPromise = fetch(
+      `http://127.0.0.1:${String(port)}/internal/extraction/claim`,
+      {
+        method: 'POST',
+        headers: { ...auth, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          nodeId: 'tcp-primary',
+          providers: ['youtube'],
+          capacity: 2,
+          role: 'primary',
+        }),
+      },
+    );
+    const backupClaimPromise = fetch(`http://127.0.0.1:${String(port)}/internal/extraction/claim`, {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        nodeId: 'tcp-backup',
+        providers: ['youtube'],
+        capacity: 2,
+        role: 'backup',
+        transport: 'cellular',
+      }),
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+
+    let claimedBy: string | undefined;
+    const dispatched = engine.extractionNodes.dispatch(
+      {
+        kind: 'resolve',
+        url: remoteMedia.url,
+        providerId: 'youtube',
+      },
+      {
+        onClaimed: (nodeId) => {
+          claimedBy = nodeId;
+        },
+      },
+    );
+
+    const primaryRes = await primaryClaimPromise;
+    expect(primaryRes.status).toBe(200);
+    const task = (await primaryRes.json()) as { id: string; providerId: string };
+    expect(claimedBy).toBe('tcp-primary');
+    expect(task.providerId).toBe('youtube');
+    expect(engine.extractionNodes.completeResolve(task.id, remoteMedia)).toBe(true);
+    await expect(dispatched).resolves.toMatchObject({ title: remoteMedia.title });
+
+    const backupRes = await backupClaimPromise;
+    expect(backupRes.status).toBe(204);
+  });
 });

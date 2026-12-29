@@ -1126,4 +1126,122 @@ describe('download acceleration and efficiency', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('downloads single-format audio plans directly over HTTPS and converts to MP3 without spawning yt-dlp', async () => {
+    const sampleAudioPath = join(dataDir, 'sample-source.m4a');
+    await run(config.ffmpegPath, [
+      '-v',
+      'error',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=440:duration=1',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '128k',
+      sampleAudioPath,
+    ]);
+    const audioBytes = await import('node:fs/promises').then((fs) => fs.readFile(sampleAudioPath));
+
+    const server = createServer((req, res) => {
+      if (req.url === '/audio.m4a') {
+        res.writeHead(200, {
+          'content-type': 'audio/mp4',
+          'content-length': String(audioBytes.length),
+        });
+        res.end(audioBytes);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${String(port)}`;
+
+    const audioConfig = loadConfig({
+      NODE_ENV: 'test',
+      LOG_LEVEL: 'silent',
+      SERA_SECRET: 'direct-audio-secret',
+      SERA_DATA_DIR: dataDir,
+      SERA_ALLOW_PRIVATE_ADDRESSES: 'true',
+      SERA_MAX_FILESIZE_BYTES: String(2 * 1024 * 1024),
+    });
+    const resolver = new MediaResolver({ config: audioConfig, logger: silentLogger() });
+    const ytdlpSpy = vi.spyOn(ytdlpModule, 'download');
+
+    try {
+      const mp3Plan: DownloadPlan = {
+        kind: 'audio',
+        container: 'mp3',
+        label: 'MP3',
+        audioBitrateKbps: 192,
+        requiresConversion: true,
+        recommended: true,
+        fetch: {
+          via: 'ytdlp',
+          selector: '140/bestaudio/best',
+          audio: { format: 'mp3', quality: '192K' },
+        },
+      };
+      const audioMedia: ResolvedMedia = {
+        provider: 'youtube',
+        providerLabel: 'YouTube',
+        url: 'https://www.youtube.com/watch?v=directAudio1',
+        type: 'single',
+        title: 'Direct Audio Track',
+        author: 'SERA',
+        items: [
+          {
+            index: 0,
+            kind: 'audio',
+            title: 'Direct Audio Track',
+            duration: 1,
+            plans: [mp3Plan],
+          },
+        ],
+      };
+
+      const runner = new JobRunner({
+        config: audioConfig,
+        logger: silentLogger(),
+        resolver,
+        workspaces,
+      });
+
+      const result = await runner.run(
+        {
+          jobId: '88888888888888888888888888888889',
+          provider: 'youtube',
+          url: audioMedia.url,
+          selections: [{ itemIndex: 0, planKey: 'audio/mp3/MP3' }],
+          packaging: 'individual',
+          resolvedMedia: audioMedia,
+          rawInfoJson: JSON.stringify({
+            webpage_url: audioMedia.url,
+            formats: [
+              {
+                format_id: '140',
+                url: `${baseUrl}/audio.m4a`,
+                ext: 'm4a',
+                protocol: 'https',
+              },
+            ],
+          }),
+          rawInfoUrl: audioMedia.url,
+          resolvedAt: Date.now(),
+        },
+        () => undefined,
+      );
+
+      expect(ytdlpSpy).not.toHaveBeenCalled();
+      expect(result.sizeBytes).toBeGreaterThan(0);
+      expect(result.filename.endsWith('.mp3')).toBe(true);
+    } finally {
+      await resolver.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

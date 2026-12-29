@@ -1,4 +1,4 @@
-export const SERA_VERSION = '2.0.2';
+export const SERA_VERSION = '2.0.3';
 
 export type MediaKind = 'video' | 'audio' | 'image' | 'gif' | 'file' | 'unknown';
 

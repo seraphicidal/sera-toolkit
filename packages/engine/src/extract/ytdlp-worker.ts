@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import { openSync, readSync, closeSync, existsSync } from 'node:fs';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { SeraError, seraError } from '../errors.js';
 import type { YtdlpInfo } from './ytdlp-types.js';
@@ -110,15 +110,21 @@ const zipappResolutionCache = new Map<string, string | null>();
 const unsupportedZipapps = new Set<string>();
 let cachedPythonBinary: string | null | undefined;
 
-function resolveExecutablePath(binary: string): string | undefined {
+function isWindowsStoreStub(filePath: string): boolean {
+  return process.platform === 'win32' && /\\microsoft\\windowsapps\\/i.test(filePath);
+}
+
+function resolveExecutablePath(binary: string, skipWindowsStubs = false): string | undefined {
   if (!binary) return undefined;
   if (isAbsolute(binary) || binary.includes('/') || binary.includes('\\')) {
+    if (skipWindowsStubs && isWindowsStoreStub(binary)) return undefined;
     return existsSync(binary) ? binary : undefined;
   }
   const pathEnv = process.env.PATH ?? '';
   for (const dir of pathEnv.split(delimiter)) {
     if (!dir) continue;
     const candidate = join(dir, binary);
+    if (skipWindowsStubs && isWindowsStoreStub(candidate)) continue;
     if (existsSync(candidate)) return candidate;
   }
   return undefined;
@@ -161,7 +167,17 @@ function resolveZipappPath(binary: string): string | undefined {
     return zipappResolutionCache.get(binary) ?? undefined;
   }
   const resolved = resolveExecutablePath(binary);
-  const matched = resolved && isPythonZipappFile(resolved) ? resolved : null;
+  let matched: string | null = null;
+  if (resolved) {
+    if (isPythonZipappFile(resolved)) {
+      matched = resolved;
+    } else {
+      const sibling = join(dirname(resolved), 'yt-dlp.pyz');
+      if (existsSync(sibling) && isPythonZipappFile(sibling)) {
+        matched = sibling;
+      }
+    }
+  }
   zipappResolutionCache.set(binary, matched);
   return matched ?? undefined;
 }
@@ -170,10 +186,10 @@ function pickPythonBinary(): string | undefined {
   if (cachedPythonBinary !== undefined) return cachedPythonBinary ?? undefined;
   const candidates =
     process.platform === 'win32'
-      ? ['python3.exe', 'python.exe', 'python3', 'python']
+      ? ['python.exe', 'python3.exe', 'python', 'python3']
       : ['python3', 'python'];
   for (const name of candidates) {
-    const resolved = resolveExecutablePath(name);
+    const resolved = resolveExecutablePath(name, true);
     if (resolved) {
       cachedPythonBinary = resolved;
       return resolved;

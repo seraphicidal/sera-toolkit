@@ -86,7 +86,7 @@ class AndroidMediaExecutor(
         toolsManager.ensureReady()
         val runtimePaths = YtdlpRuntimePaths(
             ffmpegLocation = null,
-            quickjsPath = toolsManager.quickjsPath(),
+            quickjsPath = if (options.enableJsRuntime) toolsManager.quickjsPath() else null,
             ejsCacheDir = toolsManager.ejsCacheDir,
         )
         val args = YtdlpCommandBuilder.buildDumpInfoArgs(url, options, runtimePaths)
@@ -113,7 +113,7 @@ class AndroidMediaExecutor(
         toolsManager.ensureReady()
         val runtimePaths = YtdlpRuntimePaths(
             ffmpegLocation = null,
-            quickjsPath = toolsManager.quickjsPath(),
+            quickjsPath = if (options.loadInfoJsonPath == null) toolsManager.quickjsPath() else null,
             ejsCacheDir = toolsManager.ejsCacheDir,
         )
         val args = YtdlpCommandBuilder.buildDownloadArgs(options, runtimePaths)
@@ -153,7 +153,7 @@ class AndroidMediaExecutor(
         toolsManager.ensureReady()
         val runtimePaths = YtdlpRuntimePaths(
             ffmpegLocation = null,
-            quickjsPath = toolsManager.quickjsPath(),
+            quickjsPath = if (options.loadInfoJsonPath == null) toolsManager.quickjsPath() else null,
             ejsCacheDir = toolsManager.ejsCacheDir,
         )
         val args = YtdlpCommandBuilder.buildSubtitleArgs(options, runtimePaths)

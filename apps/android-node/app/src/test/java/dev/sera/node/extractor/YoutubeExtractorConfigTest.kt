@@ -6,7 +6,9 @@ import dev.sera.node.model.YoutubeHotConfig
 import kotlinx.coroutines.test.runTest
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
@@ -129,5 +131,60 @@ class YoutubeExtractorConfigTest {
             ),
             capturedArgs,
         )
+    }
+
+    @Test
+    fun probesYoutubeFastWithoutJsRuntimeFirstAndFallsBackToEjsOnFormatUnavailable() = runTest {
+        val minimalYoutubeJson = """
+            {
+              "id": "fastyt",
+              "title": "Fast YouTube",
+              "webpage_url": "https://www.youtube.com/watch?v=fastyt",
+              "formats": [
+                { "format_id": "18", "ext": "mp4", "protocol": "https", "vcodec": "avc1", "acodec": "mp4a", "width": 640, "height": 360 }
+              ]
+            }
+        """.trimIndent()
+        val attempts = ArrayList<YtdlpProbeOptions>()
+        val executor = object : MediaCommandExecutor {
+            override suspend fun dumpInfo(url: String, options: YtdlpProbeOptions): ParsedYtdlpOutput {
+                attempts.add(options)
+                if (attempts.size == 1) {
+                    throw seraError(SeraErrorCode.MEDIA_UNAVAILABLE, detail = "Requested format is not available")
+                }
+                return parseYtdlpInfo(minimalYoutubeJson)
+            }
+
+            override suspend fun download(options: YtdlpDownloadOptions) = Unit
+            override suspend fun downloadSubtitles(options: YtdlpSubtitleOptions) = throw UnsupportedOperationException()
+            override suspend fun probeMedia(path: File, timeoutMs: Long, isCancelled: () -> Boolean) = throw UnsupportedOperationException()
+            override suspend fun keyframeAtOrBefore(path: File, seconds: Double, timeoutMs: Long, isCancelled: () -> Boolean) = null
+            override suspend fun runFfmpeg(args: List<String>, workDir: File, timeoutMs: Long, onStdoutLine: ((String) -> Unit)?, isCancelled: () -> Boolean) = throw UnsupportedOperationException()
+        }
+
+        val extractor = YoutubeExtractor(executor)
+        val result = extractor.resolve(
+            "https://www.youtube.com/watch?v=fastyt".toHttpUrl(),
+            ExtractionExecutionContext(
+                runtimeConfig = NodeRuntimeConfig(apiBaseUrl = "https://api.example.com", nodeToken = "tok"),
+                hotConfig = null,
+            ),
+        )
+        assertEquals(2, attempts.size)
+        assertFalse(attempts[0].enableJsRuntime)
+        assertTrue(attempts[0].skipManifests)
+        assertTrue(attempts[1].enableJsRuntime)
+        assertFalse(attempts[1].skipManifests)
+        assertEquals("Fast YouTube", result.media.title)
+
+        val fastArgs = YtdlpCommandBuilder.buildDumpInfoArgs(
+            url = "https://www.youtube.com/watch?v=fastyt",
+            options = attempts[0],
+            runtimePaths = YtdlpRuntimePaths(quickjsPath = "/data/libqjs.so", ejsCacheDir = File("/tmp/ejs")),
+        )
+        assertTrue(fastArgs.contains("--no-js-runtimes"))
+        assertTrue(fastArgs.contains("--no-remote-components"))
+        assertFalse(fastArgs.contains("--js-runtimes"))
+        assertTrue(fastArgs.contains("youtube:skip=translated_subs,hls,dash"))
     }
 }

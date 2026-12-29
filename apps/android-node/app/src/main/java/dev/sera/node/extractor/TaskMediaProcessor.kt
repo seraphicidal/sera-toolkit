@@ -79,6 +79,13 @@ internal class TaskMediaProcessor(
         val file: File,
         val plan: ResolvedPlan,
         val verifiedByFfmpeg: Boolean,
+        val deferredConversion: ConversionSpec? = null,
+    )
+
+    private data class FetchedOneResult(
+        val file: File,
+        val verifiedByFfmpeg: Boolean,
+        val deferredConversion: ConversionSpec? = null,
     )
 
     suspend fun processSingleItem(
@@ -135,7 +142,7 @@ internal class TaskMediaProcessor(
             }
 
             try {
-                val (downloaded, usedPlan, trimmedByFfmpeg) = fetchWithFallback(
+                val (downloaded, usedPlan, trimmedByFfmpeg, deferredConversion) = fetchWithFallback(
                     scratchDir = scratchDir,
                     resolved = resolved,
                     item = item,
@@ -153,11 +160,12 @@ internal class TaskMediaProcessor(
 
                 var verifiedByFfmpeg = trimmedByFfmpeg
                 var alreadyTagged = false
+                val effectiveConvert = usedPlan.convert ?: deferredConversion
 
-                val converted = if (usedPlan.convert != null) {
+                val converted = if (effectiveConvert != null) {
                     val canCombineAudioTag = usedPlan.kind == "audio" &&
-                        usedPlan.convert is ConversionSpec.Audio &&
-                        usedPlan.convert.container.lowercase() in TAGGABLE_AUDIO
+                        effectiveConvert is ConversionSpec.Audio &&
+                        effectiveConvert.container.lowercase() in TAGGABLE_AUDIO
                     val combinedTags = if (canCombineAudioTag) {
                         MediaAudioTags(
                             title = item.tags?.track ?: item.title ?: resolved.title,
@@ -171,7 +179,7 @@ internal class TaskMediaProcessor(
                     val out = try {
                         convertOne(
                             input = downloaded,
-                            spec = usedPlan.convert,
+                            spec = effectiveConvert,
                             scratchDir = scratchDir,
                             index = index,
                             durationSeconds = item.duration,
@@ -368,7 +376,7 @@ internal class TaskMediaProcessor(
         for (attempt in candidates.indices) {
             val candidate = candidates[attempt]
             try {
-                val (path, verified) = fetchOne(
+                val fetched = fetchOne(
                     scratchDir = scratchDir,
                     resolved = resolved,
                     item = item,
@@ -383,7 +391,12 @@ internal class TaskMediaProcessor(
                     isCancelled = isCancelled,
                     onFraction = onFraction,
                 )
-                return FetchedMediaFile(file = path, plan = candidate, verifiedByFfmpeg = verified)
+                return FetchedMediaFile(
+                    file = fetched.file,
+                    plan = candidate,
+                    verifiedByFfmpeg = fetched.verifiedByFfmpeg,
+                    deferredConversion = fetched.deferredConversion,
+                )
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
                 val failure = classifyFailure(error)
@@ -408,7 +421,7 @@ internal class TaskMediaProcessor(
         hotConfig: ProviderHotConfig?,
         isCancelled: () -> Boolean,
         onFraction: suspend (Double, String, Long?, Long?, Double?, Double?) -> Unit,
-    ): Pair<File, Boolean> {
+    ): FetchedOneResult {
         val itemScratch = File(scratchDir, "sel-$index")
         withContext(Dispatchers.IO) { itemScratch.mkdirs() }
 
@@ -418,7 +431,7 @@ internal class TaskMediaProcessor(
         val timeoutMs = config.jobTimeoutSeconds.toLong() * 1000L
 
         if (plan.fetch is FetchPlan.Direct) {
-            return fetchDirectPlan(
+            val (path, verified) = fetchDirectPlan(
                 itemScratch = itemScratch,
                 resolved = resolved,
                 plan = plan,
@@ -432,6 +445,7 @@ internal class TaskMediaProcessor(
                 isCancelled = isCancelled,
                 onFraction = onFraction,
             )
+            return FetchedOneResult(file = path, verifiedByFfmpeg = verified)
         }
 
         val fetchPlan = plan.fetch as FetchPlan.Ytdlp
@@ -450,11 +464,11 @@ internal class TaskMediaProcessor(
                 onFraction = onFraction,
             )
             if (fastDirect != null) {
-                return fastDirect to false
+                return fastDirect
             }
         }
 
-        return fetchYtdlpPlan(
+        val (path, verified) = fetchYtdlpPlan(
             itemScratch = itemScratch,
             resolved = resolved,
             item = item,
@@ -470,6 +484,7 @@ internal class TaskMediaProcessor(
             isCancelled = isCancelled,
             onFraction = onFraction,
         )
+        return FetchedOneResult(file = path, verifiedByFfmpeg = verified)
     }
 
     private suspend fun fetchDirectPlan(
@@ -588,14 +603,16 @@ internal class TaskMediaProcessor(
         timeoutMs: Long,
         isCancelled: () -> Boolean,
         onFraction: suspend (Double, String, Long?, Long?, Double?, Double?) -> Unit,
-    ): File? {
+    ): FetchedOneResult? {
         val directCandidate = findDirectFormatCandidate(
             rawRoot = rawInfoJsonRoot,
             item = item,
+            plan = plan,
             fetchPlan = fetchPlan,
             allowPrivateAddresses = config.allowPrivateAddresses,
         ) ?: return null
-        val directDest = File(itemScratch, "media.${plan.container}")
+        val targetExt = directCandidate.sourceExt ?: plan.container
+        val directDest = File(itemScratch, "media.$targetExt")
         return try {
             val resultRef = AtomicReference<DirectDownloadProgress?>(null)
             coroutineScope {
@@ -636,7 +653,12 @@ internal class TaskMediaProcessor(
             }
             val head = withContext(Dispatchers.IO) { headOf(directDest) }
             if (directDest.length() > 0L && sniffTextImposter(head) == null && !isExecutableHeader(head)) {
-                withContext(Dispatchers.IO) { renameToActualFormat(directDest, plan.container) }
+                val renamed = withContext(Dispatchers.IO) { renameToActualFormat(directDest, targetExt) }
+                FetchedOneResult(
+                    file = renamed,
+                    verifiedByFfmpeg = false,
+                    deferredConversion = directCandidate.deferredConversion,
+                )
             } else {
                 withContext(Dispatchers.IO) { directDest.delete() }
                 null

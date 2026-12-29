@@ -132,7 +132,7 @@ export const envSchema = z.object({
   SERA_ALERT_NTFY_TOPIC: z.string().default(''),
   SERA_DOMAIN: z.string().default(''),
   SERA_EXTRACTION_CLAIM_HOLD_SECONDS: seconds.default(25),
-  SERA_EXTRACTION_PRIMARY_GRACE_MS: z.coerce.number().int().min(0).max(60_000).default(500),
+  SERA_EXTRACTION_PRIMARY_GRACE_MS: z.coerce.number().int().min(0).max(60_000).default(1_500),
   SERA_EXTRACTION_PREFER_NODES: booleanish.default(false),
   SERA_EXTRACTION_NODE_ROLE: optionalNodeRole,
   SERA_NODE_ROLE: optionalNodeRole,
