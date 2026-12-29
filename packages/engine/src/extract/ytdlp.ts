@@ -718,6 +718,7 @@ export function classifyYtdlpFailure(stderr: string, exitCode: number): SeraErro
       'no suitable inforextractor',
       'no suitable extractor',
       'is not a valid url',
+      'this channel does not have a',
     )
   ) {
     return seraError('UNSUPPORTED_SOURCE', { detail });

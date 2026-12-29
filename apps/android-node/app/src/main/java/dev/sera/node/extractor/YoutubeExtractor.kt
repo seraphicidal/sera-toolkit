@@ -16,6 +16,7 @@ private val VALID_PLAYER_CLIENTS = Regex("""^[A-Za-z0-9_,+-]{1,128}$""")
 
 class YoutubeExtractor(
     executor: MediaCommandExecutor,
+    private val httpFetcher: HttpFetcher? = null,
 ) : YtdlpBaseExtractor(executor) {
 
     override val id: String = "youtube"
@@ -114,18 +115,32 @@ class YoutubeExtractor(
         return ladder
     }
 
+    private suspend fun resolveStandard(
+        url: HttpUrl,
+        context: ExtractionExecutionContext,
+    ): ExtractorResolveResult {
+        val result = super.resolve(url, context)
+        return result.copy(media = withThumbnailOption(result.media))
+    }
+
     override suspend fun resolve(
         url: HttpUrl,
         context: ExtractionExecutionContext,
     ): ExtractorResolveResult {
         val potStatus = if (configuredPotProviderUrl(context) != null) "configured" else "not-configured"
-        val result = super.resolve(url, context)
-        val withThumb = withThumbnailOption(result.media)
+        val communityTarget = parseYoutubeCommunityUrl(url)
+        val result = if (communityTarget != null && httpFetcher != null) {
+            resolveYoutubeCommunity(url, communityTarget, httpFetcher, context) { targetUrl, targetContext ->
+                resolveStandard(targetUrl, targetContext)
+            }
+        } else {
+            resolveStandard(url, context)
+        }
         val meta = LinkedHashMap<String, JsonPrimitive>()
-        withThumb.metadata?.let { meta.putAll(it) }
-        meta["extractionPath"] = JsonPrimitive("direct")
+        result.media.metadata?.let { meta.putAll(it) }
+        meta["extractionPath"] = JsonPrimitive(if (communityTarget != null && httpFetcher != null) "community" else "direct")
         meta["poTokenStatus"] = JsonPrimitive(potStatus)
-        return result.copy(media = withThumb.copy(metadata = meta))
+        return result.copy(media = result.media.copy(metadata = meta))
     }
 
     private fun configuredPlayerClients(context: ExtractionExecutionContext): String? {

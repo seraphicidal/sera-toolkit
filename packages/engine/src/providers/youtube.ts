@@ -6,6 +6,11 @@ import type { ExtractionStrategy } from '../extract/strategy.js';
 import type { ProviderContext, ResolvedMedia } from './types.js';
 import { YtdlpProvider } from './ytdlp-base.js';
 import { declare } from './capabilities.js';
+import {
+  normalizeYoutubeCommunityUrl,
+  parseYoutubeCommunityUrl,
+  resolveYoutubeCommunity,
+} from './youtube-post.js';
 
 export class YouTubeProvider extends YtdlpProvider {
   readonly id = 'youtube';
@@ -16,6 +21,8 @@ export class YouTubeProvider extends YtdlpProvider {
   override readonly capabilities: ProviderCapabilities = declare({
     image: true,
     gallery: true,
+    carousel: true,
+    gif: true,
     cloudExtraction: false,
   });
 
@@ -27,6 +34,9 @@ export class YouTubeProvider extends YtdlpProvider {
       const id = out.pathname.split('/').find(Boolean);
       if (id) return this.watchUrl(id, out);
     }
+
+    const community = normalizeYoutubeCommunityUrl(out);
+    if (community) return community;
 
     const segments = out.pathname.split('/').filter(Boolean);
     if (
@@ -97,16 +107,25 @@ export class YouTubeProvider extends YtdlpProvider {
     return args;
   }
 
+  private async resolveStandard(url: URL, context: ProviderContext): Promise<ResolvedMedia> {
+    return withThumbnailOption(await super.resolve(url, context));
+  }
+
   override async resolve(url: URL, context: ProviderContext): Promise<ResolvedMedia> {
     const started = Date.now();
     const potStatus = context.config.youtube.potProviderUrl ? 'configured' : 'not-configured';
+    const communityTarget = parseYoutubeCommunityUrl(url);
 
     try {
-      const media = withThumbnailOption(await super.resolve(url, context));
+      const media = communityTarget
+        ? await resolveYoutubeCommunity(url, communityTarget, context, (targetUrl, targetContext) =>
+            this.resolveStandard(targetUrl, targetContext),
+          )
+        : await this.resolveStandard(url, context);
       context.logger.info(
         {
           provider: this.id,
-          extractionBackend: 'direct',
+          extractionBackend: communityTarget ? 'community' : 'direct',
           playerClient: context.config.youtube.playerClients || 'extractor default',
           poTokenStatus: potStatus,
           fallbackUsed: false,
@@ -119,7 +138,7 @@ export class YouTubeProvider extends YtdlpProvider {
         ...media,
         metadata: {
           ...media.metadata,
-          extractionPath: 'direct',
+          extractionPath: communityTarget ? 'community' : 'direct',
           poTokenStatus: potStatus,
         },
       };
@@ -128,7 +147,7 @@ export class YouTubeProvider extends YtdlpProvider {
       context.logger.info(
         {
           provider: this.id,
-          extractionBackend: 'direct',
+          extractionBackend: communityTarget ? 'community' : 'direct',
           poTokenStatus: potStatus,
           failureClass: classifyFailure(failure),
           errorCode: failure.code,

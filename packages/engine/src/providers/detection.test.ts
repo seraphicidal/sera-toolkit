@@ -115,6 +115,19 @@ describe('normalization', () => {
     );
   });
 
+  it('folds YouTube community post links onto /post/<id>', () => {
+    const postId = 'UgkxzYHXN_AZxRuPd_6Rzhco1SIKT3ifYZqj';
+    expect(canonical(`https://youtube.com/post/${postId}?si=abc`)).toBe(
+      `https://www.youtube.com/post/${postId}`,
+    );
+    expect(canonical(`https://www.youtube.com/channel/UC123/community?lb=${postId}`)).toBe(
+      `https://www.youtube.com/post/${postId}`,
+    );
+    expect(canonical(`https://www.youtube.com/@creator/posts?lb=${postId}`)).toBe(
+      `https://www.youtube.com/post/${postId}`,
+    );
+  });
+
   it('rewrites the X mirror front-ends to the real host', () => {
     expect(canonical('https://vxtwitter.com/user/status/1')).toBe('https://x.com/user/status/1');
     expect(canonical('https://fxtwitter.com/user/status/1')).toBe('https://x.com/user/status/1');

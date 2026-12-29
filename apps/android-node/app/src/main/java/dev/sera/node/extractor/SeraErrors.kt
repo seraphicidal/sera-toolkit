@@ -428,6 +428,7 @@ fun classifyYtdlpFailure(stderr: String, exitCode: Int): SeraException {
             "no suitable inforextractor",
             "no suitable extractor",
             "is not a valid url",
+            "this channel does not have a",
         )
     ) {
         return seraError(SeraErrorCode.UNSUPPORTED_SOURCE, detail = detail)
