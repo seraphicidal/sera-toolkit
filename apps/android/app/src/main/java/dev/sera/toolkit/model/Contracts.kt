@@ -19,7 +19,7 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlin.math.roundToLong
 
-const val SERA_APP_VERSION = "2.0.1"
+const val SERA_APP_VERSION = "2.0.2"
 
 val SeraJson: Json = Json {
     ignoreUnknownKeys = true
@@ -277,6 +277,7 @@ data class DownloadOption(
     val filesizeIsApproximate: Boolean? = null,
     val requiresConversion: Boolean = false,
     val recommended: Boolean = false,
+    val streamUrl: String? = null,
 )
 
 @Serializable
@@ -345,18 +346,6 @@ data class JobResultFile(
 )
 
 @Serializable
-data class JobDelivery(
-    val backend: String,
-    val substituted: List<SubstitutedItem>? = null,
-) {
-    @Serializable
-    data class SubstitutedItem(
-        val requested: String,
-        val actual: String,
-    )
-}
-
-@Serializable
 data class JobResult(
     val downloadPath: String,
     val filename: String,
@@ -365,7 +354,6 @@ data class JobResult(
     val isArchive: Boolean = false,
     val files: List<JobResultFile>? = null,
     val expiresAt: String,
-    val delivery: JobDelivery? = null,
 )
 
 @Serializable
@@ -525,51 +513,6 @@ data class LegalReportResponse(
     val receivedAt: String,
     val status: String,
     val mitigated: Boolean? = null,
-)
-
-@Serializable
-data class ImportedCandidate(
-    val url: String? = null,
-    val width: Int? = null,
-    val height: Int? = null,
-)
-
-@Serializable
-data class ImportedPostNode(
-    val id: String? = null,
-    val code: String? = null,
-    @SerialName("media_type")
-    val mediaType: Int? = null,
-    @SerialName("carousel_media")
-    val carouselMedia: List<ImportedPostNode>? = null,
-    @SerialName("image_versions2")
-    val imageVersions2: ImageVersions? = null,
-    @SerialName("video_versions")
-    val videoVersions: List<ImportedCandidate>? = null,
-    @SerialName("video_duration")
-    val videoDuration: Double? = null,
-    @SerialName("accessibility_caption")
-    val accessibilityCaption: String? = null,
-    val user: ImportedUser? = null,
-    val caption: ImportedCaption? = null,
-) {
-    @Serializable
-    data class ImageVersions(val candidates: List<ImportedCandidate>? = null)
-
-    @Serializable
-    data class ImportedUser(
-        val username: String? = null,
-        @SerialName("full_name") val fullName: String? = null,
-    )
-
-    @Serializable
-    data class ImportedCaption(val text: String? = null)
-}
-
-@Serializable
-data class ImportRequest(
-    val url: String,
-    val node: ImportedPostNode,
 )
 
 object ErrorCodes {

@@ -12,6 +12,7 @@ import dev.sera.toolkit.data.GitHubUpdateChecker
 import dev.sera.toolkit.data.SeraApiClient
 import dev.sera.toolkit.data.SeraPreferences
 import dev.sera.toolkit.worker.DownloadCoordinator
+import okhttp3.Dispatcher
 import java.io.File
 
 class SeraApplication : Application(), ImageLoaderFactory {
@@ -38,7 +39,17 @@ class SeraApplication : Application(), ImageLoaderFactory {
 
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)
-            .okHttpClient { apiClient.httpClient }
+            .okHttpClient {
+                apiClient.httpClient.newBuilder()
+                    .cache(null)
+                    .dispatcher(
+                        Dispatcher().apply {
+                            maxRequests = 16
+                            maxRequestsPerHost = 4
+                        },
+                    )
+                    .build()
+            }
             .bitmapConfig(Bitmap.Config.RGB_565)
             .memoryCache {
                 MemoryCache.Builder(this)

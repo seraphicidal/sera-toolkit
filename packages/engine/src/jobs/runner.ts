@@ -295,7 +295,7 @@ export class JobRunner {
           const name = dedupeFilename(safeName, taken);
           const destination = workspace.outputPath(name);
           await moveFile(file.path, destination);
-          produced.push({ path: destination, name });
+          produced.push({ path: destination, name, probedValid: true });
         }
       } finally {
         const uploads = new Set<string>();
@@ -510,6 +510,7 @@ export class JobRunner {
             if (converted !== downloaded) {
               await rm(downloaded, { force: true }).catch(() => undefined);
             }
+            verifiedPaths.add(converted);
             itemBytes = await budget.recordFile(index, converted);
           }
 
@@ -529,6 +530,7 @@ export class JobRunner {
           if (used.kind === 'audio') {
             if (finished !== converted) {
               await rm(converted, { force: true }).catch(() => undefined);
+              verifiedPaths.add(finished);
             }
             itemBytes = await budget.recordFile(index, finished);
           }

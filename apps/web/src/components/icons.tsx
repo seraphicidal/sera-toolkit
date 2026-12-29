@@ -157,3 +157,12 @@ export const FileIcon = (props: IconProps) => (
     <path d="M14 2v6h6" />
   </Icon>
 );
+
+export const KIND_ICON = {
+  video: VideoIcon,
+  audio: AudioIcon,
+  image: ImageIcon,
+  gif: GifIcon,
+  file: FileIcon,
+  unknown: VideoIcon,
+} as const;

@@ -190,22 +190,57 @@ data class ParsedYtdlpOutput(
     val rawJson: String?,
 )
 
-internal const val RAW_INFO_JSON_COMPACT_THRESHOLD_CHARS = 1024 * 1024
+internal const val RAW_INFO_JSON_COMPACT_THRESHOLD_CHARS = 64 * 1024
 internal const val RAW_INFO_JSON_MAX_CHARS = 4 * 1024 * 1024
 private val BLOAT_INFO_KEYS = setOf("thumbnails", "heatmap", "chapters", "description", "comments")
 
+private fun trimAutoCaptions(obj: JsonObject, baseLanguage: String?): JsonObject {
+    if (obj.size <= 8) return obj
+    val basePrefix = baseLanguage?.lowercase()?.substringBefore('-')?.takeIf { it.isNotEmpty() }
+    val kept = LinkedHashMap<String, JsonElement>()
+    for ((lang, tracks) in obj) {
+        val lower = lang.lowercase()
+        val keep = lower.endsWith("-orig") ||
+            lower == "en" ||
+            lower == "en-orig" ||
+            (basePrefix != null && (lower == basePrefix || lower.startsWith("$basePrefix-")))
+        if (keep) {
+            kept[lang] = tracks
+            if (kept.size >= 8) break
+        }
+    }
+    if (kept.isEmpty()) {
+        obj.entries.take(8).forEach { (k, v) -> kept[k] = v }
+    }
+    return JsonObject(kept)
+}
+
 private fun stripBloatKeys(obj: JsonObject): JsonObject {
+    val baseLanguage = obj["language"].asStr()
     val filtered = LinkedHashMap<String, JsonElement>(obj.size)
     for ((key, value) in obj) {
         if (key in BLOAT_INFO_KEYS) continue
-        if (key == "entries" && value is JsonArray) {
-            filtered[key] = JsonArray(
-                value.map { entry ->
-                    if (entry is JsonObject) stripBloatKeys(entry) else entry
-                },
-            )
-        } else {
-            filtered[key] = value
+        when {
+            key == "entries" && value is JsonArray -> {
+                filtered[key] = JsonArray(
+                    value.map { entry ->
+                        if (entry is JsonObject) stripBloatKeys(entry) else entry
+                    },
+                )
+            }
+            key == "formats" && value is JsonArray -> {
+                val keptFormats = value.filter { fmt ->
+                    val fObj = fmt as? JsonObject ?: return@filter true
+                    val ext = fObj["ext"].asStr()?.lowercase()
+                    val proto = fObj["protocol"].asStr()?.lowercase()
+                    ext != "mhtml" && proto != "mhtml"
+                }
+                filtered[key] = JsonArray(keptFormats)
+            }
+            key == "automatic_captions" && value is JsonObject -> {
+                filtered[key] = trimAutoCaptions(value, baseLanguage)
+            }
+            else -> filtered[key] = value
         }
     }
     return JsonObject(filtered)
@@ -224,7 +259,7 @@ internal fun compactRawInfoJson(stdout: String): String? {
         compacted != null && compacted.length < stdout.length -> compacted
         else -> stdout
     }
-    return candidate.takeIf { it.length <= RAW_INFO_JSON_MAX_CHARS }
+    return candidate.takeIf { it.toByteArray(Charsets.UTF_8).size <= RAW_INFO_JSON_MAX_CHARS }
 }
 
 fun parseYtdlpInfo(stdout: String): ParsedYtdlpOutput {

@@ -22,7 +22,7 @@ import {
 } from '../extract/manifests.js';
 import { fitsInMp4, fitsInWebm } from '../normalize/formats.js';
 import { ensureRecommendations } from '../normalize/plans.js';
-import { isAllowed, parseRobots, type RobotsRules } from '../security/robots.js';
+import { assertRobotsAllows } from '../security/robots.js';
 import {
   hostMatchesAny,
   MEDIA_EXTENSIONS,
@@ -31,8 +31,9 @@ import {
   validateProviderUrl,
   type ProviderUrlValidationOptions,
 } from '../security/url.js';
-import { InFlightCoalescer } from '../util/coalesce.js';
 import { codecLabel, formatBytes, qualityLabel, truncate } from '../util/format.js';
+
+export { assertRobotsAllows };
 import { normalizeContainer } from './direct.js';
 import {
   sanitizeFetchHeaders,
@@ -462,6 +463,7 @@ export class GenericProvider implements MediaProvider {
             }
           }
         }
+        continue;
       }
 
       try {
@@ -1054,53 +1056,60 @@ async function buildItemsFromDiscovered(
   let duration: number | undefined;
   let inspectedManifests = 0;
 
-  for (const media of selected) {
-    const headers = sanitizeMediaHeaders(media, context, defaultHeaders);
-    const extension = safeExtension(media.url);
-    const mime = (media.mimeType ?? '').toLowerCase();
-    const isManifest =
-      extension === 'm3u8' ||
-      extension === 'mpd' ||
-      mime.includes('mpegurl') ||
-      mime.includes('dash+xml');
+  const builtEntries = await Promise.all(
+    selected.map(async (media, idx) => {
+      const headers = sanitizeMediaHeaders(media, context, defaultHeaders);
+      const extension = safeExtension(media.url);
+      const mime = (media.mimeType ?? '').toLowerCase();
+      const isManifest =
+        extension === 'm3u8' ||
+        extension === 'mpd' ||
+        mime.includes('mpegurl') ||
+        mime.includes('dash+xml');
 
-    if (isManifest) {
+      if (!isManifest) {
+        return { item: toDirectItem(media, idx, headers), sawDrm: false };
+      }
+
       if (inspectedManifests < MAX_MANIFEST_INSPECTIONS) {
         inspectedManifests += 1;
         try {
-          const built = await buildManifestItem(media.url, context, items.length, {
+          const built = await buildManifestItem(media.url, context, idx, {
             ...(headers ? { headers } : {}),
             ...(media.width ? { width: media.width } : {}),
             ...(media.height ? { height: media.height } : {}),
             fallbackExtension: extension,
           });
-          if (duration === undefined && built.inspection?.duration !== undefined) {
-            duration = built.inspection.duration;
-          }
-          items.push(built.item);
+          return {
+            item: built.item,
+            sawDrm: false,
+            ...(built.inspection?.duration !== undefined
+              ? { duration: built.inspection.duration }
+              : {}),
+          };
         } catch (error) {
           if (error instanceof SeraError && error.code === 'DRM_PROTECTED') {
-            sawDrm = true;
-            continue;
+            return { item: undefined, sawDrm: true };
           }
           throw error;
         }
-      } else {
-        items.push(
-          fallbackManifestItem(
-            media.url,
-            items.length,
-            extension,
-            headers,
-            media.width,
-            media.height,
-          ),
-        );
       }
-      continue;
-    }
 
-    items.push(toDirectItem(media, items.length, headers));
+      return {
+        item: fallbackManifestItem(media.url, idx, extension, headers, media.width, media.height),
+        sawDrm: false,
+      };
+    }),
+  );
+
+  for (const entry of builtEntries) {
+    if (entry.sawDrm) sawDrm = true;
+    if (duration === undefined && 'duration' in entry && entry.duration !== undefined) {
+      duration = entry.duration;
+    }
+    if (entry.item) {
+      items.push({ ...entry.item, index: items.length });
+    }
   }
 
   return {
@@ -1244,160 +1253,11 @@ function safeHost(rawUrl: string): string {
   }
 }
 
-const ROBOTS_CACHE_TTL_MS = 15 * 60_000;
-const ROBOTS_CACHE_MAX_ORIGINS = 200;
-const robotsCacheByConfig = new WeakMap<
-  object,
-  Map<string, { readonly rules: RobotsRules | null; readonly expiresAt: number }>
->();
-const robotsCoalescerByConfig = new WeakMap<object, InFlightCoalescer<RobotsRules | null>>();
-
 function sameOriginUrl(resolved: ResolvedMedia, originalUrl: URL): ResolvedMedia {
   try {
     if (new URL(resolved.url).origin === originalUrl.origin) return resolved;
   } catch {}
   return { ...resolved, url: originalUrl.toString() };
-}
-
-function getRobotsCache(
-  config: ProviderContext['config'],
-): Map<string, { readonly rules: RobotsRules | null; readonly expiresAt: number }> {
-  let cache = robotsCacheByConfig.get(config);
-  if (!cache) {
-    cache = new Map();
-    robotsCacheByConfig.set(config, cache);
-  }
-  return cache;
-}
-
-function getRobotsCoalescer(
-  config: ProviderContext['config'],
-): InFlightCoalescer<RobotsRules | null> {
-  let coalescer = robotsCoalescerByConfig.get(config);
-  if (!coalescer) {
-    coalescer = new InFlightCoalescer<RobotsRules | null>();
-    robotsCoalescerByConfig.set(config, coalescer);
-  }
-  return coalescer;
-}
-
-function storeRobotsCacheEntry(
-  originCache: Map<string, { readonly rules: RobotsRules | null; readonly expiresAt: number }>,
-  origin: string,
-  rules: RobotsRules | null,
-): void {
-  if (originCache.size >= ROBOTS_CACHE_MAX_ORIGINS) {
-    const oldest = originCache.keys().next().value;
-    if (oldest !== undefined) originCache.delete(oldest);
-  }
-  originCache.set(origin, { rules, expiresAt: Date.now() + ROBOTS_CACHE_TTL_MS });
-}
-
-async function fetchRobotsRules(
-  url: URL,
-  robotsUrl: URL,
-  context: ProviderContext,
-  originCache: Map<string, { readonly rules: RobotsRules | null; readonly expiresAt: number }>,
-): Promise<RobotsRules | null> {
-  const existing = originCache.get(url.origin);
-  if (existing && existing.expiresAt > Date.now()) {
-    return existing.rules;
-  }
-
-  const allowPrivateAddresses = context.config.allowPrivateAddresses;
-  let response: { body: string; url: string };
-  try {
-    response = await context.fetchText(robotsUrl, 512 * 1024);
-  } catch (error) {
-    if (
-      error instanceof SeraError &&
-      (error.code === 'BLOCKED_ADDRESS' || error.code === 'CANCELLED')
-    ) {
-      throw error;
-    }
-    if (context.signal?.aborted) {
-      throw seraError('CANCELLED', { cause: error });
-    }
-    const isMissingRobots =
-      error instanceof SeraError
-        ? error.code === 'MEDIA_UNAVAILABLE' ||
-          error.code === 'NOT_FOUND' ||
-          (error.code === 'NETWORK_ERROR' && /\b(?:404|410)\b/.test(error.detail ?? ''))
-        : error instanceof Error && /\b(?:404|410)\b/.test(error.message);
-    if (isMissingRobots) {
-      storeRobotsCacheEntry(originCache, url.origin, null);
-    }
-    return null;
-  }
-
-  if (response.url) {
-    const redirected = parseUserUrl(response.url, { allowPrivateAddresses });
-    if (hostMatchesAny(redirected.url.hostname, context.config.blockedHosts)) {
-      throw seraError('BLOCKED_ADDRESS', {
-        detail: `redirect to blocked host ${redirected.url.hostname}`,
-      });
-    }
-  }
-
-  const rules = parseRobots(response.body, 'sera-toolkit');
-  storeRobotsCacheEntry(originCache, url.origin, rules);
-  return rules;
-}
-
-export async function assertRobotsAllows(url: URL, context: ProviderContext): Promise<void> {
-  if (context.signal?.aborted) {
-    throw seraError('CANCELLED');
-  }
-  const allowPrivateAddresses = context.config.allowPrivateAddresses;
-  parseUserUrl(url.toString(), { allowPrivateAddresses });
-  if (hostMatchesAny(url.hostname, context.config.blockedHosts)) {
-    throw seraError('BLOCKED_ADDRESS', { detail: `blocked host ${url.hostname}` });
-  }
-  const robotsUrl = new URL('/robots.txt', url);
-  parseUserUrl(robotsUrl.toString(), { allowPrivateAddresses });
-
-  const originCache = getRobotsCache(context.config);
-  const now = Date.now();
-  const cached = originCache.get(url.origin);
-  let rules: RobotsRules | null;
-  if (cached && cached.expiresAt > now) {
-    rules = cached.rules;
-  } else {
-    const coalescer = getRobotsCoalescer(context.config);
-    let startedByMe = false;
-    try {
-      rules = await coalescer.run(
-        url.origin,
-        () => {
-          startedByMe = true;
-          return fetchRobotsRules(url, robotsUrl, context, originCache);
-        },
-        context.signal,
-      );
-    } catch (error) {
-      if (context.signal?.aborted) {
-        throw error instanceof SeraError && error.code === 'CANCELLED'
-          ? error
-          : seraError('CANCELLED', { cause: error });
-      }
-      if (!startedByMe && error instanceof SeraError && error.code === 'CANCELLED') {
-        rules = await fetchRobotsRules(url, robotsUrl, context, originCache);
-      } else {
-        throw error;
-      }
-    }
-  }
-
-  if (!rules) return;
-
-  const targetPath = `${url.pathname}${url.search}`;
-  if (!isAllowed(rules, targetPath)) {
-    throw seraError('UNSUPPORTED_SOURCE', {
-      message: 'This site asks not to be read automatically.',
-      hint: 'Try a direct link to the media file instead.',
-      detail: `robots.txt disallows ${targetPath}`,
-    });
-  }
 }
 
 function validateCandidateUrl(

@@ -75,8 +75,9 @@ import dev.sera.node.data.TaskActivityStore
 import dev.sera.node.model.TaskActivityEntry
 import dev.sera.node.ui.theme.LocalSeraPalette
 import kotlinx.coroutines.delay
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 private enum class ActivityFilter(val label: String) {
@@ -189,7 +190,9 @@ fun ActivityScreen(
     val passedCount = remember(entries) { entries.count { it.status == TaskActivityStore.STATUS_SUCCEEDED } }
     val failedCount = remember(entries) { entries.count { it.status == TaskActivityStore.STATUS_FAILED } }
     val locale = Locale.getDefault()
-    val timeFormatter = remember(locale) { SimpleDateFormat("MMM d, HH:mm:ss", locale) }
+    val timeFormatter = remember(locale) {
+        DateTimeFormatter.ofPattern("MMM d, HH:mm:ss", locale).withZone(ZoneId.systemDefault())
+    }
 
     editingLabelIp?.let { targetIp ->
         AlertDialog(
@@ -624,7 +627,7 @@ private fun ActivityEntryCard(
     entry: TaskActivityEntry,
     label: String?,
     nowMs: Long,
-    timeFormatter: SimpleDateFormat,
+    timeFormatter: DateTimeFormatter,
     onEditLabel: () -> Unit,
     onSelectIp: () -> Unit,
 ) {
@@ -644,7 +647,7 @@ private fun ActivityEntryCard(
     }
     val kindLabel = if (entry.kind.equals("job", ignoreCase = true)) "DOWNLOAD" else "RESOLVE"
     val timeText = remember(entry.createdAt, timeFormatter) {
-        timeFormatter.format(Date(entry.createdAt))
+        timeFormatter.format(Instant.ofEpochMilli(entry.createdAt))
     }
     val ageText = formatActivityAge(nowMs - entry.createdAt)
     val durationText = entry.durationMs?.let { formatActivityDuration(it) }

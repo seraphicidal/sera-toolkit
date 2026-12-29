@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dev.sera.toolkit.BuildConfig
@@ -14,9 +15,11 @@ import dev.sera.toolkit.domain.HistoryEntry
 import dev.sera.toolkit.domain.HistoryModel
 import dev.sera.toolkit.model.MediaKind
 import dev.sera.toolkit.model.SeraJson
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
 
@@ -39,6 +42,7 @@ data class UserSettings(
     val quickDownload: Boolean = false,
     val wifiOnly: Boolean = false,
     val notificationsPrompted: Boolean = false,
+    val lastUpdateCheckAtMs: Long = 0L,
 )
 
 private val Context.seraDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -59,6 +63,7 @@ class SeraPreferences(private val context: Context) {
         val QUICK_DOWNLOAD = booleanPreferencesKey("sera_quick_download")
         val WIFI_ONLY = booleanPreferencesKey("sera_wifi_only")
         val NOTIFICATIONS_PROMPTED = booleanPreferencesKey("sera_notifications_prompted")
+        val LAST_UPDATE_CHECK_AT_MS = longPreferencesKey("sera_last_update_check_at_ms")
         val HISTORY = stringPreferencesKey("sera_history")
         val DOWNLOAD_TASKS = stringPreferencesKey("sera_download_tasks")
     }
@@ -82,6 +87,7 @@ class SeraPreferences(private val context: Context) {
         val quickDownload = prefs[Keys.QUICK_DOWNLOAD] ?: false
         val wifiOnly = prefs[Keys.WIFI_ONLY] ?: false
         val notificationsPrompted = prefs[Keys.NOTIFICATIONS_PROMPTED] ?: false
+        val lastUpdateCheckAtMs = prefs[Keys.LAST_UPDATE_CHECK_AT_MS] ?: 0L
         UserSettings(
             serverUrl = serverUrl,
             themePreference = theme,
@@ -89,6 +95,7 @@ class SeraPreferences(private val context: Context) {
             quickDownload = quickDownload,
             wifiOnly = wifiOnly,
             notificationsPrompted = notificationsPrompted,
+            lastUpdateCheckAtMs = lastUpdateCheckAtMs,
         )
     }.distinctUntilChanged()
 
@@ -103,11 +110,13 @@ class SeraPreferences(private val context: Context) {
                 emptyList()
             }
         }
+        .flowOn(Dispatchers.Default)
 
     val downloadTasks: Flow<List<DownloadTaskRecord>> = context.seraDataStore.data
         .map { prefs -> prefs[Keys.DOWNLOAD_TASKS] }
         .distinctUntilChanged()
         .map { raw -> decodeTasks(raw) }
+        .flowOn(Dispatchers.Default)
 
     suspend fun currentSettings(): UserSettings = settings.first()
 
@@ -172,6 +181,12 @@ class SeraPreferences(private val context: Context) {
         }
     }
 
+    suspend fun setLastUpdateCheckAtMs(epochMs: Long) {
+        context.seraDataStore.edit { prefs ->
+            prefs[Keys.LAST_UPDATE_CHECK_AT_MS] = epochMs
+        }
+    }
+
     suspend fun addHistoryEntry(entry: HistoryEntry) {
         context.seraDataStore.edit { prefs ->
             val current = decodeHistory(prefs[Keys.HISTORY])
@@ -188,14 +203,6 @@ class SeraPreferences(private val context: Context) {
         }
     }
 
-    suspend fun attachLocalUri(jobId: String, localUri: String, mimeType: String?) {
-        context.seraDataStore.edit { prefs ->
-            val current = decodeHistory(prefs[Keys.HISTORY])
-            val next = HistoryModel.attachLocalUri(current, jobId, localUri, mimeType)
-            prefs[Keys.HISTORY] = json.encodeToString(next)
-        }
-    }
-
     suspend fun clearHistory() {
         context.seraDataStore.edit { prefs ->
             prefs.remove(Keys.HISTORY)
@@ -206,6 +213,7 @@ class SeraPreferences(private val context: Context) {
         context.seraDataStore.edit { prefs ->
             val current = decodeTasks(prefs[Keys.DOWNLOAD_TASKS])
             val updated = capDownloadTasks(transform(current))
+            if (updated == current) return@edit
             prefs[Keys.DOWNLOAD_TASKS] = json.encodeToString(updated)
         }
     }

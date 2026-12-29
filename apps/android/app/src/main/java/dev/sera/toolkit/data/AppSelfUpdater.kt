@@ -24,12 +24,6 @@ import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
-private data class DownloadOriginTag(
-    val scheme: String,
-    val host: String,
-    val port: Int,
-)
-
 object Sha256Verifier {
     private val HEX_64_REGEX = Regex("^[a-f0-9]{64}$")
 
@@ -92,29 +86,6 @@ class AppSelfUpdater(
     private val downloadClient: OkHttpClient = baseHttpClient.newBuilder()
         .followRedirects(true)
         .followSslRedirects(false)
-        .addInterceptor { chain ->
-            val req = chain.request()
-            val origin = DownloadOriginTag(req.url.scheme, req.url.host, req.url.port)
-            chain.proceed(req.newBuilder().tag(DownloadOriginTag::class.java, origin).build())
-        }
-        .addNetworkInterceptor { chain ->
-            val req = chain.request()
-            val origin = req.tag(DownloadOriginTag::class.java)
-            val cleaned = if (
-                origin != null &&
-                req.header("Authorization") != null &&
-                (
-                    !req.url.scheme.equals(origin.scheme, ignoreCase = true) ||
-                        !req.url.host.equals(origin.host, ignoreCase = true) ||
-                        req.url.port != origin.port
-                    )
-            ) {
-                req.newBuilder().removeHeader("Authorization").build()
-            } else {
-                req
-            }
-            chain.proceed(cleaned)
-        }
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.MINUTES)
         .writeTimeout(60, TimeUnit.SECONDS)

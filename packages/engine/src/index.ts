@@ -3,7 +3,7 @@ export { SeraEngine, type EngineOptions } from './engine.js';
 export { SeraError, seraError, MESSAGES, HINTS } from './errors.js';
 export { createLogger, silentLogger, logSafeUrl, maskSecrets, type Logger } from './logging.js';
 
-export { MediaResolver, type ResolverDependencies } from './resolver.js';
+export { MediaResolver, type ResolverDependencies, type VerifiedStreamTarget } from './resolver.js';
 
 export {
   ProviderRegistry,
@@ -102,6 +102,7 @@ export {
 
 export {
   createSafeDispatcher,
+  discard,
   safeFetch,
   safeOpen,
   header,
@@ -257,3 +258,4 @@ export { TtlCache } from './util/cache.js';
 export { InFlightCoalescer } from './util/coalesce.js';
 export { isExecutableHeader, sniffTextImposter } from './util/sniff.js';
 export { run, type RunOptions, type RunResult } from './util/spawn.js';
+export { abortableSleep } from './util/sleep.js';

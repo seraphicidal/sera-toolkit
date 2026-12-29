@@ -1,7 +1,6 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import type {
   Job,
@@ -11,8 +10,16 @@ import type {
   ServiceInfo,
   SubtitleFormat,
 } from '@sera/contracts/types';
-import { ApiError, cancelJob, createJob, getServiceInfo, resolveMedia } from '@/lib/api';
-import { cx, formatBytes, formatDuration, pluralize, stepRadio } from '@/lib/format';
+import {
+  cancelJob,
+  createJob,
+  getServiceInfo,
+  prefetchMedia,
+  resolveMedia,
+  seedServiceInfoCache,
+  toJobError,
+} from '@/lib/api';
+import { cx, formatBytes, isSafeDownloadPath, pluralize } from '@/lib/format';
 import { addToHistory } from '@/lib/history';
 import {
   availableKinds,
@@ -24,27 +31,21 @@ import {
   type SelectableKind,
 } from '@/lib/selection';
 import { urlFromFragment } from '@/lib/share';
-import {
-  subtitleChoices,
-  subtitleRequest,
-  trackValue,
-  type SubtitleChoices,
-} from '@/lib/subtitles';
+import { subtitleChoices, subtitleRequest } from '@/lib/subtitles';
 import { endPlaceholder, summarizeTrim, type TrimSummary } from '@/lib/trim';
 import { ActiveJobPanel } from './active-job-panel';
+import { AdvancedOptions, SubtitleFields } from './advanced-options';
+import { AnalyzingSkeleton } from './analyzing-skeleton';
+import { BatchQueuePanel, type BatchItemStatus } from './batch-queue-panel';
 import { ErrorPanel, type ErrorAction } from './error-panel';
 import { FormatPicker } from './format-picker';
 import { DownloadIcon } from './icons';
+import { ItemPicker } from './item-picker';
 import { MediaPreview } from './media-preview';
 import { RecentDownloads } from './recent-downloads';
 import { MAX_BATCH_URLS, UrlForm } from './url-form';
 
-const ItemPicker = dynamic(() => import('./item-picker').then((mod) => mod.ItemPicker), {
-  ssr: false,
-});
-
 type Phase = 'idle' | 'analyzing' | 'ready' | 'submitting' | 'running' | 'done';
-type BatchItemStatus = 'pending' | 'ready' | 'done' | 'failed';
 
 const PREFERRED_KIND_KEY = 'sera-preferred-kind';
 const DEFAULT_MAX_SELECTED_ITEMS = 25;
@@ -86,23 +87,47 @@ function seedFrom(
   return { kind, selectedIds, label: recommendedLabel(info, kind, selectedIds) };
 }
 
+function buildDirectFilename(customName: string, title: string, container: string): string {
+  const stem = (customName.trim() || title.trim() || 'download')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+  const cleanStem = stem || 'download';
+  const ext = container.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'bin';
+  return cleanStem.toLowerCase().endsWith(`.${ext}`) ? cleanStem : `${cleanStem}.${ext}`;
+}
+
+function triggerBrowserDownload(href: string, downloadName: string): void {
+  const anchor = document.createElement('a');
+  anchor.href = href;
+  anchor.download = downloadName;
+  anchor.rel = 'noopener';
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+}
+
 export function Downloader({
   initialInfo,
+  initialServiceInfo,
   onResetImport,
 }: {
   readonly initialInfo?: MediaInfo;
+  readonly initialServiceInfo?: ServiceInfo;
   readonly onResetImport?: () => void;
 } = {}) {
   const router = useRouter();
   const importMode = initialInfo !== undefined;
-  const [serviceInfo, setServiceInfo] = useState<ServiceInfo | undefined>(undefined);
+  const [serviceInfo, setServiceInfo] = useState<ServiceInfo | undefined>(initialServiceInfo);
   const maxSelectedItems = serviceInfo?.limits.maxItemsPerJob
     ? Math.max(1, Math.min(200, serviceInfo.limits.maxItemsPerJob))
     : DEFAULT_MAX_SELECTED_ITEMS;
 
   const initialSeed = useMemo(
-    () => (initialInfo ? seedFrom(initialInfo, DEFAULT_MAX_SELECTED_ITEMS) : undefined),
-    [initialInfo],
+    () => (initialInfo ? seedFrom(initialInfo, maxSelectedItems) : undefined),
+    [initialInfo, maxSelectedItems],
   );
   const [url, setUrl] = useState('');
   const [batchQueue, setBatchQueue] = useState<readonly string[]>([]);
@@ -145,19 +170,24 @@ export function Downloader({
   batchIndexRef.current = batchIndex;
 
   useEffect(() => {
+    if (initialServiceInfo) {
+      seedServiceInfoCache(initialServiceInfo);
+    }
     const controller = new AbortController();
-    getServiceInfo(controller.signal)
-      .then((loaded) => {
-        if (!controller.signal.aborted) setServiceInfo(loaded);
-      })
-      .catch(() => undefined);
+    if (!initialServiceInfo) {
+      getServiceInfo(controller.signal)
+        .then((loaded) => {
+          if (!controller.signal.aborted) setServiceInfo(loaded);
+        })
+        .catch(() => undefined);
+    }
     return () => {
       controller.abort();
       sessionRef.current += 1;
       analyzeAbort.current?.abort();
       submitAbort.current?.abort();
     };
-  }, []);
+  }, [initialServiceInfo]);
 
   useEffect(() => {
     if (!info) return;
@@ -246,13 +276,12 @@ export function Downloader({
   }, [importMode, clearAll, router]);
 
   const analyze = useCallback(
-    async (raw: string, activeBatchIdx?: number) => {
+    async (raw: string, activeBatchIdx?: number, force = false) => {
       sessionRef.current += 1;
       analyzeAbort.current?.abort();
       submitAbort.current?.abort();
       const controller = new AbortController();
       analyzeAbort.current = controller;
-      void import('./item-picker').catch(() => undefined);
 
       setPhase('analyzing');
       setError(undefined);
@@ -269,7 +298,11 @@ export function Downloader({
       setShowAdvanced(false);
 
       try {
-        const resolved = await resolveMedia(raw, controller.signal);
+        const resolved = await resolveMedia(
+          raw,
+          controller.signal,
+          force ? { force: true } : undefined,
+        );
         if (controller.signal.aborted) return;
 
         const everyItem = selectItemsUpToMax(resolved.items, maxItemsRef.current);
@@ -286,16 +319,7 @@ export function Downloader({
         if (activeBatchIdx !== undefined) updateBatchStatus(activeBatchIdx, 'ready');
       } catch (caught) {
         if (controller.signal.aborted) return;
-        setError(
-          caught instanceof ApiError
-            ? {
-                code: caught.code,
-                message: caught.message,
-                hint: caught.hint,
-                retryable: caught.retryable,
-              }
-            : { code: 'INTERNAL', message: 'Something went wrong.', retryable: true },
-        );
+        setError(toJobError(caught));
         setPhase('idle');
         if (activeBatchIdx !== undefined) updateBatchStatus(activeBatchIdx, 'failed');
       }
@@ -449,6 +473,14 @@ export function Downloader({
   const subtitlesRequested = rawTrim.state !== 'none' ? undefined : rawSubtitlesRequested;
   const trim: TrimSummary = subtitlesRequested ? { state: 'none' } : rawTrim;
 
+  const hasNextInBatch = !importMode && batchQueue.length > 1 && batchIndex < batchQueue.length - 1;
+  useEffect(() => {
+    if (!hasNextInBatch) return;
+    if (phase !== 'ready' && phase !== 'running' && phase !== 'done') return;
+    const nextUrl = batchQueue[batchIndex + 1];
+    if (nextUrl) prefetchMedia(nextUrl);
+  }, [hasNextInBatch, phase, batchQueue, batchIndex]);
+
   const start = useCallback(async () => {
     if (!info) return;
     if (!selection?.optionIds.length) {
@@ -468,6 +500,43 @@ export function Downloader({
       });
       return;
     }
+
+    const canDirectStream =
+      selection.optionIds.length === 1 &&
+      Boolean(singleOption?.streamUrl) &&
+      isSafeDownloadPath(singleOption!.streamUrl!) &&
+      trim.state === 'none' &&
+      !subtitlesRequested &&
+      packaging !== 'zip';
+
+    if (canDirectStream && singleOption?.streamUrl) {
+      const trimmedFilename = filename.trim();
+      const suggestedName = buildDirectFilename(
+        trimmedFilename,
+        singleItem?.title ?? info.title,
+        singleOption.container,
+      );
+      const downloadPath = trimmedFilename
+        ? `${singleOption.streamUrl}?filename=${encodeURIComponent(trimmedFilename)}`
+        : singleOption.streamUrl;
+      triggerBrowserDownload(downloadPath, suggestedName);
+      const now = Date.now();
+      addToHistory({
+        jobId: `stream-${info.id}-${singleOption.id}-${now}`,
+        title: info.title,
+        source: info.providerLabel,
+        url: info.url,
+        filename: suggestedName,
+        downloadPath,
+        savedAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + Math.max(60, info.expiresIn) * 1000).toISOString(),
+      });
+      if (batchQueue.length > 1) {
+        updateBatchStatus(batchIndexRef.current, 'done');
+      }
+      return;
+    }
+
     const session = ++sessionRef.current;
     submitAbort.current?.abort();
     const controller = new AbortController();
@@ -496,19 +565,21 @@ export function Downloader({
       setPhase('running');
     } catch (caught) {
       if (sessionRef.current !== session || controller.signal.aborted) return;
-      setError(
-        caught instanceof ApiError
-          ? {
-              code: caught.code,
-              message: caught.message,
-              hint: caught.hint,
-              retryable: caught.retryable,
-            }
-          : { code: 'INTERNAL', message: 'Something went wrong.', retryable: true },
-      );
+      setError(toJobError(caught));
       setPhase('ready');
     }
-  }, [info, selection, packaging, filename, trim, subtitlesRequested]);
+  }, [
+    info,
+    selection,
+    singleItem,
+    singleOption,
+    packaging,
+    filename,
+    trim,
+    subtitlesRequested,
+    batchQueue.length,
+    updateBatchStatus,
+  ]);
 
   const handleJobReady = useCallback(
     (readyJob: Job) => {
@@ -660,6 +731,12 @@ export function Downloader({
     [analyze],
   );
 
+  const handleClearBatch = useCallback(() => {
+    setBatchQueue([]);
+    setBatchIndex(0);
+    setBatchStatuses([]);
+  }, []);
+
   const handleKindChange = useCallback(
     (nextKind: SelectableKind) => {
       setKind(nextKind);
@@ -678,7 +755,6 @@ export function Downloader({
   const busy = phase === 'analyzing';
   const working = phase === 'running' || phase === 'submitting';
   const isCollection = (info?.items.length ?? 0) > 1;
-  const hasNextInBatch = !importMode && batchQueue.length > 1 && batchIndex < batchQueue.length - 1;
   const batchNextLabel = hasNextInBatch
     ? `Next in batch (${batchIndex + 2}/${batchQueue.length}) →`
     : undefined;
@@ -691,7 +767,7 @@ export function Downloader({
 
   const handleDownloadAgain = useCallback(() => {
     if (!info) return;
-    void analyze(info.url, batchQueue.length > 1 ? batchIndex : undefined);
+    void analyze(info.url, batchQueue.length > 1 ? batchIndex : undefined, true);
   }, [info, analyze, batchQueue.length, batchIndex]);
 
   const errorActions = useMemo<ErrorAction[]>(() => {
@@ -706,7 +782,7 @@ export function Downloader({
             void start();
           } else {
             setError(undefined);
-            void analyze(url, batchQueue.length > 1 ? batchIndex : undefined);
+            void analyze(url, batchQueue.length > 1 ? batchIndex : undefined, true);
           }
         },
       });
@@ -717,7 +793,7 @@ export function Downloader({
         primary: !error.retryable,
         onClick: () => {
           setError(undefined);
-          void analyze(info.url, batchQueue.length > 1 ? batchIndex : undefined);
+          void analyze(info.url, batchQueue.length > 1 ? batchIndex : undefined, true);
         },
       });
     }
@@ -786,76 +862,14 @@ export function Downloader({
       )}
 
       {!importMode && batchQueue.length > 1 && (
-        <section
-          aria-label="Batch URL queue"
-          className="flex flex-col gap-2.5 rounded-[var(--radius-panel)] border border-[var(--color-line)] bg-[var(--color-surface)] p-3.5"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-medium tracking-wide text-[var(--color-ink-faint)] uppercase">
-              Batch Queue · {batchIndex + 1} of {batchQueue.length}
-            </span>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                disabled={working || batchIndex <= 0}
-                onClick={() => selectBatchItem(Math.max(0, batchIndex - 1))}
-                className="min-h-8 cursor-pointer rounded-md border border-[var(--color-line)] px-2.5 py-1 text-xs font-medium text-[var(--color-ink-muted)] hover:text-[var(--color-ink)] disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                Prev
-              </button>
-              <button
-                type="button"
-                disabled={working || batchIndex >= batchQueue.length - 1}
-                onClick={() => selectBatchItem(Math.min(batchQueue.length - 1, batchIndex + 1))}
-                className="min-h-8 cursor-pointer rounded-md border border-[var(--color-line)] px-2.5 py-1 text-xs font-medium text-[var(--color-ink-muted)] hover:text-[var(--color-ink)] disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                Next
-              </button>
-              <button
-                type="button"
-                disabled={working}
-                onClick={() => {
-                  setBatchQueue([]);
-                  setBatchIndex(0);
-                  setBatchStatuses([]);
-                }}
-                className="min-h-8 cursor-pointer rounded-md px-2 py-1 text-xs font-medium text-[var(--color-ink-faint)] hover:text-[var(--color-danger)] disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                Clear batch
-              </button>
-            </div>
-          </div>
-
-          <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
-            {batchQueue.map((queuedUrl, idx) => {
-              const active = idx === batchIndex;
-              const status = batchStatuses[idx] ?? 'pending';
-              const marker = status === 'done' ? '✓ ' : status === 'failed' ? '! ' : '';
-              return (
-                <button
-                  key={`${idx}-${queuedUrl}`}
-                  type="button"
-                  disabled={working}
-                  aria-current={active ? 'true' : undefined}
-                  onClick={() => selectBatchItem(idx)}
-                  className={cx(
-                    'max-w-full cursor-pointer truncate rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed',
-                    active
-                      ? 'border-[var(--color-accent)] bg-[var(--color-accent-wash)] text-[var(--color-accent)]'
-                      : status === 'done'
-                        ? 'border-[var(--color-success)]/40 bg-[var(--color-canvas)] text-[var(--color-success)]'
-                        : status === 'failed'
-                          ? 'border-[var(--color-danger)]/40 bg-[var(--color-danger-wash)] text-[var(--color-danger)]'
-                          : 'border-[var(--color-line)] bg-[var(--color-canvas)] text-[var(--color-ink-muted)] hover:text-[var(--color-ink)]',
-                  )}
-                >
-                  {marker}
-                  {idx + 1}. {queuedUrl}
-                </button>
-              );
-            })}
-          </div>
-        </section>
+        <BatchQueuePanel
+          queue={batchQueue}
+          activeIndex={batchIndex}
+          statuses={batchStatuses}
+          disabled={working}
+          onSelect={selectBatchItem}
+          onClear={handleClearBatch}
+        />
       )}
 
       {busy && <AnalyzingSkeleton />}
@@ -995,339 +1009,5 @@ export function Downloader({
 
       {!importMode && <RecentDownloads onAgain={again} disabled={working} />}
     </div>
-  );
-}
-
-const PACKAGING_OPTIONS: readonly (readonly [PackagingMode, string])[] = [
-  ['auto', 'Automatic'],
-  ['zip', 'One ZIP'],
-  ['individual', 'Separate files'],
-];
-
-function AdvancedOptions({
-  open,
-  onToggle,
-  filename,
-  onFilenameChange,
-  packaging,
-  onPackagingChange,
-  multiple,
-  trim,
-}: {
-  readonly open: boolean;
-  readonly onToggle: () => void;
-  readonly filename: string;
-  readonly onFilenameChange: (value: string) => void;
-  readonly packaging: PackagingMode;
-  readonly onPackagingChange: (value: PackagingMode) => void;
-  readonly multiple: boolean;
-  readonly trim?: {
-    readonly start: string;
-    readonly end: string;
-    readonly onStartChange: (value: string) => void;
-    readonly onEndChange: (value: string) => void;
-    readonly summary: TrimSummary;
-    readonly endPlaceholder: string;
-    readonly disabled?: boolean;
-  };
-}) {
-  return (
-    <div className="border-t border-[var(--color-line)] pt-4">
-      <button
-        type="button"
-        onClick={onToggle}
-        aria-expanded={open}
-        className="flex min-h-9 cursor-pointer items-center gap-1.5 text-[0.8125rem] text-[var(--color-ink-muted)] transition-colors hover:text-[var(--color-ink)]"
-      >
-        <span
-          aria-hidden="true"
-          className={cx('inline-block transition-transform duration-200', open && 'rotate-90')}
-        >
-          ›
-        </span>
-        More options
-      </button>
-
-      {open && (
-        <div className="mt-3.5 flex flex-col gap-3.5">
-          <div>
-            <label
-              htmlFor="sera-filename"
-              className="mb-1.5 block text-xs font-medium tracking-wide text-[var(--color-ink-faint)] uppercase"
-            >
-              Filename
-            </label>
-            <input
-              id="sera-filename"
-              type="text"
-              value={filename}
-              maxLength={200}
-              onChange={(event) => onFilenameChange(event.target.value)}
-              placeholder="From the post's title"
-              className="w-full rounded-xl border border-[var(--color-line)] bg-[var(--color-canvas)] px-3.5 py-2.5 text-[0.875rem] text-[var(--color-ink)] transition-colors outline-none placeholder:text-[var(--color-ink-faint)] focus:border-[var(--color-accent)] focus-visible:shadow-[var(--shadow-focus)]"
-            />
-          </div>
-
-          {trim && <TrimFields {...trim} />}
-
-          {multiple && (
-            <fieldset>
-              <legend className="mb-1.5 text-xs font-medium tracking-wide text-[var(--color-ink-faint)] uppercase">
-                Packaging
-              </legend>
-              <div
-                role="radiogroup"
-                aria-label="Packaging"
-                className="flex gap-1 rounded-xl bg-[var(--color-sunken)] p-1"
-              >
-                {PACKAGING_OPTIONS.map(([value, text], index) => {
-                  const selected = packaging === value;
-                  return (
-                    <button
-                      key={value}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      tabIndex={selected ? 0 : -1}
-                      onClick={() => onPackagingChange(value)}
-                      onKeyDown={(event) =>
-                        stepRadio(
-                          event,
-                          PACKAGING_OPTIONS.map(([mode]) => mode),
-                          index,
-                          onPackagingChange,
-                        )
-                      }
-                      className={cx(
-                        'flex-1 cursor-pointer rounded-lg px-2 py-2 text-[0.8125rem] font-medium transition-all duration-150',
-                        selected
-                          ? 'bg-[var(--color-surface)] text-[var(--color-ink)] shadow-[0_1px_2px_oklch(0_0_0/0.06)]'
-                          : 'text-[var(--color-ink-muted)] hover:text-[var(--color-ink)]',
-                      )}
-                    >
-                      {text}
-                    </button>
-                  );
-                })}
-              </div>
-            </fieldset>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-const FIELD_LABEL =
-  'mb-1.5 block text-xs font-medium tracking-wide text-[var(--color-ink-faint)] uppercase';
-const FIELD_INPUT =
-  'tabular w-full rounded-xl border border-[var(--color-line)] bg-[var(--color-canvas)] px-3.5 py-2.5 text-[0.875rem] text-[var(--color-ink)] transition-colors outline-none placeholder:text-[var(--color-ink-faint)] focus:border-[var(--color-accent)] focus-visible:shadow-[var(--shadow-focus)] aria-[invalid=true]:border-[var(--color-danger)]';
-
-function SubtitleFields({
-  choices,
-  track,
-  onTrackChange,
-  format,
-  onFormatChange,
-  only,
-  onOnlyChange,
-  disabled,
-}: {
-  readonly choices: SubtitleChoices;
-  readonly track: string;
-  readonly onTrackChange: (value: string) => void;
-  readonly format: SubtitleFormat;
-  readonly onFormatChange: (value: SubtitleFormat) => void;
-  readonly only: boolean;
-  readonly onOnlyChange: (value: boolean) => void;
-  readonly disabled?: boolean;
-}) {
-  const formats: readonly (readonly [SubtitleFormat, string])[] = [
-    ...(choices.canEmbed ? ([['embed', 'In the video']] as const) : []),
-    ['srt', 'SRT file'],
-    ['vtt', 'VTT file'],
-  ];
-  return (
-    <fieldset className="flex flex-col gap-2.5">
-      <legend className={FIELD_LABEL}>Subtitles</legend>
-      <label htmlFor="sera-subtitles" className="sr-only">
-        Subtitle language
-      </label>
-      <select
-        id="sera-subtitles"
-        value={disabled ? '' : track}
-        disabled={disabled}
-        onChange={(event) => onTrackChange(event.target.value)}
-        className={cx(FIELD_INPUT, disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer')}
-      >
-        <option value="">None</option>
-        {choices.tracks.map((candidate) => (
-          <option key={trackValue(candidate)} value={trackValue(candidate)}>
-            {candidate.label}
-          </option>
-        ))}
-      </select>
-      {disabled ? (
-        <p className="text-xs text-[var(--color-ink-faint)]">
-          Subtitles cannot be combined with trimming.
-        </p>
-      ) : (
-        choices.tracks.some((candidate) => trackValue(candidate) === track) && (
-          <>
-            <div
-              role="radiogroup"
-              aria-label="Subtitle format"
-              className="flex gap-1 rounded-xl bg-[var(--color-sunken)] p-1"
-            >
-              {formats.map(([value, text], index) => {
-                const selected = format === value;
-                return (
-                  <button
-                    key={value}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    tabIndex={selected ? 0 : -1}
-                    onClick={() => onFormatChange(value)}
-                    onKeyDown={(event) =>
-                      stepRadio(
-                        event,
-                        formats.map(([fmt]) => fmt),
-                        index,
-                        onFormatChange,
-                      )
-                    }
-                    className={cx(
-                      'flex-1 cursor-pointer rounded-lg px-2 py-2 text-[0.8125rem] font-medium transition-all duration-150',
-                      selected
-                        ? 'bg-[var(--color-surface)] text-[var(--color-ink)] shadow-[0_1px_2px_oklch(0_0_0/0.06)]'
-                        : 'text-[var(--color-ink-muted)] hover:text-[var(--color-ink)]',
-                    )}
-                  >
-                    {text}
-                  </button>
-                );
-              })}
-            </div>
-            {format !== 'embed' && (
-              <label className="flex cursor-pointer items-center gap-2 text-[0.8125rem] text-[var(--color-ink-muted)]">
-                <input
-                  type="checkbox"
-                  checked={only}
-                  onChange={(event) => onOnlyChange(event.target.checked)}
-                  className="size-4 cursor-pointer accent-[var(--color-accent)]"
-                />
-                Only the subtitles
-              </label>
-            )}
-          </>
-        )
-      )}
-    </fieldset>
-  );
-}
-
-function TrimFields({
-  start,
-  end,
-  onStartChange,
-  onEndChange,
-  summary,
-  endPlaceholder: placeholder,
-  disabled,
-}: NonNullable<Parameters<typeof AdvancedOptions>[0]['trim']>) {
-  const invalid = !disabled && summary.state === 'invalid';
-  return (
-    <fieldset>
-      <legend className={FIELD_LABEL}>Trim</legend>
-      <div className="grid grid-cols-2 gap-2.5">
-        <div>
-          <label htmlFor="sera-trim-start" className="sr-only">
-            Start time
-          </label>
-          <input
-            id="sera-trim-start"
-            type="text"
-            inputMode="text"
-            pattern="(?:[0-9]{1,2}:)?[0-5]?[0-9]:[0-5][0-9]"
-            autoComplete="off"
-            value={start}
-            maxLength={9}
-            disabled={disabled}
-            onChange={(event) => onStartChange(event.target.value)}
-            placeholder="0:00"
-            aria-invalid={invalid}
-            aria-describedby="sera-trim-summary"
-            className={cx(FIELD_INPUT, disabled && 'cursor-not-allowed opacity-60')}
-          />
-        </div>
-        <div>
-          <label htmlFor="sera-trim-end" className="sr-only">
-            End time
-          </label>
-          <input
-            id="sera-trim-end"
-            type="text"
-            inputMode="text"
-            pattern="(?:[0-9]{1,2}:)?[0-5]?[0-9]:[0-5][0-9]"
-            autoComplete="off"
-            value={end}
-            maxLength={9}
-            disabled={disabled}
-            onChange={(event) => onEndChange(event.target.value)}
-            placeholder={placeholder}
-            aria-invalid={invalid}
-            aria-describedby="sera-trim-summary"
-            className={cx(FIELD_INPUT, disabled && 'cursor-not-allowed opacity-60')}
-          />
-        </div>
-      </div>
-      <p
-        id="sera-trim-summary"
-        role={invalid ? 'alert' : undefined}
-        className={cx(
-          'mt-1.5 text-xs',
-          invalid ? 'text-[var(--color-danger)]' : 'text-[var(--color-ink-faint)]',
-        )}
-      >
-        {disabled
-          ? "Trimming isn't available when downloading subtitles."
-          : summary.state === 'invalid'
-            ? summary.message
-            : summary.state === 'ok'
-              ? [
-                  summary.keptSeconds !== undefined
-                    ? `Keeps ${formatDuration(summary.keptSeconds)}`
-                    : 'Keeps the part between these times',
-                  summary.estimatedBytes
-                    ? `about ${formatBytes(summary.estimatedBytes)}`
-                    : undefined,
-                ]
-                  .filter(Boolean)
-                  .join(' · ')
-              : 'Optional: start and end as m:ss or h:mm:ss.'}
-      </p>
-    </fieldset>
-  );
-}
-
-function AnalyzingSkeleton() {
-  return (
-    <section
-      aria-label="Analyzing link"
-      className="animate-fade-up rounded-[var(--radius-panel)] border border-[var(--color-line)] bg-[var(--color-surface)] p-4"
-    >
-      <span role="status" aria-live="polite" className="sr-only">
-        Analyzing link…
-      </span>
-      <div className="flex gap-4" aria-hidden="true">
-        <div className="shimmer size-20 shrink-0 rounded-xl bg-[var(--color-sunken)] sm:size-24" />
-        <div className="flex flex-1 flex-col justify-center gap-2.5">
-          <div className="shimmer h-3.5 w-3/4 rounded bg-[var(--color-sunken)]" />
-          <div className="shimmer h-3 w-1/2 rounded bg-[var(--color-sunken)]" />
-          <div className="shimmer h-3 w-1/4 rounded bg-[var(--color-sunken)]" />
-        </div>
-      </div>
-    </section>
   );
 }

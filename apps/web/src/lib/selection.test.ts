@@ -2,11 +2,9 @@ import { describe, expect, it } from 'vitest';
 import type { DownloadOption, MediaInfo, MediaItem } from '@sera/contracts/types';
 import {
   availableKinds,
-  defaultOption,
   filterMediaItems,
   initialKind,
   kindLabel,
-  optionForItem,
   qualityLabels,
   recommendedLabel,
   resolveSelection,
@@ -124,32 +122,6 @@ describe('initialKind', () => {
   it('falls back to the first available kind when nothing is marked', () => {
     const unmarked = item('x', 1, 'audio', [option({ id: 'a', kind: 'audio', label: 'MP3' })]);
     expect(initialKind(info([unmarked]))).toBe('audio');
-  });
-});
-
-describe('defaultOption', () => {
-  it('prefers the engine’s recommendation', () => {
-    expect(defaultOption(videoItem, 'video')?.id).toBe('v1080');
-    expect(defaultOption(videoItem, 'audio')?.id).toBe('mp3');
-  });
-
-  it('returns nothing for a kind the item does not have', () => {
-    expect(defaultOption(imageItem, 'video')).toBeUndefined();
-  });
-});
-
-describe('optionForItem', () => {
-  it('honours an exact label when the item has it', () => {
-    expect(optionForItem(videoItem, 'video', '720p')?.id).toBe('v720');
-  });
-
-  it('falls back to the recommended option of that kind when the label is absent', () => {
-    expect(optionForItem(videoItem, 'video', '4K')?.id).toBe('v1080');
-  });
-
-  it('falls back to the item’s own default when the kind does not apply', () => {
-    expect(optionForItem(imageItem, 'audio', 'MP3')?.id).toBe('img');
-    expect(optionForItem(imageItem, 'video', '1080p')?.id).toBe('img');
   });
 });
 

@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   apiErrorBodySchema,
-  claimBodySchema,
   claimSchema,
   errorCodeSchema,
   isSafeYoutubeExtraArgs,
@@ -10,7 +9,7 @@ import {
   nodeStatusSchema,
   progressSchema,
   resolvedPlanSchema,
-  ServiceInfoSchema,
+  serviceInfoSchema,
   youtubeExtraArgsSchema,
   youtubeHotConfigSchema,
 } from './schemas.js';
@@ -49,8 +48,8 @@ describe('contracts schemas hardening', () => {
     });
   });
 
-  it('validates ServiceInfoSchema with nodeAvailability telemetry', () => {
-    const parsed = ServiceInfoSchema.parse({
+  it('validates serviceInfoSchema with nodeAvailability telemetry', () => {
+    const parsed = serviceInfoSchema.parse({
       name: 'SERA.toolkit',
       version: '1.8.0',
       providers: [],
@@ -71,7 +70,7 @@ describe('contracts schemas hardening', () => {
     });
     expect(parsed.nodeAvailability?.healthyNodes).toBe(1);
 
-    const withRoles = ServiceInfoSchema.parse({
+    const withRoles = serviceInfoSchema.parse({
       name: 'SERA.toolkit',
       version: '1.8.0',
       providers: [],
@@ -100,7 +99,6 @@ describe('contracts schemas hardening', () => {
     expect(nodeRoleSchema.parse('primary')).toBe('primary');
     expect(nodeRoleSchema.parse('backup')).toBe('backup');
     expect(nodeRoleSchema.safeParse('secondary').success).toBe(false);
-    expect(claimBodySchema).toBe(claimSchema);
 
     const legacyClaim = claimSchema.parse({
       nodeId: 'desktop',

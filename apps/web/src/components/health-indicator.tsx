@@ -17,7 +17,7 @@ import {
 
 const POLL_MS = 60_000;
 const INITIAL_RETRY_MS = 5_000;
-const INITIAL_HASH_DEFER_MS = 250;
+const INITIAL_DEFER_MS = 600;
 const REQUEST_TIMEOUT_MS = 10_000;
 
 const DOT: Record<HealthLight, string> = {
@@ -106,8 +106,7 @@ export function HealthIndicator() {
     };
     const onVisibility = () => (document.visibilityState === 'visible' ? start() : stop());
 
-    const deferMs =
-      lastPoll.current === 0 && window.location.hash.includes('url=') ? INITIAL_HASH_DEFER_MS : 0;
+    const deferMs = lastPoll.current === 0 ? INITIAL_DEFER_MS : 0;
     start(deferMs);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {

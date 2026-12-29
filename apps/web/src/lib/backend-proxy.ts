@@ -8,12 +8,18 @@ import {
 } from 'node:http';
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 import type { NextRequest } from 'next/server';
+import { resolveSafeApiPath, type SafeApiPathResult } from './proxy-routes';
+
+export { resolveSafeApiPath, type SafeApiPathResult };
 
 const STREAM_HIGH_WATER_MARK = 256 * 1024;
+const SMALL_BODY_BUFFER_MAX_BYTES = 64 * 1024;
+export const UPSTREAM_HEADER_TIMEOUT_MS = 120_000;
+const IDLE_SOCKET_TIMEOUT_MS = 55_000;
 
 const AGENT_OPTIONS = {
   keepAlive: true,
-  keepAliveMsecs: 60_000,
+  keepAliveMsecs: 30_000,
   maxSockets: 128,
   maxFreeSockets: 32,
   scheduling: 'lifo',
@@ -26,6 +32,7 @@ const ALLOWED_REQUEST_HEADERS = new Set([
   'accept',
   'accept-language',
   'content-type',
+  'content-length',
   'range',
   'if-range',
   'if-none-match',
@@ -74,72 +81,6 @@ const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
 ]);
 
 export const API_ERROR_CSP = "default-src 'none'; frame-ancestors 'none'";
-
-export type SafeApiPathResult =
-  | { readonly ok: true; readonly path: string }
-  | { readonly ok: false; readonly status: 404 | 405; readonly allow?: readonly string[] };
-
-function decodePercentHex(value: string): string {
-  return value.replace(/%([0-9a-fA-F]{2})/g, (_match, hex: string) =>
-    String.fromCharCode(Number.parseInt(hex, 16)),
-  );
-}
-
-function isUnsafeSegment(segment: string): boolean {
-  if (!segment || segment === '.' || segment === '..') return true;
-  if (/[/\\\u0000-\u001f\u007f]/.test(segment)) return true;
-  const decoded = decodePercentHex(segment);
-  if (decoded === '.' || decoded === '..' || /[/\\\u0000-\u001f\u007f]/.test(decoded)) {
-    return true;
-  }
-  return false;
-}
-
-function allowedMethodsForApiRoute(segments: readonly string[]): readonly string[] | undefined {
-  const [first, second, third, fourth] = segments;
-  if (segments.length === 1 && first === 'info') return ['GET', 'HEAD'];
-  if (segments.length === 2 && first === 'media' && (second === 'info' || second === 'import')) {
-    return ['POST'];
-  }
-  if (segments.length === 3 && first === 'media' && second === 'thumbnail' && third) {
-    return ['GET', 'HEAD'];
-  }
-  if (segments.length === 2 && first === 'thumb' && second) {
-    return ['GET', 'HEAD'];
-  }
-  if (segments.length === 1 && first === 'jobs') return ['POST'];
-  if (segments.length === 2 && first === 'jobs' && second) return ['GET', 'HEAD', 'DELETE'];
-  if (segments.length === 3 && first === 'jobs' && second && third === 'events') return ['GET'];
-  if (segments.length === 3 && first === 'jobs' && second && third === 'download') {
-    return ['GET', 'HEAD'];
-  }
-  if (segments.length === 4 && first === 'jobs' && second && third === 'files' && fourth) {
-    return ['GET', 'HEAD'];
-  }
-  if (segments.length === 2 && first === 'legal' && second === 'report') return ['POST'];
-  return undefined;
-}
-
-export function resolveSafeApiPath(segments: readonly string[], method: string): SafeApiPathResult {
-  if (!segments.length || segments.some(isUnsafeSegment)) {
-    return { ok: false, status: 404 };
-  }
-  const allowed = allowedMethodsForApiRoute(segments);
-  if (!allowed) {
-    return { ok: false, status: 404 };
-  }
-  const upperMethod = method.toUpperCase();
-  if (!allowed.includes(upperMethod)) {
-    return { ok: false, status: 405, allow: allowed };
-  }
-  const encoded = segments.map((segment) => encodeURIComponent(segment)).join('/');
-  const path = `/api/${encoded}`;
-  const normalized = new URL(path, 'http://sera.internal').pathname;
-  if (normalized !== path || !normalized.startsWith('/api/')) {
-    return { ok: false, status: 404 };
-  }
-  return { ok: true, path };
-}
 
 export function getApiOrigin(): string {
   return (process.env.SERA_API_URL ?? 'http://127.0.0.1:4000').replace(/\/+$/, '');
@@ -216,6 +157,13 @@ function forwardResponseHeaders(upstream: IncomingHttpHeaders, status: number): 
   return headers;
 }
 
+function notFoundResponse(): Response {
+  return Response.json(
+    { error: { code: 'NOT_FOUND', message: 'Not found.', retryable: false } },
+    { status: 404, headers: { 'content-security-policy': API_ERROR_CSP } },
+  );
+}
+
 function upstreamUnavailableResponse(): Response {
   return Response.json(
     {
@@ -290,7 +238,7 @@ function sendUpstreamRequest(
   resolved: URL,
   method: string,
   headers: OutgoingHttpHeaders,
-  body: ReadableStream<Uint8Array> | null,
+  body: ReadableStream<Uint8Array> | Buffer | null,
   signal: AbortSignal,
 ): Promise<{ readonly req: ClientRequest; readonly res: IncomingMessage }> {
   return new Promise((resolve, reject) => {
@@ -312,7 +260,13 @@ function sendUpstreamRequest(
           return;
         }
         settled = true;
+        clearTimeout(headerTimer);
         signal.removeEventListener('abort', onAbort);
+        upstreamRes.once('end', () => {
+          upstreamRes.socket?.setTimeout(IDLE_SOCKET_TIMEOUT_MS, () => {
+            upstreamRes.socket?.destroy();
+          });
+        });
         resolve({ req: upstreamReq, res: upstreamRes });
       },
     );
@@ -320,11 +274,22 @@ function sendUpstreamRequest(
     upstreamReq.setNoDelay(true);
     upstreamReq.on('socket', (socket) => {
       socket.setNoDelay(true);
+      socket.setTimeout(0);
     });
+
+    const headerTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      upstreamReq.destroy(new Error('Upstream headers timeout'));
+      reject(new Error('Upstream headers timeout'));
+    }, UPSTREAM_HEADER_TIMEOUT_MS);
+    headerTimer.unref();
 
     const onAbort = (): void => {
       if (settled) return;
       settled = true;
+      clearTimeout(headerTimer);
       upstreamReq.destroy();
       reject(new DOMException('The operation was aborted.', 'AbortError'));
     };
@@ -332,6 +297,7 @@ function sendUpstreamRequest(
     upstreamReq.on('error', (error) => {
       if (settled) return;
       settled = true;
+      clearTimeout(headerTimer);
       signal.removeEventListener('abort', onAbort);
       reject(error);
     });
@@ -339,6 +305,7 @@ function sendUpstreamRequest(
     upstreamReq.on('close', () => {
       if (settled) return;
       settled = true;
+      clearTimeout(headerTimer);
       signal.removeEventListener('abort', onAbort);
       reject(
         signal.aborted
@@ -354,7 +321,9 @@ function sendUpstreamRequest(
 
     signal.addEventListener('abort', onAbort, { once: true });
 
-    if (body) {
+    if (Buffer.isBuffer(body)) {
+      upstreamReq.end(body);
+    } else if (body) {
       void pumpRequestBody(body, upstreamReq, signal);
     } else {
       upstreamReq.end();
@@ -459,10 +428,7 @@ function createResponseStream(
 
 export async function proxyToBackend(request: NextRequest, targetPath: string): Promise<Response> {
   if (!targetPath.startsWith('/') || targetPath.startsWith('//')) {
-    return Response.json(
-      { error: { code: 'NOT_FOUND', message: 'Not found.', retryable: false } },
-      { status: 404, headers: { 'content-security-policy': API_ERROR_CSP } },
-    );
+    return notFoundResponse();
   }
   const origin = getApiOrigin();
   let originUrl: URL;
@@ -480,16 +446,10 @@ export async function proxyToBackend(request: NextRequest, targetPath: string): 
   try {
     resolved = new URL(`${targetPath}${request.nextUrl.search}`, originUrl);
   } catch {
-    return Response.json(
-      { error: { code: 'NOT_FOUND', message: 'Not found.', retryable: false } },
-      { status: 404, headers: { 'content-security-policy': API_ERROR_CSP } },
-    );
+    return notFoundResponse();
   }
   if (resolved.origin !== originUrl.origin || resolved.pathname !== targetPath) {
-    return Response.json(
-      { error: { code: 'NOT_FOUND', message: 'Not found.', retryable: false } },
-      { status: 404, headers: { 'content-security-policy': API_ERROR_CSP } },
-    );
+    return notFoundResponse();
   }
 
   if (request.signal.aborted) {
@@ -497,13 +457,32 @@ export async function proxyToBackend(request: NextRequest, targetPath: string): 
   }
 
   const method = request.method.toUpperCase();
-  const body = method !== 'GET' && method !== 'HEAD' ? request.body : null;
+  const headers = forwardRequestHeaders(request);
+  let body: ReadableStream<Uint8Array> | Buffer | null =
+    method !== 'GET' && method !== 'HEAD' ? request.body : null;
+
+  const declaredLength = Number(headers['content-length']);
+  if (
+    body &&
+    Number.isFinite(declaredLength) &&
+    declaredLength >= 0 &&
+    declaredLength <= SMALL_BODY_BUFFER_MAX_BYTES
+  ) {
+    try {
+      const buf = Buffer.from(await request.arrayBuffer());
+      body = buf;
+      headers['content-length'] = String(buf.byteLength);
+    } catch {
+      if (request.signal.aborted) return abortedResponse();
+      return upstreamUnavailableResponse();
+    }
+  }
 
   try {
     const { req: upstreamReq, res: upstreamRes } = await sendUpstreamRequest(
       resolved,
       method,
-      forwardRequestHeaders(request),
+      headers,
       body,
       request.signal,
     );

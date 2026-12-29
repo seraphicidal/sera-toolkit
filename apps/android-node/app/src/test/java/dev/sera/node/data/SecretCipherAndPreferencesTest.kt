@@ -195,40 +195,9 @@ class SecretCipherAndPreferencesTest {
                 val prefixedToken = "enc:v1:operator-provided-secret"
 
                 preferences.saveConfiguration(
-                    apiBaseUrl = "https://api.example.com",
-                    nodeToken = prefixedToken,
-                    nodeId = "pixel-1",
-                    nodeRole = NodeRole.BACKUP,
-                    enableYoutube = true,
-                    enableInstagram = true,
-                    enableAllProviders = true,
-                    instagramSessionId = "",
-                    youtubePlayerClients = "",
-                    youtubePotProviderUrl = "",
-                    redditClientId = "",
-                    redditClientSecret = "",
-                    allowCellular = true,
-                    allowWifi = true,
-                    onlyWhileCharging = false,
-                    autoStartOnBoot = true,
-                    autoUpdateApp = true,
-                    autoUpdateTools = true,
-                    preferredCapacity = 2,
-                    githubReleasesRepo = NodeSettings.DEFAULT_GITHUB_REPO,
-                    themePreference = ThemePreference.SYSTEM,
-                )
-
-                val storedCiphertext = dataStore.data.first()[NodePreferences.Keys.NODE_TOKEN]!!
-                assertTrue(SecretCipher.isEncrypted(storedCiphertext))
-                assertNotEquals(prefixedToken, storedCiphertext)
-                assertEquals(prefixedToken, preferences.current().nodeToken)
-
-                failKeyLookup.set(true)
-                var saveFailed = false
-                try {
-                    preferences.saveConfiguration(
+                    NodeSettingsDraft(
                         apiBaseUrl = "https://api.example.com",
-                        nodeToken = "should-never-write-plaintext",
+                        nodeToken = prefixedToken,
                         nodeId = "pixel-1",
                         nodeRole = NodeRole.BACKUP,
                         enableYoutube = true,
@@ -248,6 +217,41 @@ class SecretCipherAndPreferencesTest {
                         preferredCapacity = 2,
                         githubReleasesRepo = NodeSettings.DEFAULT_GITHUB_REPO,
                         themePreference = ThemePreference.SYSTEM,
+                    ),
+                )
+
+                val storedCiphertext = dataStore.data.first()[NodePreferences.Keys.NODE_TOKEN]!!
+                assertTrue(SecretCipher.isEncrypted(storedCiphertext))
+                assertNotEquals(prefixedToken, storedCiphertext)
+                assertEquals(prefixedToken, preferences.current().nodeToken)
+
+                failKeyLookup.set(true)
+                var saveFailed = false
+                try {
+                    preferences.saveConfiguration(
+                        NodeSettingsDraft(
+                            apiBaseUrl = "https://api.example.com",
+                            nodeToken = "should-never-write-plaintext",
+                            nodeId = "pixel-1",
+                            nodeRole = NodeRole.BACKUP,
+                            enableYoutube = true,
+                            enableInstagram = true,
+                            enableAllProviders = true,
+                            instagramSessionId = "",
+                            youtubePlayerClients = "",
+                            youtubePotProviderUrl = "",
+                            redditClientId = "",
+                            redditClientSecret = "",
+                            allowCellular = true,
+                            allowWifi = true,
+                            onlyWhileCharging = false,
+                            autoStartOnBoot = true,
+                            autoUpdateApp = true,
+                            autoUpdateTools = true,
+                            preferredCapacity = 2,
+                            githubReleasesRepo = NodeSettings.DEFAULT_GITHUB_REPO,
+                            themePreference = ThemePreference.SYSTEM,
+                        ),
                     )
                 } catch (_: SecretCipherException) {
                     saveFailed = true
@@ -270,52 +274,56 @@ class SecretCipherAndPreferencesTest {
                 assertTrue(rePairState.message!!.contains("re-pair", ignoreCase = true))
 
                 freshPrefsAfterReset.saveConfiguration(
-                    apiBaseUrl = "https://api.example.com",
-                    nodeToken = "",
-                    nodeId = "pixel-renamed",
-                    nodeRole = NodeRole.PRIMARY,
-                    enableYoutube = true,
-                    enableInstagram = true,
-                    enableAllProviders = true,
-                    instagramSessionId = "",
-                    youtubePlayerClients = "",
-                    youtubePotProviderUrl = "",
-                    redditClientId = "",
-                    redditClientSecret = "",
-                    allowCellular = true,
-                    allowWifi = true,
-                    onlyWhileCharging = false,
-                    autoStartOnBoot = true,
-                    autoUpdateApp = true,
-                    autoUpdateTools = true,
-                    preferredCapacity = 4,
-                    githubReleasesRepo = NodeSettings.DEFAULT_GITHUB_REPO,
-                    themePreference = ThemePreference.DARK,
+                    NodeSettingsDraft(
+                        apiBaseUrl = "https://api.example.com",
+                        nodeToken = "",
+                        nodeId = "pixel-renamed",
+                        nodeRole = NodeRole.PRIMARY,
+                        enableYoutube = true,
+                        enableInstagram = true,
+                        enableAllProviders = true,
+                        instagramSessionId = "",
+                        youtubePlayerClients = "",
+                        youtubePotProviderUrl = "",
+                        redditClientId = "",
+                        redditClientSecret = "",
+                        allowCellular = true,
+                        allowWifi = true,
+                        onlyWhileCharging = false,
+                        autoStartOnBoot = true,
+                        autoUpdateApp = true,
+                        autoUpdateTools = true,
+                        preferredCapacity = 4,
+                        githubReleasesRepo = NodeSettings.DEFAULT_GITHUB_REPO,
+                        themePreference = ThemePreference.DARK,
+                    ),
                 )
                 assertEquals(storedCiphertext, dataStore.data.first()[NodePreferences.Keys.NODE_TOKEN])
 
                 freshPrefsAfterReset.saveConfiguration(
-                    apiBaseUrl = "https://api.example.com",
-                    nodeToken = "repaired-node-token",
-                    nodeId = "pixel-renamed",
-                    nodeRole = NodeRole.PRIMARY,
-                    enableYoutube = true,
-                    enableInstagram = true,
-                    enableAllProviders = true,
-                    instagramSessionId = "",
-                    youtubePlayerClients = "",
-                    youtubePotProviderUrl = "",
-                    redditClientId = "",
-                    redditClientSecret = "",
-                    allowCellular = true,
-                    allowWifi = true,
-                    onlyWhileCharging = false,
-                    autoStartOnBoot = true,
-                    autoUpdateApp = true,
-                    autoUpdateTools = true,
-                    preferredCapacity = 4,
-                    githubReleasesRepo = NodeSettings.DEFAULT_GITHUB_REPO,
-                    themePreference = ThemePreference.DARK,
+                    NodeSettingsDraft(
+                        apiBaseUrl = "https://api.example.com",
+                        nodeToken = "repaired-node-token",
+                        nodeId = "pixel-renamed",
+                        nodeRole = NodeRole.PRIMARY,
+                        enableYoutube = true,
+                        enableInstagram = true,
+                        enableAllProviders = true,
+                        instagramSessionId = "",
+                        youtubePlayerClients = "",
+                        youtubePotProviderUrl = "",
+                        redditClientId = "",
+                        redditClientSecret = "",
+                        allowCellular = true,
+                        allowWifi = true,
+                        onlyWhileCharging = false,
+                        autoStartOnBoot = true,
+                        autoUpdateApp = true,
+                        autoUpdateTools = true,
+                        preferredCapacity = 4,
+                        githubReleasesRepo = NodeSettings.DEFAULT_GITHUB_REPO,
+                        themePreference = ThemePreference.DARK,
+                    ),
                 )
                 val recovered = freshPrefsAfterReset.current()
                 assertEquals("repaired-node-token", recovered.nodeToken)

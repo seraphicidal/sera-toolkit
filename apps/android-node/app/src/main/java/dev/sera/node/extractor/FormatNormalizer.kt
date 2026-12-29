@@ -101,8 +101,7 @@ private fun isRedundantTwin(format: YtdlpFormat): Boolean {
 fun entryFormats(info: YtdlpInfo): List<YtdlpFormat>? {
     val existing = info.formats?.filterNotNull()
     if (!existing.isNullOrEmpty()) return existing
-    val id = info.format_id.asStr() ?: return null
-    val url = info.url.asStr() ?: return null
+    if (info.format_id.asStr() == null || info.url.asStr() == null) return null
     return listOf(
         YtdlpFormat(
             format_id = info.format_id,
@@ -116,10 +115,7 @@ fun entryFormats(info: YtdlpInfo): List<YtdlpFormat>? {
             filesize = info.filesize,
             filesize_approx = info.filesize_approx,
         ),
-    ).also {
-        id.length
-        url.length
-    }
+    )
 }
 
 fun toUsableFormats(formats: List<YtdlpFormat>?): List<UsableFormat> {

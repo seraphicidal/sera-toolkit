@@ -15,6 +15,8 @@ import dev.sera.toolkit.model.JobState
 import dev.sera.toolkit.model.MAX_FILENAME_LENGTH
 import dev.sera.toolkit.model.MAX_SELECTED_ITEMS
 import dev.sera.toolkit.model.MediaInfo
+import dev.sera.toolkit.model.PackagingMode
+import java.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -95,12 +97,71 @@ class DownloadPipeline(
         var currentProvider = task.providerLabel
         var activeInfoId = task.infoId
         var activeOptionIds = task.optionIds
+        var activeDirectStreamPath = task.directStreamPath
         var activeRemoteJobId: String? = null
         var recoveredOnce = false
         val savedIndividualByIndex = ConcurrentHashMap<Int, SavedMediaFile>()
 
         try {
             while (true) {
+                val directPath = activeDirectStreamPath
+                if (
+                    !directPath.isNullOrBlank() &&
+                    task.trim == null &&
+                    task.subtitles == null &&
+                    task.packaging != PackagingMode.ZIP
+                ) {
+                    activeDirectStreamPath = null
+                    try {
+                        onProgress(
+                            PipelineProgress(
+                                title = currentTitle,
+                                providerLabel = currentProvider,
+                                step = "Saving to device…",
+                                percent = 0,
+                                indeterminate = true,
+                            ),
+                        )
+                        val saved = fileSaver.saveFile(
+                            baseUrl = baseUrl,
+                            downloadPath = directPath,
+                            filename = task.directStreamFilename ?: currentTitle.ifBlank { "download" },
+                            mimeType = task.directStreamMimeType ?: "application/octet-stream",
+                            expectedSizeBytes = task.directStreamSizeBytes,
+                            onProgress = { transfer ->
+                                onProgress(
+                                    PipelineProgress(
+                                        title = currentTitle,
+                                        providerLabel = currentProvider,
+                                        step = "Saving to device…",
+                                        percent = transfer.percent,
+                                        indeterminate = transfer.totalBytes <= 0L && transfer.percent <= 0,
+                                        speedBytesPerSecond = transfer.speedBytesPerSecond,
+                                        etaSeconds = transfer.etaSeconds,
+                                    ),
+                                )
+                            },
+                        )
+                        return PipelineResult.Completed(
+                            jobId = "stream-${task.id}",
+                            title = currentTitle.ifBlank { saved.filename },
+                            providerLabel = currentProvider.ifBlank { "direct" },
+                            primaryFile = saved,
+                            files = listOf(saved),
+                            downloadPath = directPath,
+                            expiresAt = task.directStreamExpiresAt ?: Instant.now().plusSeconds(900L).toString(),
+                        )
+                    } catch (_: DownloadExpiredException) {
+                        if (!recoveredOnce) {
+                            recoveredOnce = true
+                            activeInfoId = null
+                            activeOptionIds = emptyList()
+                            continue
+                        }
+                        throw DownloadExpiredException("Download expired on server.")
+                    }
+                }
+
                 if (activeInfoId.isNullOrBlank() || activeOptionIds.isEmpty()) {
                     onProgress(
                         PipelineProgress(

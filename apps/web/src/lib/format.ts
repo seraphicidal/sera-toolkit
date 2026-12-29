@@ -110,6 +110,19 @@ export function formatCodecBadge(rawCodec: string | undefined): string | undefin
   return rawCodec.trim().toUpperCase();
 }
 
+const DETAIL_CODEC_TOKENS = [
+  { pattern: /\bav1\b|\bav01\b/i, label: 'AV1' },
+  { pattern: /\bh\.?264\b|\bavc1?\b|\bx264\b/i, label: 'H.264' },
+  { pattern: /\bhevc\b|\bh\.?265\b|\bhev1\b|\bhvc1\b/i, label: 'HEVC' },
+  { pattern: /\bvp9\b|\bvp09\b/i, label: 'VP9' },
+  { pattern: /\bvp8\b/i, label: 'VP8' },
+  { pattern: /\bopus\b/i, label: 'Opus' },
+  { pattern: /\baac\b|\bmp4a\b/i, label: 'AAC' },
+  { pattern: /\bmp3\b/i, label: 'MP3' },
+  { pattern: /\bflac\b/i, label: 'FLAC' },
+  { pattern: /\bwav\b|\bpcm\b/i, label: 'WAV' },
+] as const;
+
 export function optionBadges(
   option: Pick<
     DownloadOption,
@@ -140,19 +153,7 @@ export function optionBadges(
   }
 
   if (option.detail) {
-    const detailTokens = [
-      { pattern: /\bav1\b|\bav01\b/i, label: 'AV1' },
-      { pattern: /\bh\.?264\b|\bavc1?\b|\bx264\b/i, label: 'H.264' },
-      { pattern: /\bhevc\b|\bh\.?265\b|\bhev1\b|\bhvc1\b/i, label: 'HEVC' },
-      { pattern: /\bvp9\b|\bvp09\b/i, label: 'VP9' },
-      { pattern: /\bvp8\b/i, label: 'VP8' },
-      { pattern: /\bopus\b/i, label: 'Opus' },
-      { pattern: /\baac\b|\bmp4a\b/i, label: 'AAC' },
-      { pattern: /\bmp3\b/i, label: 'MP3' },
-      { pattern: /\bflac\b/i, label: 'FLAC' },
-      { pattern: /\bwav\b|\bpcm\b/i, label: 'WAV' },
-    ];
-    for (const token of detailTokens) {
+    for (const token of DETAIL_CODEC_TOKENS) {
       if (token.pattern.test(option.detail)) add(token.label);
     }
     const bitrateMatch = /(\d{2,4})\s*kbps/i.exec(option.detail);
@@ -171,8 +172,6 @@ export const PIPELINE_STEPS = [
   'Tagging',
   'Done',
 ] as const;
-
-export type PipelineStep = (typeof PIPELINE_STEPS)[number];
 
 export function resolvePipelineStepIndex(state: JobState, step?: string): number {
   const text = (step ?? '').toLowerCase();

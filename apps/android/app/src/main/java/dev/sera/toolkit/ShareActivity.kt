@@ -87,7 +87,6 @@ class ShareActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
         viewModel.handleInitialTexts(extractIntentTexts(intent))
 
         setContent {

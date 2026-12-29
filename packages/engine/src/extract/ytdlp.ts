@@ -150,7 +150,7 @@ export function headerArgs(headers: FetchHeaders | undefined): string[] {
   return args;
 }
 
-function baseArgs(options: YtdlpOptions): string[] {
+function baseArgs(options: YtdlpOptions, mode: 'resolve' | 'download' = 'download'): string[] {
   const args = [
     '--ignore-config',
     '--no-warnings',
@@ -158,13 +158,12 @@ function baseArgs(options: YtdlpOptions): string[] {
     '--no-playlist',
     '--no-mtime',
     '--socket-timeout',
-    '15',
+    mode === 'resolve' ? '8' : '15',
     '--retries',
-    '3',
-    '--fragment-retries',
-    '5',
+    mode === 'resolve' ? '1' : '3',
+    ...(mode === 'download' ? ['--fragment-retries', '5'] : []),
     '--extractor-retries',
-    '2',
+    mode === 'resolve' ? '0' : '2',
   ];
   if (options.cacheDir) args.push('--cache-dir', options.cacheDir);
   if (options.ffmpegPath) args.push('--ffmpeg-location', options.ffmpegPath);
@@ -239,21 +238,41 @@ function stripInfoBloat(
   return out;
 }
 
+function hasManyAutoCaptions(record: Record<string, unknown>): boolean {
+  const captions = record.automatic_captions;
+  if (captions && typeof captions === 'object' && !Array.isArray(captions)) {
+    if (Object.keys(captions as Record<string, unknown>).length > 8) return true;
+  }
+  if (Array.isArray(record.entries)) {
+    return (record.entries as unknown[]).some(
+      (entry) =>
+        entry &&
+        typeof entry === 'object' &&
+        !Array.isArray(entry) &&
+        hasManyAutoCaptions(entry as Record<string, unknown>),
+    );
+  }
+  return false;
+}
+
 export function compactInfoJson(
   info: YtdlpInfo,
   maxBytes = MAX_RAW_INFO_JSON_BYTES,
 ): string | undefined {
   try {
     const raw = info as Record<string, unknown>;
+    const trimInitially = hasManyAutoCaptions(raw);
     const firstPass = JSON.stringify(
-      stripInfoBloat(raw, { trimAutoCaptions: false, stripStoryboards: true }),
+      stripInfoBloat(raw, { trimAutoCaptions: trimInitially, stripStoryboards: true }),
     );
     if (Buffer.byteLength(firstPass, 'utf8') <= maxBytes) return firstPass;
 
-    const trimmed = JSON.stringify(
-      stripInfoBloat(raw, { trimAutoCaptions: true, stripStoryboards: true }),
-    );
-    if (Buffer.byteLength(trimmed, 'utf8') <= maxBytes) return trimmed;
+    if (!trimInitially) {
+      const trimmed = JSON.stringify(
+        stripInfoBloat(raw, { trimAutoCaptions: true, stripStoryboards: true }),
+      );
+      if (Buffer.byteLength(trimmed, 'utf8') <= maxBytes) return trimmed;
+    }
     return undefined;
   } catch {
     return undefined;
@@ -269,7 +288,7 @@ export async function dumpInfo(
   },
 ): Promise<YtdlpInfo> {
   assertHttpUrl(url);
-  const args = baseArgs(options);
+  const args = baseArgs(options, 'resolve');
   if (options.playlist) {
     const index = args.indexOf('--no-playlist');
     if (index >= 0) args.splice(index, 1);
@@ -361,6 +380,8 @@ export async function download(request: DownloadRequest): Promise<void> {
     String(concurrentFragments),
     '--buffer-size',
     '256K',
+    '--http-chunk-size',
+    '10M',
     '--paths',
     `temp:${request.workdir}`,
     '--paths',
@@ -566,22 +587,54 @@ function parseNumeric(value: string | undefined): number | undefined {
 }
 
 const versionCache = new Map<string, { version: string; expiresAt: number }>();
+const versionInFlight = new Map<string, Promise<string>>();
 const VERSION_CACHE_TTL_MS = 10 * 60_000;
+
+function refreshVersion(binary: string, timeoutMs: number): Promise<string> {
+  const existing = versionInFlight.get(binary);
+  if (existing) return existing;
+  const pending = run(binary, { args: ['--version'], timeoutMs, captureStdout: true })
+    .then((result) => {
+      if (result.code !== 0) {
+        throw seraError('INTERNAL', { detail: `yt-dlp --version exited ${result.code}` });
+      }
+      const resolved = result.stdout.trim();
+      versionCache.set(binary, { version: resolved, expiresAt: Date.now() + VERSION_CACHE_TTL_MS });
+      return resolved;
+    })
+    .finally(() => {
+      versionInFlight.delete(binary);
+    });
+  versionInFlight.set(binary, pending);
+  return pending;
+}
 
 export async function version(binary: string, timeoutMs = 10_000): Promise<string> {
   const cached = versionCache.get(binary);
-  if (cached && Date.now() < cached.expiresAt) return cached.version;
-  const result = await run(binary, { args: ['--version'], timeoutMs, captureStdout: true });
-  if (result.code !== 0) {
-    throw seraError('INTERNAL', { detail: `yt-dlp --version exited ${result.code}` });
+  if (cached) {
+    if (Date.now() >= cached.expiresAt) {
+      void refreshVersion(binary, timeoutMs).catch(() => undefined);
+    }
+    return cached.version;
   }
-  const resolved = result.stdout.trim();
-  versionCache.set(binary, { version: resolved, expiresAt: Date.now() + VERSION_CACHE_TTL_MS });
-  return resolved;
+  return refreshVersion(binary, timeoutMs);
+}
+
+export function peekVersion(binary: string, timeoutMs = 10_000): string | undefined {
+  const cached = versionCache.get(binary);
+  if (cached) {
+    if (Date.now() >= cached.expiresAt) {
+      void refreshVersion(binary, timeoutMs).catch(() => undefined);
+    }
+    return cached.version;
+  }
+  void refreshVersion(binary, timeoutMs).catch(() => undefined);
+  return undefined;
 }
 
 export function resetVersionCache(): void {
   versionCache.clear();
+  versionInFlight.clear();
 }
 
 export function classifyYtdlpFailure(stderr: string, exitCode: number): SeraError {

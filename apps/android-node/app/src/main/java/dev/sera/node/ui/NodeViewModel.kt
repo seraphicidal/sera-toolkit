@@ -22,13 +22,13 @@ import dev.sera.node.data.FatalAuthException
 import dev.sera.node.data.LogEntry
 import dev.sera.node.data.NodePreferences
 import dev.sera.node.data.NodeSettings
+import dev.sera.node.data.NodeSettingsDraft
 import dev.sera.node.data.ParsedEnvConfig
 import dev.sera.node.data.SecretCipherException
 import dev.sera.node.data.SeraNodeApiClient
 import dev.sera.node.data.ThemePreference
 import dev.sera.node.extractor.runCatchingCancellable
 import dev.sera.node.model.NetworkState
-import dev.sera.node.model.NodeRole
 import dev.sera.node.model.TaskActivityEntry
 import dev.sera.node.service.NodeForegroundService
 import dev.sera.node.service.NodeRuntimeSnapshot
@@ -317,55 +317,11 @@ class NodeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun saveConfiguration(
-        apiBaseUrl: String,
-        nodeToken: String,
-        nodeId: String,
-        nodeRole: NodeRole,
-        enableYoutube: Boolean,
-        enableInstagram: Boolean,
-        enableAllProviders: Boolean,
-        instagramSessionId: String,
-        youtubePlayerClients: String,
-        youtubePotProviderUrl: String,
-        redditClientId: String,
-        redditClientSecret: String,
-        allowCellular: Boolean,
-        allowWifi: Boolean,
-        onlyWhileCharging: Boolean,
-        autoStartOnBoot: Boolean,
-        autoUpdateApp: Boolean,
-        autoUpdateTools: Boolean,
-        preferredCapacity: Int,
-        githubReleasesRepo: String,
-        themePreference: ThemePreference,
-    ) {
+    fun saveConfiguration(draft: NodeSettingsDraft) {
         viewModelScope.launch {
             val previousBaseUrl = settings.value.apiBaseUrl
             try {
-                preferences.saveConfiguration(
-                    apiBaseUrl = apiBaseUrl,
-                    nodeToken = nodeToken,
-                    nodeId = nodeId,
-                    nodeRole = nodeRole,
-                    enableYoutube = enableYoutube,
-                    enableInstagram = enableInstagram,
-                    enableAllProviders = enableAllProviders,
-                    instagramSessionId = instagramSessionId,
-                    youtubePlayerClients = youtubePlayerClients,
-                    youtubePotProviderUrl = youtubePotProviderUrl,
-                    redditClientId = redditClientId,
-                    redditClientSecret = redditClientSecret,
-                    allowCellular = allowCellular,
-                    allowWifi = allowWifi,
-                    onlyWhileCharging = onlyWhileCharging,
-                    autoStartOnBoot = autoStartOnBoot,
-                    autoUpdateApp = autoUpdateApp,
-                    autoUpdateTools = autoUpdateTools,
-                    preferredCapacity = preferredCapacity,
-                    githubReleasesRepo = githubReleasesRepo,
-                    themePreference = themePreference,
-                )
+                preferences.saveConfiguration(draft)
                 val updated = preferences.current()
                 if (updated.apiBaseUrl != previousBaseUrl) {
                     activityStore.updateSyncState { it.copy(serverSupported = true, lastError = null) }

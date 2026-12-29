@@ -135,8 +135,9 @@ describe('the installable app under the site-wide policy', () => {
   });
 });
 
-describe('the /api rewrite', () => {
-  it('waits long enough for a slow resolve, rather than answering 500 after 30 s', () => {
-    expect(nextConfig.experimental?.proxyTimeout).toBeGreaterThanOrEqual(120_000);
+describe('the /api proxy timeout', () => {
+  it('waits long enough for a slow resolve, rather than answering 500 after 30 s', async () => {
+    const { UPSTREAM_HEADER_TIMEOUT_MS } = await import('./backend-proxy');
+    expect(UPSTREAM_HEADER_TIMEOUT_MS).toBeGreaterThanOrEqual(120_000);
   });
 });

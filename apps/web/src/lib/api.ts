@@ -4,13 +4,19 @@ import type {
   ImportRequest,
   Job,
   JobError,
+  LegalReportRequest,
+  LegalReportResponse,
   MediaInfo,
   ServiceInfo,
 } from '@sera/contracts/types';
 import { createTimeoutSignal } from './abort';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+const RESOLVE_TIMEOUT_MS = 90_000;
+const LEGAL_REPORT_TIMEOUT_MS = 15_000;
 const SERVICE_INFO_TTL_MS = 60_000;
+const MEDIA_CACHE_MAX_ENTRIES = 20;
+const MEDIA_CACHE_MAX_TTL_MS = 120_000;
 
 interface ServiceInfoCacheEntry {
   readonly data: ServiceInfo;
@@ -25,8 +31,16 @@ interface ServiceInfoInFlight {
   waiters: number;
 }
 
+interface MediaCacheEntry {
+  readonly data: MediaInfo;
+  readonly expiresAt: number;
+  readonly fetchRef: typeof fetch;
+}
+
 let serviceInfoCache: ServiceInfoCacheEntry | undefined;
 let serviceInfoInFlight: ServiceInfoInFlight | undefined;
+const mediaCache = new Map<string, MediaCacheEntry>();
+const mediaPrefetchInFlight = new Map<string, AbortController>();
 
 export function resetServiceInfoCache(): void {
   serviceInfoCache = undefined;
@@ -34,6 +48,22 @@ export function resetServiceInfoCache(): void {
     serviceInfoInFlight.controller.abort();
     serviceInfoInFlight = undefined;
   }
+}
+
+export function resetMediaCache(): void {
+  mediaCache.clear();
+  for (const controller of mediaPrefetchInFlight.values()) {
+    controller.abort();
+  }
+  mediaPrefetchInFlight.clear();
+}
+
+export function seedServiceInfoCache(data: ServiceInfo): void {
+  serviceInfoCache = {
+    data,
+    expiresAt: Date.now() + SERVICE_INFO_TTL_MS,
+    fetchRef: globalThis.fetch,
+  };
 }
 
 function createAbortError(signal: AbortSignal): Error {
@@ -53,6 +83,17 @@ export class ApiError extends Error {
     this.hint = error.hint;
     this.retryable = error.retryable;
   }
+}
+
+export function toJobError(caught: unknown, fallbackMessage = 'Something went wrong.'): JobError {
+  return caught instanceof ApiError
+    ? {
+        code: caught.code,
+        message: caught.message,
+        ...(caught.hint ? { hint: caught.hint } : {}),
+        retryable: caught.retryable,
+      }
+    : { code: 'INTERNAL', message: fallbackMessage, retryable: true };
 }
 
 const NETWORK_FAILURE: JobError = {
@@ -121,6 +162,28 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
       message: 'Something went wrong on our side.',
       retryable: true,
     });
+  }
+}
+
+async function callWithTimeout<T>(
+  path: string,
+  timeoutMs: number,
+  init?: Omit<RequestInit, 'signal'>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const timeout = createTimeoutSignal(signal, timeoutMs);
+  try {
+    return await call<T>(path, {
+      ...init,
+      signal: timeout.signal,
+    });
+  } catch (caught) {
+    if (timeout.signal.aborted && !signal?.aborted) {
+      throw new ApiError(TIMEOUT_FAILURE);
+    }
+    throw caught;
+  } finally {
+    timeout.cleanup();
   }
 }
 
@@ -224,38 +287,103 @@ export function getServiceInfo(signal?: AbortSignal): Promise<ServiceInfo> {
   });
 }
 
-export function resolveMedia(url: string, signal?: AbortSignal): Promise<MediaInfo> {
-  return call<MediaInfo>('/api/media/info', {
-    method: 'POST',
-    body: JSON.stringify({ url }),
-    ...(signal ? { signal } : {}),
-  });
+function getCachedMedia(key: string): MediaInfo | undefined {
+  const entry = mediaCache.get(key);
+  if (!entry) return undefined;
+  if (entry.fetchRef !== globalThis.fetch || entry.expiresAt <= Date.now()) {
+    mediaCache.delete(key);
+    return undefined;
+  }
+  mediaCache.delete(key);
+  mediaCache.set(key, entry);
+  return entry.data;
+}
+
+function setCachedMedia(key: string, data: MediaInfo, fetchRef: typeof fetch): void {
+  const ttlMs = Math.min(Math.max(15_000, data.expiresIn * 500), MEDIA_CACHE_MAX_TTL_MS);
+  mediaCache.delete(key);
+  mediaCache.set(key, { data, expiresAt: Date.now() + ttlMs, fetchRef });
+  while (mediaCache.size > MEDIA_CACHE_MAX_ENTRIES) {
+    const oldest = mediaCache.keys().next().value;
+    if (oldest === undefined) break;
+    mediaCache.delete(oldest);
+  }
+}
+
+export async function resolveMedia(
+  url: string,
+  signal?: AbortSignal,
+  options?: { readonly force?: boolean },
+): Promise<MediaInfo> {
+  const key = url.trim();
+  if (!options?.force) {
+    const cached = getCachedMedia(key);
+    if (cached) return cached;
+  }
+  const fetchRef = globalThis.fetch;
+  const data = await callWithTimeout<MediaInfo>(
+    '/api/media/info',
+    RESOLVE_TIMEOUT_MS,
+    {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    },
+    signal,
+  );
+  setCachedMedia(key, data, fetchRef);
+  return data;
+}
+
+export function prefetchMedia(url: string): void {
+  const key = url.trim();
+  if (!key || getCachedMedia(key) || mediaPrefetchInFlight.has(key)) return;
+  const controller = new AbortController();
+  mediaPrefetchInFlight.set(key, controller);
+  const fetchRef = globalThis.fetch;
+  void callWithTimeout<MediaInfo>(
+    '/api/media/info',
+    RESOLVE_TIMEOUT_MS,
+    {
+      method: 'POST',
+      body: JSON.stringify({ url: key }),
+    },
+    controller.signal,
+  )
+    .then((data) => {
+      if (!controller.signal.aborted) {
+        setCachedMedia(key, data, fetchRef);
+      }
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      if (mediaPrefetchInFlight.get(key) === controller) {
+        mediaPrefetchInFlight.delete(key);
+      }
+    });
 }
 
 export function importMedia(request: ImportRequest, signal?: AbortSignal): Promise<MediaInfo> {
-  return call<MediaInfo>('/api/media/import', {
-    method: 'POST',
-    body: JSON.stringify(request),
-    ...(signal ? { signal } : {}),
-  });
-}
-
-export async function createJob(request: CreateJobRequest, signal?: AbortSignal): Promise<Job> {
-  const timeout = createTimeoutSignal(signal, DEFAULT_TIMEOUT_MS);
-  try {
-    return await call<Job>('/api/jobs', {
+  return callWithTimeout<MediaInfo>(
+    '/api/media/import',
+    RESOLVE_TIMEOUT_MS,
+    {
       method: 'POST',
       body: JSON.stringify(request),
-      signal: timeout.signal,
-    });
-  } catch (caught) {
-    if (timeout.signal.aborted && !signal?.aborted) {
-      throw new ApiError(TIMEOUT_FAILURE);
-    }
-    throw caught;
-  } finally {
-    timeout.cleanup();
-  }
+    },
+    signal,
+  );
+}
+
+export function createJob(request: CreateJobRequest, signal?: AbortSignal): Promise<Job> {
+  return callWithTimeout<Job>(
+    '/api/jobs',
+    DEFAULT_TIMEOUT_MS,
+    {
+      method: 'POST',
+      body: JSON.stringify(request),
+    },
+    signal,
+  );
 }
 
 export function getJob(id: string, signal?: AbortSignal): Promise<Job> {
@@ -270,4 +398,19 @@ export async function cancelJob(id: string): Promise<void> {
     method: 'DELETE',
     keepalive: true,
   }).catch(() => undefined);
+}
+
+export function submitLegalReport(
+  request: LegalReportRequest,
+  signal?: AbortSignal,
+): Promise<LegalReportResponse> {
+  return callWithTimeout<LegalReportResponse>(
+    '/api/legal/report',
+    LEGAL_REPORT_TIMEOUT_MS,
+    {
+      method: 'POST',
+      body: JSON.stringify(request),
+    },
+    signal,
+  );
 }

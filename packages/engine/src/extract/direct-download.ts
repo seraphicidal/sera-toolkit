@@ -43,7 +43,7 @@ export interface DirectDownloadResult {
 
 const PROGRESS_INTERVAL_MS = 250;
 const STREAM_HIGH_WATER_MARK = 512 * 1024;
-const DEFAULT_PARALLEL_THRESHOLD_BYTES = 16 * 1024 * 1024;
+const DEFAULT_PARALLEL_THRESHOLD_BYTES = 4 * 1024 * 1024;
 const DEFAULT_PARALLEL_CONNECTIONS = 4;
 
 interface ByteRangePart {

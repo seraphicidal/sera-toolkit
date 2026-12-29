@@ -8,7 +8,7 @@ import type { EngineConfig } from './config.js';
 import { seraError, SeraError } from './errors.js';
 import { sniffPageMedia, type BrowserLauncher } from './extract/browser.js';
 import { classifyFailure } from './extract/failure.js';
-import { dumpInfo, version as ytdlpVersion } from './extract/ytdlp.js';
+import { dumpInfo, peekVersion } from './extract/ytdlp.js';
 import {
   ExtractionRouter,
   type ExtractionBackend,
@@ -80,6 +80,25 @@ interface ThumbTokenPayload {
   readonly t: string;
 }
 
+interface StreamTokenPayload {
+  readonly st: 1;
+  readonly u: string;
+  readonly c: DownloadOption['container'];
+  readonly f: string;
+  readonly p: string;
+  readonly k: DownloadOption['kind'];
+  readonly hd?: FetchHeaders;
+}
+
+export interface VerifiedStreamTarget {
+  readonly url: string;
+  readonly container: DownloadOption['container'];
+  readonly filename: string;
+  readonly provider: string;
+  readonly kind: DownloadOption['kind'];
+  readonly headers?: FetchHeaders;
+}
+
 interface ImportedSignature {
   readonly entries: readonly ImportedEntry[];
   readonly title: string;
@@ -147,7 +166,7 @@ export class MediaResolver {
   private readonly browserLauncher: BrowserLauncher | undefined;
   private readonly remoteBackends: () => readonly ExtractionBackend[];
   private readonly sessionBackend: ResolverDependencies['sessionBackend'];
-  private readonly cache = new TtlCache<ExtractionOutcome>(200, 5 * 60_000, {
+  private readonly cache = new TtlCache<ExtractionOutcome>(200, 15 * 60_000, {
     maxBytes: RESOLVE_CACHE_MAX_BYTES,
     sizeOf: estimateOutcomeBytes,
   });
@@ -260,12 +279,8 @@ export class MediaResolver {
     await this.egress.close();
   }
 
-  private async extractorVersion(): Promise<string> {
-    try {
-      return await ytdlpVersion(this.config.ytdlpPath);
-    } catch {
-      return 'unknown';
-    }
+  private extractorVersion(): string {
+    return peekVersion(this.config.ytdlpPath) ?? 'unknown';
   }
 
   private readonly router: ExtractionRouter;
@@ -357,7 +372,7 @@ export class MediaResolver {
           ...(requestId ? { requestId } : {}),
           provider: used.id,
           source: logSafeUrl(canonical),
-          ytdlp: await this.extractorVersion(),
+          ytdlp: this.extractorVersion(),
           networkClass: this.config.networkClass,
           durationMs: Date.now() - started,
           errorCode: seraErr.code,
@@ -375,7 +390,7 @@ export class MediaResolver {
         ...(requestId ? { requestId } : {}),
         provider: used.id,
         source: logSafeUrl(canonical),
-        ytdlp: await this.extractorVersion(),
+        ytdlp: this.extractorVersion(),
         strategy: outcome.backend,
         networkClass: outcome.networkClass,
         attempts: outcome.attempts,
@@ -969,7 +984,7 @@ export class MediaResolver {
       fetchText: async (url, maxBytes, options) => {
         const response = await safeFetch(url, {
           dispatcher: this.dispatcher,
-          timeoutMs: this.config.resolveTimeoutSeconds * 1000,
+          timeoutMs: options?.timeoutMs ?? this.config.resolveTimeoutSeconds * 1000,
           maxBytes: maxBytes ?? 2 * 1024 * 1024,
           allowUrl: allowCandidate,
           allowPrivateAddresses: this.config.allowPrivateAddresses,
@@ -984,22 +999,24 @@ export class MediaResolver {
         }
         return { body: response.body.toString('utf8'), url: response.url };
       },
-      head: async (url) => {
+      head: async (url, options) => {
+        const timeoutMs = options?.timeoutMs ?? this.config.resolveTimeoutSeconds * 1000;
         const response = await safeFetch(url, {
           dispatcher: this.dispatcher,
           method: 'HEAD',
-          timeoutMs: this.config.resolveTimeoutSeconds * 1000,
+          timeoutMs,
           maxBytes: 1,
           allowUrl: allowCandidate,
           allowPrivateAddresses: this.config.allowPrivateAddresses,
+          ...(options?.headers ? { headers: options.headers } : {}),
           ...(signal ? { signal } : {}),
         });
         if (response.status === 405 || response.status === 403 || response.status === 501) {
           const opened = await safeOpen(url, {
             dispatcher: this.dispatcher,
             method: 'GET',
-            headers: { range: 'bytes=0-0' },
-            timeoutMs: this.config.resolveTimeoutSeconds * 1000,
+            headers: { ...(options?.headers ?? {}), range: 'bytes=0-0' },
+            timeoutMs,
             allowUrl: allowCandidate,
             allowPrivateAddresses: this.config.allowPrivateAddresses,
             ...(signal ? { signal } : {}),
@@ -1104,7 +1121,7 @@ export class MediaResolver {
   ): MediaItem {
     const itemId = `${resolved.provider}:${item.index}`;
     const options: DownloadOption[] = item.plans.map((plan) =>
-      this.toDownloadOption(item, plan, itemId, ttl, hash),
+      this.toDownloadOption(resolved, item, plan, itemId, ttl, hash),
     );
 
     return {
@@ -1125,6 +1142,7 @@ export class MediaResolver {
   }
 
   private toDownloadOption(
+    resolved: ResolvedMedia,
     item: ResolvedItem,
     plan: DownloadPlan,
     itemId: string,
@@ -1143,6 +1161,32 @@ export class MediaResolver {
       ttl,
     );
 
+    const canStreamDirect =
+      plan.fetch.via === 'direct' &&
+      !plan.requiresConversion &&
+      !plan.convert &&
+      !resolved.remoteBackend &&
+      plan.kind !== 'audio';
+
+    const streamTitle =
+      item.title && item.title.length > 0
+        ? item.title
+        : resolved.title.length > 0
+          ? resolved.title
+          : resolved.provider;
+
+    const streamUrl = canStreamDirect
+      ? this.streamPath(
+          plan.fetch.url,
+          plan.container,
+          streamTitle.slice(0, 120),
+          resolved.provider,
+          plan.kind,
+          ttl,
+          plan.fetch.headers,
+        )
+      : undefined;
+
     return {
       id,
       itemId,
@@ -1160,6 +1204,68 @@ export class MediaResolver {
       ...(plan.filesizeIsApproximate ? { filesizeIsApproximate: true } : {}),
       requiresConversion: plan.requiresConversion,
       recommended: plan.recommended,
+      ...(streamUrl ? { streamUrl } : {}),
+    };
+  }
+
+  streamPath(
+    url: string,
+    container: DownloadOption['container'],
+    filename: string,
+    provider: string,
+    kind: DownloadOption['kind'],
+    ttl = this.config.optionTtlSeconds,
+    headers?: FetchHeaders,
+  ): string {
+    const token = signToken<StreamTokenPayload>(
+      {
+        st: 1,
+        u: url,
+        c: container,
+        f: filename,
+        p: provider,
+        k: kind,
+        ...(headers && Object.keys(headers).length ? { hd: headers } : {}),
+      },
+      this.config.secret,
+      ttl,
+    );
+    return `/api/media/stream/${encodeURIComponent(token)}`;
+  }
+
+  verifyStreamToken(token: string): VerifiedStreamTarget {
+    const payload = verifyToken<StreamTokenPayload>(token, this.config.secret);
+    if (
+      payload.st !== 1 ||
+      typeof payload.u !== 'string' ||
+      typeof payload.c !== 'string' ||
+      typeof payload.f !== 'string' ||
+      typeof payload.p !== 'string' ||
+      typeof payload.k !== 'string' ||
+      !/^https?:\/\//i.test(payload.u)
+    ) {
+      throw seraError('EXPIRED', { detail: 'malformed stream token' });
+    }
+    const { url } = parseUserUrl(payload.u, {
+      allowPrivateAddresses: this.config.allowPrivateAddresses,
+    });
+    if (hostMatchesAny(url.hostname, this.config.blockedHosts)) {
+      throw seraError('BLOCKED_ADDRESS', { detail: 'host is on the deny list' });
+    }
+    if (this.denylist.isBlocked(url).blocked) {
+      throw seraError('UNSUPPORTED_SOURCE', { detail: 'Blocked media host' });
+    }
+    const headers = sanitizeFetchHeaders(payload.hd, {
+      allowPrivateAddresses: this.config.allowPrivateAddresses,
+      blockedHosts: this.config.blockedHosts,
+    });
+    return {
+      url: url.toString(),
+      container: payload.c,
+      filename: payload.f,
+      provider: payload.p,
+      kind: payload.k,
+      ...(headers ? { headers } : {}),
     };
   }
 

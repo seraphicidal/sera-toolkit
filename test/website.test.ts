@@ -28,6 +28,10 @@ describe('Website Legal Pages Content & Compliance', () => {
   const downloaderPath = fileURLToPath(
     new URL('../apps/web/src/components/downloader.tsx', import.meta.url),
   );
+  const advancedOptionsPath = fileURLToPath(
+    new URL('../apps/web/src/components/advanced-options.tsx', import.meta.url),
+  );
+  const apiLibPath = fileURLToPath(new URL('../apps/web/src/lib/api.ts', import.meta.url));
   const itemPickerPath = fileURLToPath(
     new URL('../apps/web/src/components/item-picker.tsx', import.meta.url),
   );
@@ -92,8 +96,11 @@ describe('Website Legal Pages Content & Compliance', () => {
     const pageContent = readFileSync(reportPath, 'utf8');
     expect(pageContent).toContain('force-dynamic');
     expect(pageContent).toContain('LegalReportForm');
-    const content = `${pageContent}\n${readFileSync(reportFormPath, 'utf8')}`;
-    expect(content).toContain('/api/legal/report');
+    const reportFormContent = readFileSync(reportFormPath, 'utf8');
+    const apiLibContent = readFileSync(apiLibPath, 'utf8');
+    const content = `${pageContent}\n${reportFormContent}`;
+    expect(reportFormContent).toContain('submitLegalReport');
+    expect(apiLibContent).toContain('/api/legal/report');
     expect(content).toContain('targetUrl');
     expect(content).toContain('category');
     expect(content).toContain('explanation');
@@ -162,7 +169,7 @@ describe('Website Legal Pages Content & Compliance', () => {
     expect(route).not.toContain('export const PUT');
     expect(route).not.toContain('export const PATCH');
 
-    const downloader = readFileSync(downloaderPath, 'utf8');
+    const downloader = `${readFileSync(downloaderPath, 'utf8')}\n${readFileSync(advancedOptionsPath, 'utf8')}`;
     expect(downloader).toContain('inputMode="text"');
     expect(downloader).not.toContain('inputMode="numeric"');
     expect(downloader).toContain('getServiceInfo');
@@ -178,11 +185,15 @@ describe('Website Legal Pages Content & Compliance', () => {
 
     const healthIndicator = readFileSync(healthIndicatorPath, 'utf8');
     const reportForm = readFileSync(reportFormPath, 'utf8');
+    const apiLib = readFileSync(apiLibPath, 'utf8');
     expect(healthIndicator).toContain('createTimeoutSignal');
     expect(healthIndicator).not.toContain('AbortSignal.any');
     expect(healthIndicator).not.toContain('AbortSignal.timeout');
     expect(healthIndicator).toContain('nextFocus !== null');
-    expect(reportForm).toContain('createTimeoutSignal');
+    expect(reportForm).toContain('submitLegalReport');
+    expect(apiLib).toContain('createTimeoutSignal');
+    expect(apiLib).not.toContain('AbortSignal.any');
+    expect(apiLib).not.toContain('AbortSignal.timeout');
     expect(reportForm).not.toContain('AbortSignal.any');
     expect(reportForm).not.toContain('AbortSignal.timeout');
     expect(reportForm).toContain('setGoodFaithConfirmed(false)');

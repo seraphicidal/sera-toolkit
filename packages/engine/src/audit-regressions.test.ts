@@ -938,7 +938,7 @@ describe('audit pass 2 regressions', () => {
     );
 
     expect(probedArgs).toEqual([
-      'youtube:player_client=web_safari',
+      'youtube:player_client=web_safari;skip=translated_subs',
       'youtubepot-bgutilhttp:base_url=http://potoken:4416',
     ]);
     const plan = resolved.items[0]?.plans[0];

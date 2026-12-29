@@ -178,49 +178,6 @@ export function kindLabel(
   return KIND_LABELS[kind];
 }
 
-export function optionsOfKind(item: MediaItem, kind: SelectableKind): DownloadOption[] {
-  return item.options.filter((option) => option.kind === kind);
-}
-
-export function defaultOption(item: MediaItem, kind: SelectableKind): DownloadOption | undefined {
-  let first: DownloadOption | undefined;
-  for (const option of item.options) {
-    if (option.kind !== kind) continue;
-    if (option.recommended) return option;
-    first ??= option;
-  }
-  return first;
-}
-
-export function optionForItem(
-  item: MediaItem,
-  preferredKind: SelectableKind | undefined,
-  preferredLabel?: string,
-): DownloadOption | undefined {
-  if (preferredKind) {
-    let matched: DownloadOption | undefined;
-    let recommended: DownloadOption | undefined;
-    let first: DownloadOption | undefined;
-    for (const option of item.options) {
-      if (option.kind !== preferredKind) continue;
-      first ??= option;
-      if (option.recommended && !recommended) recommended = option;
-      if (preferredLabel && option.label === preferredLabel && !matched) {
-        matched = option;
-        break;
-      }
-    }
-    const chosen = matched ?? recommended ?? first;
-    if (chosen) return chosen;
-  }
-  let fallback: DownloadOption | undefined;
-  for (const option of item.options) {
-    if (option.recommended) return option;
-    fallback ??= option;
-  }
-  return fallback;
-}
-
 export function initialKind(info: MediaInfo): SelectableKind {
   const first = getInfoIndex(info).items[0];
   const recommended = first?.item.options.find((option) => option.recommended);

@@ -13,18 +13,16 @@ import dev.sera.node.model.RemoteTrimRange
 import dev.sera.node.model.ResolvedItem
 import dev.sera.node.model.ResolvedMedia
 import dev.sera.node.model.ResolvedPlan
+import dev.sera.node.model.SeraJson
 import dev.sera.node.model.TaskExecutionOutcome
 import dev.sera.node.model.TaskProgress
 import dev.sera.node.model.isValidTaskId
 import dev.sera.node.model.planKey
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -36,37 +34,29 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import okhttp3.HttpUrl
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.coroutines.ContinuationInterceptor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToLong
 
 private const val DOWNLOAD_SHARE = 0.85
-private const val NODE_DOWNLOAD_SCALE = 0.85
-private const val RESOLVE_CACHE_TTL_MS = 5 * 60_000L
-private const val RESOLVE_CACHE_MAX_ENTRIES = 20
-private const val RESOLVE_CACHE_MAX_JSON_BYTES = 8L * 1024L * 1024L
 private const val SECTION_STARTUP_GRACE_MS = 45_000L
 private const val SECTION_STALL_MS = 20_000L
 private const val DEFAULT_MAX_DURATION_SECONDS = 4 * 60 * 60
-private const val MAX_WIRE_ITEMS = 200
-private const val MAX_WIRE_PLANS_PER_ITEM = 64
-private const val MAX_WIRE_SUBTITLES_PER_ITEM = 100
-private const val MAX_WIRE_EXTRACTOR_ARGS = 20
 private val VALID_SUBTITLE_LANG = Regex("""^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$""")
-private val SAFE_WIRE_USE_EXTRACTORS = Regex("""^[A-Za-z0-9][A-Za-z0-9_.:,+-]{0,99}$""")
-private val SAFE_WIRE_SELECTOR = Regex("""^[A-Za-z0-9_+.*\[\]=!<>~^:,\s/-]{1,500}$""")
 private val VALID_AUDIO_ID = Regex("""^[A-Za-z0-9_.-]+$""")
+private val VALID_SINGLE_FORMAT_ID = Regex("""^[A-Za-z0-9_.-]+$""")
+private val SAFE_DIRECT_FORMAT_HEADERS = setOf("user-agent", "referer", "origin", "accept", "accept-language")
 private val VALIDATED_AUDIO_VIDEO_EXTS = setOf(
     "mp4",
     "webm",
@@ -97,18 +87,9 @@ data class MatchedSelection(
     val plan: ResolvedPlan,
 )
 
-private data class CachedResolution(
-    val result: ExtractorResolveResult,
-    val resolvedAtNs: Long,
-    val degraded: Boolean,
-    val jsonBytes: Long,
-)
-
-private class InFlightResolve(
-    val job: Job,
-    val deferred: CompletableDeferred<ExtractorResolveResult>,
-    val cancelled: AtomicBoolean = AtomicBoolean(false),
-    val waiters: AtomicInteger = AtomicInteger(1),
+private data class DirectFormatCandidate(
+    val url: String,
+    val headers: Map<String, String>,
 )
 
 private sealed interface ItemExecutionResult {
@@ -126,6 +107,7 @@ private sealed interface ItemExecutionResult {
         val item: ResolvedItem,
         val requestedPlan: ResolvedPlan,
         val subtitleFile: File? = null,
+        val probedValid: Boolean = false,
     ) : ItemExecutionResult
 }
 
@@ -187,11 +169,7 @@ class SeraNodeTaskRunner(
     ).associateBy { it.id }
 
     private val ffmpegProcessor = FfmpegMediaProcessor(executor)
-    private val resolveCacheLock = Any()
-    private val resolveCache = LinkedHashMap<String, CachedResolution>(24, 0.75f, true)
-    private var resolveCacheBytes = 0L
-    private val inFlightLock = Any()
-    private val inFlightResolves = ConcurrentHashMap<String, InFlightResolve>()
+    private val resolveCache = ResolveCache()
 
     override suspend fun executeTask(
         task: RemoteTask,
@@ -298,24 +276,6 @@ class SeraNodeTaskRunner(
     private fun extractorFor(providerId: String): YtdlpBaseExtractor? =
         extractorsById[providerId.lowercase()]
 
-    private fun buildResolveCacheKey(
-        extractorId: String,
-        canonical: HttpUrl,
-        config: NodeRuntimeConfig,
-        hotConfig: ProviderHotConfig?,
-    ): String {
-        val fingerprint = when (extractorId) {
-            "instagram" -> {
-                val igHot = hotConfig?.instagram
-                "ig:${shortHash(config.instagramSessionId.orEmpty())}|${igHot?.webApiAppId.orEmpty()}|${igHot?.userAgent.orEmpty()}|${igHot?.cdnHosts.orEmpty().joinToString(",")}|${igHot?.strategyOrder.orEmpty().joinToString(",")}"
-            }
-            "youtube" -> "yt:${config.youtubePlayerClients.orEmpty()}|${config.youtubePotProviderUrl.orEmpty()}|${hotConfig?.youtube?.playerClients.orEmpty().joinToString(",")}|${hotConfig?.youtube?.potProviderUrl.orEmpty()}|${hotConfig?.youtube?.extraArgs.orEmpty().joinToString("\u001F")}|${hotConfig?.youtube?.remoteComponents.orEmpty().joinToString(",")}"
-            "reddit" -> "rd:${config.redditClientId.orEmpty()}|${shortHash(config.redditClientSecret.orEmpty())}"
-            else -> ""
-        }
-        return "$extractorId|$canonical|${config.allowPrivateAddresses}|$fingerprint"
-    }
-
     private suspend fun resolveWithCache(
         extractor: YtdlpBaseExtractor,
         canonical: HttpUrl,
@@ -324,100 +284,24 @@ class SeraNodeTaskRunner(
         requireSession: Boolean,
         isCancelled: () -> Boolean,
     ): ExtractorResolveResult {
-        if (isCancelled()) throw seraError(SeraErrorCode.CANCELLED)
-        val cacheKey = buildResolveCacheKey(extractor.id, canonical, config, hotConfig)
-        val ttlNs = TimeUnit.MILLISECONDS.toNanos(RESOLVE_CACHE_TTL_MS)
-        val nowNs = System.nanoTime()
-        synchronized(resolveCacheLock) {
-            val cached = resolveCache[cacheKey]
-            if (cached != null) {
-                if (nowNs - cached.resolvedAtNs < ttlNs) {
-                    if (!cached.degraded || !requireSession) {
-                        return cached.result
-                    }
-                } else {
-                    resolveCache.remove(cacheKey)
-                    resolveCacheBytes = (resolveCacheBytes - cached.jsonBytes).coerceAtLeast(0L)
-                }
-            }
-        }
-
-        val inFlightKey = "$cacheKey|reqSess=$requireSession"
-        val callerDispatcher = currentCoroutineContext()[ContinuationInterceptor] ?: Dispatchers.Default
-        val entry: InFlightResolve
-        var startJob = false
-        synchronized(inFlightLock) {
-            val existing = inFlightResolves[inFlightKey]
-            if (existing != null && !existing.cancelled.get() && !existing.deferred.isCompleted) {
-                existing.waiters.incrementAndGet()
-                entry = existing
-            } else {
-                val entryCancelled = AtomicBoolean(false)
-                val deferred = CompletableDeferred<ExtractorResolveResult>()
-                val scope = CoroutineScope(SupervisorJob() + callerDispatcher)
-                lateinit var created: InFlightResolve
-                val job = scope.launch(start = CoroutineStart.LAZY) {
-                    try {
-                        val resolved = executeResolveAndCache(
-                            cacheKey = cacheKey,
-                            ttlNs = ttlNs,
-                            extractor = extractor,
-                            canonical = canonical,
-                            config = config,
-                            hotConfig = hotConfig,
-                            requireSession = requireSession,
-                            isCancelled = { entryCancelled.get() },
-                        )
-                        deferred.complete(resolved)
-                    } catch (cancelled: CancellationException) {
-                        deferred.cancel(cancelled)
-                        throw cancelled
-                    } catch (error: Throwable) {
-                        deferred.completeExceptionally(error)
-                    } finally {
-                        synchronized(inFlightLock) {
-                            if (inFlightResolves[inFlightKey] === created) {
-                                inFlightResolves.remove(inFlightKey)
-                            }
-                        }
-                    }
-                }
-                created = InFlightResolve(
-                    job = job,
-                    deferred = deferred,
-                    cancelled = entryCancelled,
-                    waiters = AtomicInteger(1),
-                )
-                inFlightResolves[inFlightKey] = created
-                entry = created
-                startJob = true
-            }
-        }
-        if (startJob) {
-            entry.job.start()
-        }
-        return try {
-            entry.deferred.await()
-        } finally {
-            val remaining = entry.waiters.decrementAndGet()
-            if (remaining <= 0 && !entry.deferred.isCompleted) {
-                synchronized(inFlightLock) {
-                    if (entry.waiters.get() <= 0 && !entry.deferred.isCompleted) {
-                        entry.cancelled.set(true)
-                        if (inFlightResolves[inFlightKey] === entry) {
-                            inFlightResolves.remove(inFlightKey)
-                        }
-                        entry.job.cancel()
-                        entry.deferred.cancel()
-                    }
-                }
-            }
+        val cacheKey = resolveCache.buildKey(extractor.id, canonical, config, hotConfig)
+        return resolveCache.getOrResolve(
+            cacheKey = cacheKey,
+            requireSession = requireSession,
+            isCancelled = isCancelled,
+        ) { entryCancelled ->
+            executeResolve(
+                extractor = extractor,
+                canonical = canonical,
+                config = config,
+                hotConfig = hotConfig,
+                requireSession = requireSession,
+                isCancelled = entryCancelled,
+            )
         }
     }
 
-    private suspend fun executeResolveAndCache(
-        cacheKey: String,
-        ttlNs: Long,
+    private suspend fun executeResolve(
         extractor: YtdlpBaseExtractor,
         canonical: HttpUrl,
         config: NodeRuntimeConfig,
@@ -477,52 +361,13 @@ class SeraNodeTaskRunner(
             }
         }
 
-        val wasDegraded = result.media.metadata?.get("degraded") != null
-
-        val sanitizedResult = result.copy(
+        return result.copy(
             media = sanitizeResolvedMedia(
                 media = result.media,
                 allowPrivateAddresses = config.allowPrivateAddresses,
                 fallbackUrl = canonical.toString(),
             ),
         )
-        val rawBytes = (sanitizedResult.rawInfoJson?.length?.toLong() ?: 0L) * 2L
-        val storedResult = if (rawBytes > RESOLVE_CACHE_MAX_JSON_BYTES) {
-            sanitizedResult.copy(rawInfoJson = null)
-        } else {
-            sanitizedResult
-        }
-        val storedBytes = if (storedResult.rawInfoJson != null) rawBytes else 0L
-        val storeTimeNs = System.nanoTime()
-        synchronized(resolveCacheLock) {
-            val iter = resolveCache.entries.iterator()
-            while (iter.hasNext()) {
-                val entry = iter.next()
-                if (storeTimeNs - entry.value.resolvedAtNs >= ttlNs) {
-                    resolveCacheBytes = (resolveCacheBytes - entry.value.jsonBytes).coerceAtLeast(0L)
-                    iter.remove()
-                }
-            }
-            resolveCache.remove(cacheKey)?.let { previous ->
-                resolveCacheBytes = (resolveCacheBytes - previous.jsonBytes).coerceAtLeast(0L)
-            }
-            while (
-                resolveCache.isNotEmpty() &&
-                (resolveCache.size >= RESOLVE_CACHE_MAX_ENTRIES || resolveCacheBytes + storedBytes > RESOLVE_CACHE_MAX_JSON_BYTES)
-            ) {
-                val eldest = resolveCache.entries.iterator().next()
-                resolveCacheBytes = (resolveCacheBytes - eldest.value.jsonBytes).coerceAtLeast(0L)
-                resolveCache.remove(eldest.key)
-            }
-            resolveCache[cacheKey] = CachedResolution(
-                result = storedResult,
-                resolvedAtNs = storeTimeNs,
-                degraded = wasDegraded,
-                jsonBytes = storedBytes,
-            )
-            resolveCacheBytes += storedBytes
-        }
-        return sanitizedResult
     }
 
     private suspend fun runJobTask(
@@ -570,6 +415,13 @@ class SeraNodeTaskRunner(
         }
         val scratchDir = File(workspaceDir, "work")
         val outputDir = File(workspaceDir, "out")
+        val rawInfoJsonRoot: JsonObject? = if (!resolveResult.rawInfoJson.isNullOrEmpty()) {
+            withContext(Dispatchers.Default) {
+                runCatching { SeraJson.parseToJsonElement(resolveResult.rawInfoJson) as? JsonObject }.getOrNull()
+            }
+        } else {
+            null
+        }
         val sharedInfoJsonPath: File? = withContext(Dispatchers.IO) {
             val needsInfoJson = !resolveResult.rawInfoJson.isNullOrEmpty() &&
                 matched.any { pair ->
@@ -620,6 +472,7 @@ class SeraNodeTaskRunner(
                                 task = task,
                                 resolved = resolved,
                                 sharedInfoJsonPath = sharedInfoJsonPath,
+                                rawInfoJsonRoot = rawInfoJsonRoot,
                                 trim = trim,
                                 subtitles = subtitles,
                                 config = config,
@@ -637,6 +490,7 @@ class SeraNodeTaskRunner(
                 }.awaitAll()
             }
 
+            val verifiedPaths = HashSet<String>()
             val produced = withContext(Dispatchers.IO) {
                 val taken = HashSet<String>()
                 val out = ArrayList<ProducedFile>(totalFiles * 2)
@@ -664,6 +518,9 @@ class SeraNodeTaskRunner(
                             )
                             val dest = File(outputDir, name)
                             moveFile(res.file, dest)
+                            if (res.probedValid) {
+                                verifiedPaths.add(dest.absolutePath)
+                            }
                             out.add(
                                 ProducedFile(
                                     name = name,
@@ -698,7 +555,7 @@ class SeraNodeTaskRunner(
                 scratchDir.deleteRecursively()
                 out
             }
-            validateProduced(produced, config.maxFilesizeBytes, isCancelled)
+            validateProduced(produced, config.maxFilesizeBytes, verifiedPaths, isCancelled)
 
             if (produced.isEmpty()) {
                 throw seraError(SeraErrorCode.MEDIA_UNAVAILABLE, detail = "job produced no files")
@@ -722,6 +579,7 @@ class SeraNodeTaskRunner(
         task: RemoteTask,
         resolved: ResolvedMedia,
         sharedInfoJsonPath: File?,
+        rawInfoJsonRoot: JsonObject?,
         trim: RemoteTrimRange?,
         subtitles: RemoteSubtitleSpec?,
         config: NodeRuntimeConfig,
@@ -741,6 +599,7 @@ class SeraNodeTaskRunner(
                 plan = plan,
                 scratchDir = scratchDir,
                 index = index,
+                sharedInfoJsonPath = sharedInfoJsonPath,
                 subtitles = subtitles,
                 config = config,
                 hotConfig = hotConfig,
@@ -768,13 +627,14 @@ class SeraNodeTaskRunner(
             }
 
             try {
-                val (downloaded, usedPlan) = fetchWithFallback(
+                val (downloaded, usedPlan, trimmedByFfmpeg) = fetchWithFallback(
                     scratchDir = scratchDir,
                     resolved = resolved,
                     item = item,
                     requestedPlan = plan,
                     index = index,
                     sharedInfoJsonPath = sharedInfoJsonPath,
+                    rawInfoJsonRoot = rawInfoJsonRoot,
                     trim = trim,
                     embedSubtitles = subtitles?.takeIf { it.format == "embed" },
                     config = config,
@@ -783,26 +643,54 @@ class SeraNodeTaskRunner(
                     onFraction = onFraction,
                 )
 
+                var verifiedByFfmpeg = trimmedByFfmpeg
+                var alreadyTagged = false
+
                 val converted = if (usedPlan.convert != null) {
-                    val out = convertOne(
-                        input = downloaded,
-                        spec = usedPlan.convert,
-                        scratchDir = scratchDir,
-                        index = index,
-                        durationSeconds = item.duration,
-                        config = config,
-                        isCancelled = isCancelled,
-                        onFraction = onFraction,
-                    )
+                    val canCombineAudioTag = usedPlan.kind == "audio" &&
+                        usedPlan.convert is ConversionSpec.Audio &&
+                        usedPlan.convert.container.lowercase() in TAGGABLE_AUDIO
+                    val combinedTags = if (canCombineAudioTag) {
+                        MediaAudioTags(
+                            title = item.tags?.track ?: item.title ?: resolved.title,
+                            artist = item.tags?.artist ?: resolved.author,
+                            album = item.tags?.album,
+                        )
+                    } else {
+                        null
+                    }
+                    val combinedCover = if (canCombineAudioTag) coverDeferred?.await() else null
+                    val out = try {
+                        convertOne(
+                            input = downloaded,
+                            spec = usedPlan.convert,
+                            scratchDir = scratchDir,
+                            index = index,
+                            durationSeconds = item.duration,
+                            config = config,
+                            tags = combinedTags,
+                            coverPath = combinedCover,
+                            isCancelled = isCancelled,
+                            onFraction = onFraction,
+                        )
+                    } finally {
+                        if (canCombineAudioTag) {
+                            withContext(NonCancellable + Dispatchers.IO) {
+                                File(scratchDir, "cover-$index").deleteRecursively()
+                            }
+                        }
+                    }
                     if (out != downloaded) {
                         withContext(Dispatchers.IO) { downloaded.delete() }
+                        verifiedByFfmpeg = true
                     }
+                    if (canCombineAudioTag) alreadyTagged = true
                     out
                 } else {
                     downloaded
                 }
 
-                val finished = if (usedPlan.kind == "audio") {
+                val finished = if (usedPlan.kind == "audio" && !alreadyTagged) {
                     val preparedCover = coverDeferred?.await()
                     val tagged = tagOne(
                         input = converted,
@@ -817,10 +705,11 @@ class SeraNodeTaskRunner(
                     )
                     if (tagged != converted) {
                         withContext(Dispatchers.IO) { converted.delete() }
+                        verifiedByFfmpeg = true
                     }
                     tagged
                 } else {
-                    coverDeferred?.cancel()
+                    if (!alreadyTagged) coverDeferred?.cancel()
                     converted
                 }
 
@@ -833,6 +722,7 @@ class SeraNodeTaskRunner(
                         plan = usedPlan,
                         scratchDir = scratchDir,
                         index = index,
+                        sharedInfoJsonPath = sharedInfoJsonPath,
                         subtitles = subtitles,
                         config = config,
                         hotConfig = hotConfig,
@@ -848,6 +738,7 @@ class SeraNodeTaskRunner(
                     item = item,
                     requestedPlan = plan,
                     subtitleFile = subtitleFile,
+                    probedValid = verifiedByFfmpeg,
                 )
             } catch (error: Throwable) {
                 coverDeferred?.cancel()
@@ -856,6 +747,12 @@ class SeraNodeTaskRunner(
         }
     }
 
+    private data class FetchedMediaFile(
+        val file: File,
+        val plan: ResolvedPlan,
+        val verifiedByFfmpeg: Boolean,
+    )
+
     private suspend fun fetchWithFallback(
         scratchDir: File,
         resolved: ResolvedMedia,
@@ -863,24 +760,26 @@ class SeraNodeTaskRunner(
         requestedPlan: ResolvedPlan,
         index: Int,
         sharedInfoJsonPath: File?,
+        rawInfoJsonRoot: JsonObject?,
         trim: RemoteTrimRange?,
         embedSubtitles: RemoteSubtitleSpec?,
         config: NodeRuntimeConfig,
         hotConfig: ProviderHotConfig?,
         isCancelled: () -> Boolean,
         onFraction: suspend (Double, String, Long?, Long?, Double?, Double?) -> Unit,
-    ): Pair<File, ResolvedPlan> {
+    ): FetchedMediaFile {
         val candidates = listOf(requestedPlan) + lowerQualityAlternatives(item, requestedPlan)
         for (attempt in candidates.indices) {
             val candidate = candidates[attempt]
             try {
-                val path = fetchOne(
+                val (path, verified) = fetchOne(
                     scratchDir = scratchDir,
                     resolved = resolved,
                     item = item,
                     plan = candidate,
                     index = index,
                     sharedInfoJsonPath = sharedInfoJsonPath,
+                    rawInfoJsonRoot = rawInfoJsonRoot,
                     trim = trim,
                     embedSubtitles = embedSubtitles,
                     config = config,
@@ -888,7 +787,7 @@ class SeraNodeTaskRunner(
                     isCancelled = isCancelled,
                     onFraction = onFraction,
                 )
-                return path to candidate
+                return FetchedMediaFile(file = path, plan = candidate, verifiedByFfmpeg = verified)
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
                 val failure = classifyFailure(error)
@@ -899,6 +798,70 @@ class SeraNodeTaskRunner(
         throw seraError(SeraErrorCode.MEDIA_UNAVAILABLE, detail = "no format could be fetched")
     }
 
+    private fun findDirectFormatCandidate(
+        rawRoot: JsonObject?,
+        item: ResolvedItem,
+        fetchPlan: FetchPlan.Ytdlp,
+        allowPrivateAddresses: Boolean,
+    ): DirectFormatCandidate? {
+        if (rawRoot == null) return null
+        if (fetchPlan.merge != null || fetchPlan.remux != null || fetchPlan.audio != null) return null
+        val selector = fetchPlan.selector.trim()
+        if (!VALID_SINGLE_FORMAT_ID.matches(selector)) return null
+
+        val entryObj: JsonObject = run {
+            val entries = rawRoot["entries"] as? JsonArray
+            if (entries != null && entries.isNotEmpty()) {
+                val bySourceId = item.sourceId?.let { targetId ->
+                    entries.firstNotNullOfOrNull { el ->
+                        val o = el as? JsonObject ?: return@firstNotNullOfOrNull null
+                        if (o["id"].asStr() == targetId) o else null
+                    }
+                }
+                bySourceId ?: (entries.getOrNull(item.index) as? JsonObject) ?: return null
+            } else {
+                rawRoot
+            }
+        }
+
+        val formatObj: JsonObject? = run {
+            val formats = entryObj["formats"] as? JsonArray
+            if (formats != null) {
+                formats.firstNotNullOfOrNull { el ->
+                    val o = el as? JsonObject ?: return@firstNotNullOfOrNull null
+                    if (o["format_id"].asStr() == selector) o else null
+                }
+            } else if (entryObj["format_id"].asStr() == selector) {
+                entryObj
+            } else {
+                null
+            }
+        }
+        formatObj ?: return null
+
+        val protocol = (formatObj["protocol"].asStr() ?: "https").lowercase()
+        if (protocol != "https" && protocol != "http") return null
+        val rawUrl = formatObj["url"].asStr() ?: return null
+        val safeUrl = validateProviderUrl(rawUrl, allowPrivateAddresses = allowPrivateAddresses) ?: return null
+
+        val headers = LinkedHashMap<String, String>()
+        val rawHeaders = formatObj["http_headers"] as? JsonObject
+        if (rawHeaders != null) {
+            for ((k, v) in rawHeaders) {
+                val lower = k.lowercase()
+                if (lower !in SAFE_DIRECT_FORMAT_HEADERS) continue
+                val value = (v as? JsonPrimitive)?.contentOrNull?.trim() ?: continue
+                if (value.isNotEmpty() && '\r' !in value && '\n' !in value) {
+                    headers[k] = value
+                }
+            }
+        }
+        fetchPlan.headers?.referer?.takeIf { it.isNotBlank() }?.let { headers["Referer"] = it }
+        fetchPlan.headers?.origin?.takeIf { it.isNotBlank() }?.let { headers["Origin"] = it }
+        fetchPlan.headers?.userAgent?.takeIf { it.isNotBlank() }?.let { headers["User-Agent"] = it }
+        return DirectFormatCandidate(url = safeUrl, headers = headers)
+    }
+
     private suspend fun fetchOne(
         scratchDir: File,
         resolved: ResolvedMedia,
@@ -906,13 +869,14 @@ class SeraNodeTaskRunner(
         plan: ResolvedPlan,
         index: Int,
         sharedInfoJsonPath: File?,
+        rawInfoJsonRoot: JsonObject?,
         trim: RemoteTrimRange?,
         embedSubtitles: RemoteSubtitleSpec?,
         config: NodeRuntimeConfig,
         hotConfig: ProviderHotConfig?,
         isCancelled: () -> Boolean,
         onFraction: suspend (Double, String, Long?, Long?, Double?, Double?) -> Unit,
-    ): File {
+    ): Pair<File, Boolean> {
         val itemScratch = File(scratchDir, "sel-$index")
         withContext(Dispatchers.IO) { itemScratch.mkdirs() }
         val loadInfoJsonPath: File? = sharedInfoJsonPath
@@ -997,7 +961,7 @@ class SeraNodeTaskRunner(
                 onFraction(frac, step, p.bytesDownloaded, p.bytesTotal, p.speedBytesPerSecond, p.etaSeconds)
             }
             val fetched = withContext(Dispatchers.IO) { renameToActualFormat(destination, plan.container) }
-            if (trim == null) return fetched
+            if (trim == null) return fetched to false
 
             onFraction(DOWNLOAD_SHARE, "Trimming", null, null, null, null)
             val ext = fetched.extension.ifEmpty { plan.container }
@@ -1011,10 +975,81 @@ class SeraNodeTaskRunner(
                 isCancelled = isCancelled,
             )
             withContext(Dispatchers.IO) { fetched.delete() }
-            return trimmed
+            return trimmed to true
         }
 
         val fetchPlan = plan.fetch as FetchPlan.Ytdlp
+
+        if (trim == null && embedSubtitles == null) {
+            val directCandidate = findDirectFormatCandidate(
+                rawRoot = rawInfoJsonRoot,
+                item = item,
+                fetchPlan = fetchPlan,
+                allowPrivateAddresses = config.allowPrivateAddresses,
+            )
+            if (directCandidate != null) {
+                val directDest = File(itemScratch, "media.${plan.container}")
+                val fastResult = try {
+                    val resultRef = AtomicReference<DirectDownloadProgress?>(null)
+                    coroutineScope {
+                        val pumpJob = launch {
+                            while (isActive) {
+                                delay(500L)
+                                val p = resultRef.get() ?: continue
+                                val frac = if (p.bytesTotal != null && p.bytesTotal > 0L) {
+                                    (p.bytesDownloaded.toDouble() / p.bytesTotal.toDouble()).coerceIn(0.0, 1.0) * DOWNLOAD_SHARE
+                                } else {
+                                    0.0
+                                }
+                                onFraction(frac, step, p.bytesDownloaded, p.bytesTotal, p.speedBytesPerSecond, p.etaSeconds)
+                            }
+                        }
+                        try {
+                            httpFetcher.downloadDirectWithHeaders(
+                                url = directCandidate.url,
+                                destination = directDest,
+                                maxBytes = config.maxFilesizeBytes,
+                                timeoutMs = timeoutMs,
+                                headers = directCandidate.headers,
+                                allowPrivateAddresses = config.allowPrivateAddresses,
+                                isCancelled = isCancelled,
+                                onProgress = { progress -> resultRef.set(progress) },
+                            )
+                        } finally {
+                            pumpJob.cancel()
+                        }
+                    }
+                    resultRef.get()?.let { p ->
+                        val frac = if (p.bytesTotal != null && p.bytesTotal > 0L) {
+                            (p.bytesDownloaded.toDouble() / p.bytesTotal.toDouble()).coerceIn(0.0, 1.0) * DOWNLOAD_SHARE
+                        } else {
+                            DOWNLOAD_SHARE
+                        }
+                        onFraction(frac, step, p.bytesDownloaded, p.bytesTotal, p.speedBytesPerSecond, p.etaSeconds)
+                    }
+                    val head = withContext(Dispatchers.IO) { headOf(directDest) }
+                    if (directDest.length() > 0L && sniffTextImposter(head) == null && !isExecutableHeader(head)) {
+                        withContext(Dispatchers.IO) { renameToActualFormat(directDest, plan.container) }
+                    } else {
+                        withContext(Dispatchers.IO) { directDest.delete() }
+                        null
+                    }
+                } catch (cancelled: CancellationException) {
+                    withContext(NonCancellable + Dispatchers.IO) { directDest.delete() }
+                    throw cancelled
+                } catch (error: Throwable) {
+                    withContext(NonCancellable + Dispatchers.IO) { directDest.delete() }
+                    if (isCancelled() || (error is SeraException && error.code == SeraErrorCode.CANCELLED)) {
+                        throw error
+                    }
+                    null
+                }
+                if (fastResult != null) {
+                    return fastResult to false
+                }
+            }
+        }
+
         val target = fetchPlan.target ?: resolved.url
         val youtubeExtra = if (resolved.provider == "youtube") hotConfig?.youtube?.extraArgs.orEmpty() else emptyList()
         val youtubeRemoteComponents = if (resolved.provider == "youtube") {
@@ -1163,7 +1198,7 @@ class SeraNodeTaskRunner(
 
         if (trim == null) {
             downloadWithSameHeight()
-            return withContext(Dispatchers.IO) { findSingleFile(itemScratch) }
+            return withContext(Dispatchers.IO) { findSingleFile(itemScratch) } to false
         }
 
         val stalled = AtomicBoolean(false)
@@ -1199,7 +1234,7 @@ class SeraNodeTaskRunner(
             }
         }
 
-        if (sectionOk != null) return sectionOk
+        if (sectionOk != null) return sectionOk to true
 
         downloadWithSameHeight()
         val full = withContext(Dispatchers.IO) { findSingleFile(itemScratch) }
@@ -1215,7 +1250,7 @@ class SeraNodeTaskRunner(
             isCancelled = isCancelled,
         )
         withContext(Dispatchers.IO) { full.delete() }
-        return trimmed
+        return trimmed to true
     }
 
     private suspend fun convertOne(
@@ -1225,11 +1260,14 @@ class SeraNodeTaskRunner(
         index: Int,
         durationSeconds: Double?,
         config: NodeRuntimeConfig,
+        tags: MediaAudioTags? = null,
+        coverPath: File? = null,
         isCancelled: () -> Boolean,
         onFraction: suspend (Double, String, Long?, Long?, Double?, Double?) -> Unit,
     ): File {
         val target = targetExtension(spec)
-        val output = File(File(scratchDir, "sel-$index"), "converted.$target")
+        val itemDir = File(scratchDir, "sel-$index")
+        val output = File(itemDir, "converted.$target")
         val step = "Converting to ${target.uppercase()}"
         onFraction(DOWNLOAD_SHARE, step, null, null, null, null)
 
@@ -1259,6 +1297,9 @@ class SeraNodeTaskRunner(
                     durationSeconds = durationSeconds,
                     maxOutputBytes = config.maxFilesizeBytes,
                     timeoutMs = config.jobTimeoutSeconds.toLong() * 1000L,
+                    tags = tags,
+                    coverPath = coverPath,
+                    scratchDir = if (tags != null || coverPath != null) itemDir else null,
                     isCancelled = isCancelled,
                     onProgress = { pct -> lastPctRef.set(pct) },
                 )
@@ -1367,6 +1408,7 @@ class SeraNodeTaskRunner(
         plan: ResolvedPlan,
         scratchDir: File,
         index: Int,
+        sharedInfoJsonPath: File?,
         subtitles: RemoteSubtitleSpec,
         config: NodeRuntimeConfig,
         hotConfig: ProviderHotConfig?,
@@ -1394,28 +1436,43 @@ class SeraNodeTaskRunner(
         } else {
             baseExtractorArgs
         }
-        return executor.downloadSubtitles(
-            YtdlpSubtitleOptions(
-                url = targetUrl,
-                workdir = subDir,
-                lang = subtitles.lang,
-                auto = subtitles.auto,
-                format = if (subtitles.format == "vtt") "vtt" else "srt",
-                timeoutMs = min(config.jobTimeoutSeconds.toLong() * 1000L, 120_000L),
-                playlistItem = resolvePlaylistItem(resolved, item, fetchPlan),
-                extractorArgs = effectiveExtractorArgs,
-                extraArgs = youtubeExtra,
-                remoteComponents = youtubeRemoteComponents,
-                useExtractors = fetchPlan?.useExtractors,
-                allowPrivateAddresses = config.allowPrivateAddresses,
-                isCancelled = isCancelled,
-            ),
+        val baseOpts = YtdlpSubtitleOptions(
+            url = targetUrl,
+            workdir = subDir,
+            lang = subtitles.lang,
+            auto = subtitles.auto,
+            format = if (subtitles.format == "vtt") "vtt" else "srt",
+            timeoutMs = min(config.jobTimeoutSeconds.toLong() * 1000L, 120_000L),
+            playlistItem = resolvePlaylistItem(resolved, item, fetchPlan),
+            extractorArgs = effectiveExtractorArgs,
+            extraArgs = youtubeExtra,
+            remoteComponents = youtubeRemoteComponents,
+            useExtractors = fetchPlan?.useExtractors,
+            loadInfoJsonPath = sharedInfoJsonPath,
+            allowPrivateAddresses = config.allowPrivateAddresses,
+            isCancelled = isCancelled,
         )
+        if (sharedInfoJsonPath != null) {
+            try {
+                return executor.downloadSubtitles(baseOpts)
+            } catch (error: Throwable) {
+                if (error is CancellationException) throw error
+                if (isCancelled() || (error is SeraException && error.code == SeraErrorCode.CANCELLED)) {
+                    throw error
+                }
+                withContext(Dispatchers.IO) {
+                    subDir.deleteRecursively()
+                    subDir.mkdirs()
+                }
+            }
+        }
+        return executor.downloadSubtitles(baseOpts.copy(loadInfoJsonPath = null))
     }
 
     private suspend fun validateProduced(
         produced: List<ProducedFile>,
         maxFilesizeBytes: Long,
+        verifiedPaths: Set<String>,
         isCancelled: () -> Boolean,
     ) {
         var totalBytes = 0L
@@ -1469,7 +1526,7 @@ class SeraNodeTaskRunner(
                     )
                 }
             }
-            if (ext in VALIDATED_AUDIO_VIDEO_EXTS) {
+            if (ext in VALIDATED_AUDIO_VIDEO_EXTS && fileInfo.filePath !in verifiedPaths) {
                 toProbe.add(fileInfo)
             }
         }
@@ -1869,155 +1926,3 @@ private fun stepForPostprocessor(name: String, plan: ResolvedPlan): String =
         "MoveFiles" -> "Finishing up"
         else -> "Processing"
     }
-
-private fun shortHash(value: String): String {
-    if (value.isEmpty()) return ""
-    val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
-    return digest.take(8).joinToString("") { "%02x".format(it) }
-}
-
-private val SAFE_USER_AGENT = Regex("""^[\x20-\x7e]{1,512}$""")
-
-private fun sanitizeFetchHeaders(
-    headers: dev.sera.node.model.FetchHeaders?,
-    allowPrivateAddresses: Boolean,
-): dev.sera.node.model.FetchHeaders? {
-    if (headers == null) return null
-    val referer = validateProviderUrl(headers.referer, allowPrivateAddresses = allowPrivateAddresses)
-    val origin = validateProviderUrl(headers.origin, allowPrivateAddresses = allowPrivateAddresses)
-        ?.takeIf { it.length <= 512 }
-    val userAgent = headers.userAgent?.trim()?.takeIf {
-        it.isNotEmpty() && !it.startsWith("-") && SAFE_USER_AGENT.matches(it)
-    }
-    if (referer == null && origin == null && userAgent == null) return null
-    return dev.sera.node.model.FetchHeaders(
-        referer = referer,
-        origin = origin,
-        userAgent = userAgent,
-    )
-}
-
-fun sanitizeResolvedMedia(
-    media: ResolvedMedia,
-    allowPrivateAddresses: Boolean = false,
-    fallbackUrl: String? = null,
-): ResolvedMedia {
-    val sanitizedMediaUrl = validateProviderUrl(media.url, allowPrivateAddresses = allowPrivateAddresses)
-        ?: fallbackUrl?.let { validateProviderUrl(it, allowPrivateAddresses = allowPrivateAddresses) }
-        ?: throw seraError(
-            SeraErrorCode.INVALID_URL,
-            detail = "resolved media url violates wire contract",
-        )
-    val sanitizedItems = media.items.mapNotNull { item ->
-        val sanitizedSubtitles = item.subtitles?.mapNotNull { track ->
-            val lang = track.lang.trim().take(40)
-            if (!VALID_SUBTITLE_LANG.matches(lang)) {
-                null
-            } else {
-                track.copy(
-                    lang = lang,
-                    label = track.label.trim().take(100).ifEmpty { lang },
-                )
-            }
-        }?.take(MAX_WIRE_SUBTITLES_PER_ITEM)?.ifEmpty { null }
-        val sanitizedPlans = item.plans.mapNotNull { plan ->
-            val sanitizedFetch = when (val fetch = plan.fetch) {
-                is FetchPlan.Ytdlp -> {
-                    val cleanSelector = fetch.selector.trim()
-                    if (
-                        cleanSelector.isEmpty() ||
-                        cleanSelector.startsWith("-") ||
-                        !SAFE_WIRE_SELECTOR.matches(cleanSelector)
-                    ) {
-                        return@mapNotNull null
-                    }
-                    val rawTarget = fetch.target?.trim()?.ifEmpty { null }
-                    val cleanTarget = if (rawTarget != null) {
-                        validateProviderUrl(rawTarget, allowPrivateAddresses = allowPrivateAddresses)
-                            ?: return@mapNotNull null
-                    } else {
-                        null
-                    }
-                    val safeHeaders = sanitizeFetchHeaders(fetch.headers, allowPrivateAddresses)
-                    fetch.copy(
-                        selector = cleanSelector,
-                        extractorArgs = fetch.extractorArgs
-                            ?.map { it.trim() }
-                            ?.filter { YtdlpCommandBuilder.isSafeWireExtractorArg(it) }
-                            ?.take(MAX_WIRE_EXTRACTOR_ARGS)
-                            ?.ifEmpty { null },
-                        target = cleanTarget,
-                        useExtractors = fetch.useExtractors?.trim()?.takeIf { SAFE_WIRE_USE_EXTRACTORS.matches(it) },
-                        headers = safeHeaders,
-                    )
-                }
-                is FetchPlan.Direct -> {
-                    val safeDirectUrl = validateProviderUrl(
-                        fetch.url,
-                        allowPrivateAddresses = allowPrivateAddresses,
-                    ) ?: return@mapNotNull null
-                    fetch.copy(
-                        url = safeDirectUrl,
-                        headers = sanitizeFetchHeaders(fetch.headers, allowPrivateAddresses),
-                    )
-                }
-            }
-            plan.copy(
-                label = plan.label.trim().take(64).ifEmpty { plan.container.uppercase() },
-                detail = plan.detail?.trim()?.take(500)?.ifEmpty { null },
-                width = plan.width?.takeIf { it > 0 },
-                height = plan.height?.takeIf { it > 0 },
-                fps = plan.fps?.takeIf { it.isFinite() && it > 0.0 },
-                audioBitrateKbps = plan.audioBitrateKbps?.takeIf { it.isFinite() && it > 0.0 },
-                videoCodec = plan.videoCodec?.trim()?.take(32)?.ifEmpty { null },
-                audioCodec = plan.audioCodec?.trim()?.take(32)?.ifEmpty { null },
-                filesizeBytes = plan.filesizeBytes?.takeIf { it >= 0L },
-                fetch = sanitizedFetch,
-            )
-        }.take(MAX_WIRE_PLANS_PER_ITEM)
-        if (sanitizedPlans.isEmpty()) {
-            return@mapNotNull null
-        }
-        val sanitizedTags = item.tags?.let { tags ->
-            val artist = tags.artist?.trim()?.take(200)?.ifEmpty { null }
-            val album = tags.album?.trim()?.take(200)?.ifEmpty { null }
-            val track = tags.track?.trim()?.take(200)?.ifEmpty { null }
-            if (artist == null && album == null && track == null) null
-            else tags.copy(artist = artist, album = album, track = track)
-        }
-        item.copy(
-            sourceId = item.sourceId?.trim()?.takeIf { it.isNotEmpty() }?.let { stableSourceId(it) },
-            index = item.index.coerceAtLeast(0),
-            title = item.title?.trim()?.take(500)?.ifEmpty { null },
-            thumbnailUrl = validateProviderUrl(item.thumbnailUrl, allowPrivateAddresses = allowPrivateAddresses),
-            thumbnailFallbackUrl = validateProviderUrl(item.thumbnailFallbackUrl, allowPrivateAddresses = allowPrivateAddresses),
-            width = item.width?.takeIf { it > 0 },
-            height = item.height?.takeIf { it > 0 },
-            duration = item.duration?.takeIf { it.isFinite() && it >= 0.0 },
-            filesizeBytes = item.filesizeBytes?.takeIf { it >= 0L },
-            subtitles = sanitizedSubtitles,
-            tags = sanitizedTags,
-            plans = sanitizedPlans,
-        )
-    }.take(MAX_WIRE_ITEMS)
-    if (sanitizedItems.isEmpty()) {
-        throw seraError(
-            SeraErrorCode.MEDIA_UNAVAILABLE,
-            detail = "resolved media contained no valid items",
-        )
-    }
-    return media.copy(
-        provider = media.provider.trim().take(32),
-        providerLabel = media.providerLabel.trim().take(64).ifEmpty { media.provider.take(64) },
-        url = sanitizedMediaUrl,
-        title = media.title.trim().take(500).ifEmpty { "Untitled" },
-        description = media.description?.trim()?.take(5_000)?.ifEmpty { null },
-        author = media.author?.trim()?.take(200)?.ifEmpty { null },
-        authorUrl = validateProviderUrl(media.authorUrl, allowPrivateAddresses = allowPrivateAddresses),
-        thumbnailUrl = validateProviderUrl(media.thumbnailUrl, allowPrivateAddresses = allowPrivateAddresses),
-        duration = media.duration?.takeIf { it.isFinite() && it >= 0.0 },
-        createdAt = media.createdAt?.trim()?.take(64)?.ifEmpty { null },
-        remoteBackend = media.remoteBackend?.trim()?.take(64)?.ifEmpty { null },
-        items = sanitizedItems,
-    )
-}

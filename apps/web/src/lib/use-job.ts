@@ -6,13 +6,13 @@ import { createTimeoutSignal } from './abort';
 import { ApiError, getJob } from './api';
 import { isRunning } from './format';
 
-const STREAM_GRACE_MS = 6_000;
-export const POLL_INTERVAL_MS = 1_000;
-export const MAX_POLL_INTERVAL_MS = 3_000;
+const STREAM_GRACE_MS = 2_500;
+export const POLL_INTERVAL_MS = 500;
+export const MAX_POLL_INTERVAL_MS = 2_000;
 const MAX_ERROR_POLL_INTERVAL_MS = 8_000;
 const POLL_TIMEOUT_MS = 10_000;
 const MAX_CONSECUTIVE_POLL_ERRORS = 12;
-const MAX_STREAM_RECONNECTS = 2;
+const MAX_STREAM_RECONNECTS = 1;
 
 export function hasJobPollChanged(previous: Job | undefined, next: Job): boolean {
   if (!previous) return true;
@@ -155,12 +155,26 @@ export function useJob(jobId: string | undefined, initial?: Job): UseJobResult {
     };
 
     const onVisibilityChange = (): void => {
-      if (stopped || !polling) return;
-      if (document.visibilityState !== 'hidden' && waitingVisibility) {
-        waitingVisibility = false;
-        pollDelayMs = POLL_INTERVAL_MS;
-        poll();
+      if (stopped || document.visibilityState === 'hidden') return;
+      if (polling) {
+        if (waitingVisibility) {
+          waitingVisibility = false;
+          pollDelayMs = POLL_INTERVAL_MS;
+          poll();
+        }
+        return;
       }
+      const timeout = createTimeoutSignal(controller.signal, POLL_TIMEOUT_MS);
+      void getJob(jobId, timeout.signal)
+        .then((next) => {
+          if (stopped || jobId !== activeId.current) return;
+          apply(next);
+          if (!isRunning(next.state)) finish();
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          timeout.cleanup();
+        });
     };
 
     if (typeof document !== 'undefined') {

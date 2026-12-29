@@ -69,6 +69,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.sera.node.data.NodeSettings
+import dev.sera.node.data.NodeSettingsDraft
 import dev.sera.node.data.ParsedEnvConfig
 import dev.sera.node.data.ThemePreference
 import dev.sera.node.model.NodeRole
@@ -115,6 +116,30 @@ internal data class EditableSettingsSnapshot(
         githubReleasesRepo = githubReleasesRepo.trim().ifEmpty { NodeSettings.DEFAULT_GITHUB_REPO },
     )
 
+    fun toDraft(): NodeSettingsDraft = NodeSettingsDraft(
+        apiBaseUrl = apiBaseUrl,
+        nodeToken = nodeToken,
+        nodeId = nodeId,
+        nodeRole = nodeRole,
+        enableYoutube = enableYoutube,
+        enableInstagram = enableInstagram,
+        enableAllProviders = enableAllProviders,
+        instagramSessionId = instagramSessionId,
+        youtubePlayerClients = youtubePlayerClients,
+        youtubePotProviderUrl = youtubePotProviderUrl,
+        redditClientId = redditClientId,
+        redditClientSecret = redditClientSecret,
+        allowCellular = allowCellular,
+        allowWifi = allowWifi,
+        onlyWhileCharging = onlyWhileCharging,
+        autoStartOnBoot = autoStartOnBoot,
+        autoUpdateApp = autoUpdateApp,
+        autoUpdateTools = autoUpdateTools,
+        preferredCapacity = preferredCapacity,
+        githubReleasesRepo = githubReleasesRepo,
+        themePreference = themePreference,
+    )
+
     companion object {
         fun from(settings: NodeSettings): EditableSettingsSnapshot = EditableSettingsSnapshot(
             apiBaseUrl = settings.apiBaseUrl,
@@ -154,29 +179,7 @@ fun SettingsScreen(
     onReadClipboard: () -> String?,
     onParseEnvAsync: suspend (String) -> ParsedEnvConfig,
     onImportEnv: (ParsedEnvConfig) -> Unit,
-    onSave: (
-        apiBaseUrl: String,
-        nodeToken: String,
-        nodeId: String,
-        nodeRole: NodeRole,
-        enableYoutube: Boolean,
-        enableInstagram: Boolean,
-        enableAllProviders: Boolean,
-        instagramSessionId: String,
-        youtubePlayerClients: String,
-        youtubePotProviderUrl: String,
-        redditClientId: String,
-        redditClientSecret: String,
-        allowCellular: Boolean,
-        allowWifi: Boolean,
-        onlyWhileCharging: Boolean,
-        autoStartOnBoot: Boolean,
-        autoUpdateApp: Boolean,
-        autoUpdateTools: Boolean,
-        preferredCapacity: Int,
-        githubReleasesRepo: String,
-        themePreference: ThemePreference,
-    ) -> Unit,
+    onSave: (NodeSettingsDraft) -> Unit,
 ) {
     val palette = LocalSeraPalette.current
     val persistedSnapshot = remember(
@@ -785,29 +788,7 @@ fun SettingsScreen(
                         applySnapshotToForm(normalizedDraft)
                         syncedBaseline = normalizedDraft
                         pendingSaveSync = normalizedDraft != persistedSnapshot
-                        onSave(
-                            normalizedDraft.apiBaseUrl,
-                            normalizedDraft.nodeToken,
-                            normalizedDraft.nodeId,
-                            normalizedDraft.nodeRole,
-                            normalizedDraft.enableYoutube,
-                            normalizedDraft.enableInstagram,
-                            normalizedDraft.enableAllProviders,
-                            normalizedDraft.instagramSessionId,
-                            normalizedDraft.youtubePlayerClients,
-                            normalizedDraft.youtubePotProviderUrl,
-                            normalizedDraft.redditClientId,
-                            normalizedDraft.redditClientSecret,
-                            normalizedDraft.allowCellular,
-                            normalizedDraft.allowWifi,
-                            normalizedDraft.onlyWhileCharging,
-                            normalizedDraft.autoStartOnBoot,
-                            normalizedDraft.autoUpdateApp,
-                            normalizedDraft.autoUpdateTools,
-                            normalizedDraft.preferredCapacity,
-                            normalizedDraft.githubReleasesRepo,
-                            normalizedDraft.themePreference,
-                        )
+                        onSave(normalizedDraft.toDraft())
                     },
                     enabled = !hasBlockingErrors,
                     modifier = Modifier

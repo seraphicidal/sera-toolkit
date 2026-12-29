@@ -1,3 +1,5 @@
+import { isSafeDownloadPath } from './format';
+
 export interface HistoryEntryFile {
   readonly name: string;
   readonly downloadPath: string;
@@ -32,7 +34,7 @@ export function browserStore(): Store | undefined {
 }
 
 function isSafeApiPath(value: unknown): value is string {
-  return typeof value === 'string' && value.startsWith('/api/') && !value.startsWith('//');
+  return typeof value === 'string' && isSafeDownloadPath(value);
 }
 
 function isEntryFile(value: unknown): value is HistoryEntryFile {

@@ -3,7 +3,7 @@ import Link from 'next/link';
 import type { NodeAvailability } from '@sera/contracts/types';
 import { ClearHistoryButton } from '@/components/clear-history-button';
 import { Wordmark } from '@/components/wordmark';
-import { formatLimitDuration, pluralize } from '@/lib/format';
+import { formatBytes, formatLimitDuration, pluralize } from '@/lib/format';
 import { loadServiceInfo } from '@/lib/service-info';
 
 export const metadata: Metadata = {
@@ -11,15 +11,6 @@ export const metadata: Metadata = {
   description:
     'What SERA.toolkit supports, what it keeps, and what you are responsible for when you use it.',
 };
-
-function formatGigabytes(bytes: number): string {
-  const mb = bytes / 1024 ** 2;
-  if (Math.round(mb) >= 1024) {
-    const gb = Math.round((bytes / 1024 ** 3) * 10) / 10;
-    return `${gb % 1 === 0 ? gb : gb.toFixed(1)} GB`;
-  }
-  return `${Math.round(mb)} MB`;
-}
 
 function formatNodeAvailability(nodeAvailability: NodeAvailability): string {
   if (nodeAvailability.healthyNodes <= 0) {
@@ -173,10 +164,7 @@ export default async function AboutPage() {
       {service && (
         <Section title="Limits">
           <ul className="flex flex-col gap-1.5 text-[0.875rem]">
-            <Limit
-              label="Maximum file size"
-              value={formatGigabytes(service.limits.maxFilesizeBytes)}
-            />
+            <Limit label="Maximum file size" value={formatBytes(service.limits.maxFilesizeBytes)} />
             <Limit
               label="Maximum duration"
               value={formatLimitDuration(service.limits.maxDurationSeconds)}

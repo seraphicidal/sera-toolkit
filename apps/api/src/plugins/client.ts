@@ -216,6 +216,31 @@ export function extractClientGeoHint(
   }
 }
 
+export function hostOf(rawUrl: string): string | undefined {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+export function attachGeoToActivity(
+  engine: SeraEngine,
+  request: FastifyRequest,
+  activityId: string,
+  geoPromise?: Promise<GeoPlace | undefined>,
+): void {
+  if (request.canary) return;
+  const pending = geoPromise ?? engine.geoIp.resolve(request.clientIp, request.clientGeoHint);
+  void pending.then((geo) => {
+    if (!geo) return;
+    void engine.activity.patch(activityId, {
+      place: geo.place,
+      ...(geo.countryCode ? { countryCode: geo.countryCode } : {}),
+    });
+  });
+}
+
 export function toTaskRequester(ip: string, geo?: GeoPlace): TaskRequester {
   return {
     ip: cleanClientIp(ip) || 'unknown',
@@ -228,39 +253,6 @@ export function requesterSnapshotFor(engine: SeraEngine, request: FastifyRequest
   const ip = request.clientIp || cleanClientIp(request.ip) || 'unknown';
   const geo = engine.geoIp.peek(ip, request.clientGeoHint);
   return toTaskRequester(ip, geo);
-}
-
-export async function resolveRequesterWithBudget(
-  engine: SeraEngine,
-  request: FastifyRequest,
-  budgetMs = 150,
-): Promise<{
-  readonly initial: TaskRequester;
-  readonly geoPromise: Promise<GeoPlace | undefined>;
-}> {
-  const ip = request.clientIp || cleanClientIp(request.ip) || 'unknown';
-  const cached = engine.geoIp.peek(ip, request.clientGeoHint);
-  if (cached && (!request.clientGeoHint?.countryCode || cached.place.includes(','))) {
-    return {
-      initial: toTaskRequester(ip, cached),
-      geoPromise: Promise.resolve(cached),
-    };
-  }
-  const geoPromise = engine.geoIp.resolve(ip, request.clientGeoHint);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const fast = await Promise.race([
-    geoPromise,
-    new Promise<GeoPlace | undefined>((resolve) => {
-      timer = setTimeout(() => resolve(cached), budgetMs);
-      timer.unref();
-    }),
-  ]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
-  return {
-    initial: toTaskRequester(ip, fast ?? cached),
-    geoPromise,
-  };
 }
 
 export const clientKeyPlugin = fp(function clientKeyPlugin(

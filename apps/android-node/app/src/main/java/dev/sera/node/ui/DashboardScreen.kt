@@ -81,6 +81,7 @@ import dev.sera.node.BuildConfig
 import dev.sera.node.data.NodeSettings
 import dev.sera.node.data.TaskActivityStore
 import dev.sera.node.extractor.ALL_OTHER_PROVIDER_IDS
+import dev.sera.node.extractor.formatBytes
 import dev.sera.node.model.NetworkState
 import dev.sera.node.model.NetworkTransport
 import dev.sera.node.model.NodeRole
@@ -89,8 +90,9 @@ import dev.sera.node.service.NodeServiceState
 import dev.sera.node.ui.theme.LocalSeraPalette
 import dev.sera.node.updater.UpdateState
 import kotlinx.coroutines.delay
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 private data class ChecklistItem(
@@ -124,24 +126,9 @@ fun DashboardScreen(
     onForceRefreshTools: () -> Unit,
     onInstallPendingUpdate: () -> Unit,
 ) {
-    val palette = LocalSeraPalette.current
-    val lifecycleOwner = LocalLifecycleOwner.current
     val scrollState = rememberScrollState()
     val effectiveTransport = remember(networkState, snapshot.transport) {
         if (networkState.isConnected) networkState.transport else snapshot.transport
-    }
-
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(lifecycleOwner, snapshot.isServiceRunning, snapshot.startedAtMs, snapshot.lastPollSuccessAtMs) {
-        if (!snapshot.isServiceRunning && snapshot.lastPollSuccessAtMs == null) return@LaunchedEffect
-        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (snapshot.isServiceRunning || snapshot.lastPollSuccessAtMs != null) {
-                nowMs = System.currentTimeMillis()
-                val startedAt = snapshot.startedAtMs
-                val interval = if (startedAt != null && nowMs - startedAt < 60_000L) 1_000L else 15_000L
-                delay(interval)
-            }
-        }
     }
 
     Column(
@@ -170,7 +157,6 @@ fun DashboardScreen(
             settings = settings,
             snapshot = snapshot,
             effectiveTransport = effectiveTransport,
-            nowMs = nowMs,
             onStartNode = onStartNode,
             onStopNode = onStopNode,
             onPauseNode = onPauseNode,
@@ -493,7 +479,6 @@ private fun NodeControlCard(
     settings: NodeSettings,
     snapshot: NodeRuntimeSnapshot,
     effectiveTransport: NetworkTransport,
-    nowMs: Long,
     onStartNode: () -> Unit,
     onStopNode: () -> Unit,
     onPauseNode: () -> Unit,
@@ -545,24 +530,6 @@ private fun NodeControlCard(
         settings.enableAllProviders,
     ) {
         settings.activeProviders().size
-    }
-
-    val uptimeValue = remember(snapshot.isServiceRunning, snapshot.startedAtMs, nowMs) {
-        val started = snapshot.startedAtMs
-        if (snapshot.isServiceRunning && started != null && nowMs >= started) {
-            formatDuration(nowMs - started)
-        } else {
-            "Offline"
-        }
-    }
-
-    val lastPollValue = remember(snapshot.lastPollSuccessAtMs, nowMs) {
-        val lastPoll = snapshot.lastPollSuccessAtMs
-        if (lastPoll == null || lastPoll <= 0L) {
-            "Never"
-        } else {
-            formatRelativeAge(nowMs - lastPoll)
-        }
     }
 
     Card(
@@ -690,26 +657,12 @@ private fun NodeControlCard(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                MetricTile(
-                    label = "Uptime",
-                    value = uptimeValue,
-                    modifier = Modifier.weight(1f),
-                )
-                MetricTile(
-                    label = "Network",
-                    value = transportLabel,
-                    modifier = Modifier.weight(1f),
-                )
-                MetricTile(
-                    label = "Last Poll",
-                    value = lastPollValue,
-                    modifier = Modifier.weight(1f),
-                )
-            }
+            NodeTimingMetricsRow(
+                isServiceRunning = snapshot.isServiceRunning,
+                startedAtMs = snapshot.startedAtMs,
+                lastPollSuccessAtMs = snapshot.lastPollSuccessAtMs,
+                transportLabel = transportLabel,
+            )
 
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -849,6 +802,63 @@ private fun NodeControlCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun NodeTimingMetricsRow(
+    isServiceRunning: Boolean,
+    startedAtMs: Long?,
+    lastPollSuccessAtMs: Long?,
+    transportLabel: String,
+) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(lifecycleOwner, isServiceRunning, startedAtMs, lastPollSuccessAtMs) {
+        if (!isServiceRunning && lastPollSuccessAtMs == null) return@LaunchedEffect
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (isServiceRunning || lastPollSuccessAtMs != null) {
+                nowMs = System.currentTimeMillis()
+                val interval = if (startedAtMs != null && nowMs - startedAtMs < 60_000L) 1_000L else 15_000L
+                delay(interval)
+            }
+        }
+    }
+
+    val uptimeValue = remember(isServiceRunning, startedAtMs, nowMs) {
+        if (isServiceRunning && startedAtMs != null && nowMs >= startedAtMs) {
+            formatDuration(nowMs - startedAtMs)
+        } else {
+            "Offline"
+        }
+    }
+    val lastPollValue = remember(lastPollSuccessAtMs, nowMs) {
+        if (lastPollSuccessAtMs == null || lastPollSuccessAtMs <= 0L) {
+            "Never"
+        } else {
+            formatRelativeAge(nowMs - lastPollSuccessAtMs)
+        }
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        MetricTile(
+            label = "Uptime",
+            value = uptimeValue,
+            modifier = Modifier.weight(1f),
+        )
+        MetricTile(
+            label = "Network",
+            value = transportLabel,
+            modifier = Modifier.weight(1f),
+        )
+        MetricTile(
+            label = "Last Poll",
+            value = lastPollValue,
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 
@@ -1088,10 +1098,12 @@ private fun VersionsAndUpdatesCard(
     val palette = LocalSeraPalette.current
     val tools = updateState.toolsVersionInfo
     val locale = Locale.getDefault()
-    val timestampFormatter = remember(locale) { SimpleDateFormat("MMM d, HH:mm", locale) }
+    val timestampFormatter = remember(locale) {
+        DateTimeFormatter.ofPattern("MMM d, HH:mm", locale).withZone(ZoneId.systemDefault())
+    }
     val lastCheckMs = maxOf(updateState.lastCheckAt, settings.lastUpdateCheckAt)
     val lastCheckLabel = remember(lastCheckMs, timestampFormatter) {
-        if (lastCheckMs <= 0L) "Never" else timestampFormatter.format(Date(lastCheckMs))
+        if (lastCheckMs <= 0L) "Never" else timestampFormatter.format(Instant.ofEpochMilli(lastCheckMs))
     }
 
     val jsRuntimeText = when {
@@ -1350,14 +1362,14 @@ private fun buildTaskTelemetryLine(
     val parts = buildList {
         if (bytesDownloaded != null && bytesDownloaded >= 0L) {
             val bytesText = if (bytesTotal != null && bytesTotal > 0L) {
-                "${formatBytes(bytesDownloaded)} / ${formatBytes(bytesTotal)}"
+                "${formatBytes(bytesDownloaded.toDouble())} / ${formatBytes(bytesTotal.toDouble())}"
             } else {
-                formatBytes(bytesDownloaded)
+                formatBytes(bytesDownloaded.toDouble())
             }
             add(bytesText)
         }
         if (speedBytesPerSecond != null && speedBytesPerSecond.isFinite() && speedBytesPerSecond > 0.0) {
-            add("${formatBytes(speedBytesPerSecond.toLong())}/s")
+            add("${formatBytes(speedBytesPerSecond)}/s")
         }
         if (etaSeconds != null && etaSeconds.isFinite() && etaSeconds >= 0.0) {
             add("ETA ${formatEta(etaSeconds)}")
@@ -1401,14 +1413,4 @@ private fun formatEta(secondsDouble: Double): String {
         minutes > 0L -> "${minutes}m ${seconds}s"
         else -> "${seconds}s"
     }
-}
-
-private fun formatBytes(bytes: Long): String {
-    if (bytes < 1024L) return "$bytes B"
-    val kb = bytes / 1024.0
-    if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
-    val mb = kb / 1024.0
-    if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
-    val gb = mb / 1024.0
-    return String.format(Locale.US, "%.2f GB", gb)
 }

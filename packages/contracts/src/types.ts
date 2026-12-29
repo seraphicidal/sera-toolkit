@@ -1,4 +1,4 @@
-export const SERA_VERSION = '2.0.0';
+export const SERA_VERSION = '2.0.1';
 
 export type MediaKind = 'video' | 'audio' | 'image' | 'gif' | 'file' | 'unknown';
 
@@ -49,6 +49,7 @@ export interface DownloadOption {
   readonly filesizeIsApproximate?: boolean;
   readonly requiresConversion: boolean;
   readonly recommended: boolean;
+  readonly streamUrl?: string;
 }
 
 export interface MediaItem {
@@ -421,7 +422,7 @@ export interface LegalReportRequest {
   readonly notifierName: string;
   readonly notifierOrganization?: string;
   readonly notifierEmail: string;
-  readonly goodFaithConfirmed: boolean;
+  readonly goodFaithConfirmed: true;
 }
 
 export interface LegalReportResponse {
@@ -501,6 +502,8 @@ export interface RemoteTask {
   readonly createdAt: number;
 }
 
+export type NodeNetworkScope = 'lan' | 'isolated' | 'public';
+
 export interface ExtractionNodeClaim {
   readonly nodeId: string;
   readonly providers: readonly string[];
@@ -510,6 +513,10 @@ export interface ExtractionNodeClaim {
   readonly transport?: NodeTransport;
   readonly role?: NodeRole;
   readonly priority?: number;
+  readonly platform?: string;
+  readonly lan?: boolean;
+  readonly networkScope?: NodeNetworkScope;
+  readonly acceptKinds?: readonly RemoteTaskKind[];
   readonly appVersion?: string;
   readonly ytdlpVersion?: string;
   readonly ffmpegVersion?: string;

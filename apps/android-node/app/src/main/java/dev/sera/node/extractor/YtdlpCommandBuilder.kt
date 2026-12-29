@@ -67,6 +67,13 @@ private val ALLOWED_VALUE_EXTRA_FLAGS: Map<String, (String) -> Boolean> = mapOf(
 
 private val VALID_REMOTE_COMPONENT = Regex("^[a-z0-9_.:-]{1,64}$", RegexOption.IGNORE_CASE)
 
+private fun isYoutubeUrl(rawUrl: String): Boolean {
+    val lower = rawUrl.lowercase()
+    return lower.contains("youtube.com/") ||
+        lower.contains("youtu.be/") ||
+        lower.contains("youtube-nocookie.com/")
+}
+
 data class YtdlpRuntimePaths(
     val ffmpegLocation: String? = null,
     val quickjsPath: String? = null,
@@ -81,22 +88,40 @@ object YtdlpCommandBuilder {
         extraArgs: List<String> = emptyList(),
         remoteComponents: List<String> = emptyList(),
         useExtractors: String? = null,
+        mode: String = "download",
+        includeDefaultRemoteComponents: Boolean = true,
     ): MutableList<String> {
-        val args = mutableListOf(
-            "--ignore-config",
-            "--no-warnings",
-            "--no-colors",
-            "--no-playlist",
-            "--no-mtime",
-            "--socket-timeout",
-            "15",
-            "--retries",
-            "3",
-            "--fragment-retries",
-            "5",
-            "--extractor-retries",
-            "2",
-        )
+        val args = if (mode == "resolve") {
+            mutableListOf(
+                "--ignore-config",
+                "--no-warnings",
+                "--no-colors",
+                "--no-playlist",
+                "--no-mtime",
+                "--socket-timeout",
+                "8",
+                "--retries",
+                "1",
+                "--extractor-retries",
+                "0",
+            )
+        } else {
+            mutableListOf(
+                "--ignore-config",
+                "--no-warnings",
+                "--no-colors",
+                "--no-playlist",
+                "--no-mtime",
+                "--socket-timeout",
+                "15",
+                "--retries",
+                "3",
+                "--fragment-retries",
+                "5",
+                "--extractor-retries",
+                "2",
+            )
+        }
         if (!runtimePaths.ffmpegLocation.isNullOrBlank()) {
             args.addAll(listOf("--ffmpeg-location", runtimePaths.ffmpegLocation))
         }
@@ -114,7 +139,10 @@ object YtdlpCommandBuilder {
                 .filter { it.isNotEmpty() && VALID_REMOTE_COMPONENT.matches(it) }
             if (effectiveComponents.isNotEmpty()) {
                 args.addAll(listOf("--remote-components", effectiveComponents.joinToString(",")))
-            } else if (runtimePaths.ejsCacheDir != null || !runtimePaths.quickjsPath.isNullOrBlank()) {
+            } else if (
+                includeDefaultRemoteComponents &&
+                (runtimePaths.ejsCacheDir != null || !runtimePaths.quickjsPath.isNullOrBlank())
+            ) {
                 args.addAll(listOf("--remote-components", "ejs:github"))
             }
         }
@@ -137,13 +165,24 @@ object YtdlpCommandBuilder {
         options: YtdlpProbeOptions,
         runtimePaths: YtdlpRuntimePaths,
     ): List<String> {
+        val youtubeTarget = isYoutubeUrl(url)
+        val probeExtractorArgs = if (
+            youtubeTarget &&
+            options.extractorArgs.none { it.startsWith("youtube:", ignoreCase = true) && it.contains("skip=", ignoreCase = true) }
+        ) {
+            options.extractorArgs + "youtube:skip=translated_subs"
+        } else {
+            options.extractorArgs
+        }
         val args = baseArgs(
             runtimePaths = runtimePaths,
             proxy = options.proxy,
-            extractorArgs = options.extractorArgs,
+            extractorArgs = probeExtractorArgs,
             extraArgs = options.extraArgs,
             remoteComponents = options.remoteComponents,
             useExtractors = options.useExtractors,
+            mode = "resolve",
+            includeDefaultRemoteComponents = youtubeTarget,
         )
         if (options.playlist) {
             args.remove("--no-playlist")
@@ -169,6 +208,8 @@ object YtdlpCommandBuilder {
             extraArgs = options.extraArgs,
             remoteComponents = options.remoteComponents,
             useExtractors = options.useExtractors,
+            mode = "download",
+            includeDefaultRemoteComponents = options.loadInfoJsonPath == null && isYoutubeUrl(options.url),
         )
         if (options.playlistItem != null) {
             args.remove("--no-playlist")
@@ -190,6 +231,8 @@ object YtdlpCommandBuilder {
                 YTDLP_DOWNLOAD_TEMPLATE,
                 "--progress-template",
                 YTDLP_POSTPROCESS_TEMPLATE,
+                "--http-chunk-size",
+                "10M",
             ),
         )
         if (!hasConcurrentFragmentsOverride) {
@@ -264,6 +307,8 @@ object YtdlpCommandBuilder {
             extraArgs = options.extraArgs,
             remoteComponents = options.remoteComponents,
             useExtractors = options.useExtractors,
+            mode = "resolve",
+            includeDefaultRemoteComponents = options.loadInfoJsonPath == null && isYoutubeUrl(options.url),
         )
         if (options.playlistItem != null) {
             args.remove("--no-playlist")
@@ -283,10 +328,13 @@ object YtdlpCommandBuilder {
                 "home:${options.workdir.absolutePath}",
                 "--output",
                 "subtitle.%(ext)s",
-                "--",
-                options.url,
             ),
         )
+        if (options.loadInfoJsonPath != null) {
+            args.addAll(listOf("--load-info-json", options.loadInfoJsonPath.absolutePath))
+        } else {
+            args.addAll(listOf("--", options.url))
+        }
         return args
     }
 
@@ -308,9 +356,6 @@ object YtdlpCommandBuilder {
 
     fun subtitleArgs(track: YtdlpSubtitleFilter): List<String> =
         listOf(if (track.auto) "--write-auto-subs" else "--write-subs", "--sub-langs", track.lang)
-
-    fun isForbiddenWireExtractorArg(raw: String): Boolean =
-        FORBIDDEN_WIRE_EXTRACTOR_ARG.containsMatchIn(raw.trim())
 
     fun isSafeWireExtractorArg(raw: String): Boolean {
         val trimmed = raw.trim()

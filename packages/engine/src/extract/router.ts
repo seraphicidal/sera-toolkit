@@ -2,6 +2,7 @@ import type { NodeNetworkClass, ProviderCapabilities, TaskRequester } from '@ser
 import { SeraError, seraError } from '../errors.js';
 import type { Logger } from '../logging.js';
 import type { ResolvedMedia } from '../providers/types.js';
+import { parseYoutubeCommunityUrl } from '../providers/youtube-post.js';
 import { classifyFailure, isDefinitive, isEgressProblem, type FailureClass } from './failure.js';
 
 export type NetworkClass = NodeNetworkClass;
@@ -94,7 +95,7 @@ export class ExtractionRouter {
     }));
   }
 
-  private plan(providerId: string): ExtractionBackend[] {
+  private plan(providerId: string, url?: URL): ExtractionBackend[] {
     const { primary } = this.deps;
     const capabilities = this.deps.capabilitiesOf(providerId);
 
@@ -114,9 +115,13 @@ export class ExtractionRouter {
 
     if (!remote.length) return [primary];
 
+    const isCloudCommunityPost =
+      providerId === 'youtube' && url !== undefined && parseYoutubeCommunityUrl(url) !== undefined;
+    const supportsCloud = capabilities.cloudExtraction || isCloudCommunityPost;
+
     const preferRemote =
       this.deps.preferRemote === false
-        ? !capabilities.cloudExtraction &&
+        ? !supportsCloud &&
           primary.networkClass === 'datacenter' &&
           remote.some((backend) => backend.networkClass !== 'datacenter')
         : true;
@@ -259,7 +264,7 @@ export class ExtractionRouter {
     context?: ResolveContext,
   ): Promise<ExtractionOutcome> {
     const { logger } = this.deps;
-    const chain = this.plan(providerId);
+    const chain = this.plan(providerId, url);
 
     let firstError: unknown;
     let firstFailure: FailureClass | undefined;

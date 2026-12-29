@@ -48,10 +48,12 @@ import dev.sera.toolkit.model.ServiceInfo
 import dev.sera.toolkit.model.SubtitleFormat
 import dev.sera.toolkit.model.SubtitleRequest
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -229,6 +231,7 @@ internal interface MainViewModelPreferences {
     suspend fun setQuickDownload(enabled: Boolean)
     suspend fun setWifiOnly(enabled: Boolean)
     suspend fun setNotificationsPrompted(prompted: Boolean)
+    suspend fun setLastUpdateCheckAtMs(epochMs: Long) {}
 }
 
 private class SeraMainViewModelPreferences(
@@ -245,6 +248,7 @@ private class SeraMainViewModelPreferences(
     override suspend fun setQuickDownload(enabled: Boolean) = preferences.setQuickDownload(enabled)
     override suspend fun setWifiOnly(enabled: Boolean) = preferences.setWifiOnly(enabled)
     override suspend fun setNotificationsPrompted(prompted: Boolean) = preferences.setNotificationsPrompted(prompted)
+    override suspend fun setLastUpdateCheckAtMs(epochMs: Long) = preferences.setLastUpdateCheckAtMs(epochMs)
 }
 
 class MainViewModel internal constructor(
@@ -945,13 +949,26 @@ class MainViewModel internal constructor(
     fun checkForUpdates(silent: Boolean = false) {
         updateCheckJob?.cancel()
         updateCheckJob = viewModelScope.launch {
-            if (!silent) {
+            if (silent) {
+                delay(STARTUP_UPDATE_CHECK_DELAY_MS)
+                val lastCheck = preferences.settings.first().lastUpdateCheckAtMs
+                if (lastCheck > 0L && System.currentTimeMillis() - lastCheck < UPDATE_CHECK_COOLDOWN_MS) {
+                    return@launch
+                }
+            } else {
                 _updateCheckState.value = UpdateCheckState.Checking
             }
-            val result = updateChecker.checkForUpdates(
-                currentVersionName = BuildConfig.VERSION_NAME,
-                currentVersionCode = BuildConfig.VERSION_CODE,
-            )
+            val result = withContext(Dispatchers.IO) {
+                updateChecker.checkForUpdates(
+                    currentVersionName = BuildConfig.VERSION_NAME,
+                    currentVersionCode = BuildConfig.VERSION_CODE,
+                )
+            }
+            if (result !is UpdateCheckResult.Error) {
+                runCatchingCancellable {
+                    preferences.setLastUpdateCheckAtMs(System.currentTimeMillis())
+                }
+            }
             if (silent && result is UpdateCheckResult.Error) {
                 return@launch
             }
@@ -1090,6 +1107,9 @@ class MainViewModel internal constructor(
     }
 
     companion object {
+        private const val STARTUP_UPDATE_CHECK_DELAY_MS = 3_000L
+        private const val UPDATE_CHECK_COOLDOWN_MS = 12L * 60L * 60L * 1_000L
+
         fun resolveServerUrlInput(rawUrl: String): ServerUrlResolution {
             if (rawUrl.isBlank()) return ServerUrlResolution.BlankDefault
             val normalized = SeraApiClient.parseBaseUrlOrNull(rawUrl)

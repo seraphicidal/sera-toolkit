@@ -1182,13 +1182,18 @@ class GenericExtractor(
                     url = robotsUrl,
                     maxBytes = 512L * 1024L,
                     allowPrivateAddresses = allowPrivate,
-                    timeoutMs = context.resolveTimeoutMs,
+                    timeoutMs = minOf(context.resolveTimeoutMs, 3_000L),
                     isCancelled = context.isCancelled,
                 )
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
                 if (error is SeraException && error.code == SeraErrorCode.BLOCKED_ADDRESS) {
                     throw error
+                }
+                val detail = (error as? SeraException)?.detail.orEmpty()
+                if (detail == "GET 403" || detail == "GET 404" || detail == "GET 410") {
+                    if (robotsCache.size >= 200) robotsCache.clear()
+                    robotsCache[originKey] = CachedRobots(rules = RobotsRules(emptyList()), expiresAtMs = now + 60_000L)
                 }
                 return
             }

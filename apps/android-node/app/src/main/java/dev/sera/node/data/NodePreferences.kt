@@ -146,6 +146,30 @@ data class NodeSettings(
     }
 }
 
+data class NodeSettingsDraft(
+    val apiBaseUrl: String = "",
+    val nodeToken: String = "",
+    val nodeId: String = "android-node",
+    val nodeRole: NodeRole = NodeRole.BACKUP,
+    val enableYoutube: Boolean = true,
+    val enableInstagram: Boolean = true,
+    val enableAllProviders: Boolean = true,
+    val instagramSessionId: String = "",
+    val youtubePlayerClients: String = "",
+    val youtubePotProviderUrl: String = "",
+    val redditClientId: String = "",
+    val redditClientSecret: String = "",
+    val allowCellular: Boolean = true,
+    val allowWifi: Boolean = true,
+    val onlyWhileCharging: Boolean = false,
+    val autoStartOnBoot: Boolean = true,
+    val autoUpdateApp: Boolean = true,
+    val autoUpdateTools: Boolean = true,
+    val preferredCapacity: Int = 2,
+    val githubReleasesRepo: String = NodeSettings.DEFAULT_GITHUB_REPO,
+    val themePreference: ThemePreference = ThemePreference.SYSTEM,
+)
+
 private val Context.nodeDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "sera_node_prefs",
     corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
@@ -441,63 +465,41 @@ class NodePreferences internal constructor(
         }
     }
 
-    suspend fun saveConfiguration(
-        apiBaseUrl: String,
-        nodeToken: String,
-        nodeId: String,
-        nodeRole: NodeRole = NodeRole.BACKUP,
-        enableYoutube: Boolean,
-        enableInstagram: Boolean,
-        enableAllProviders: Boolean = true,
-        instagramSessionId: String,
-        youtubePlayerClients: String,
-        youtubePotProviderUrl: String,
-        redditClientId: String = "",
-        redditClientSecret: String = "",
-        allowCellular: Boolean,
-        allowWifi: Boolean,
-        onlyWhileCharging: Boolean,
-        autoStartOnBoot: Boolean,
-        autoUpdateApp: Boolean,
-        autoUpdateTools: Boolean,
-        preferredCapacity: Int,
-        githubReleasesRepo: String,
-        themePreference: ThemePreference,
-    ) {
+    suspend fun saveConfiguration(draft: NodeSettingsDraft) {
         dataStore.edit { prefs ->
-            prefs[Keys.API_BASE_URL] = NodeSettings.normalizeBaseUrl(apiBaseUrl)
+            prefs[Keys.API_BASE_URL] = NodeSettings.normalizeBaseUrl(draft.apiBaseUrl)
             prefs[Keys.NODE_TOKEN] = resolveSecretForStorage(
                 existingStored = prefs[Keys.NODE_TOKEN],
-                incomingPlaintext = nodeToken,
+                incomingPlaintext = draft.nodeToken,
                 unreadableCiphertexts = unreadableSecretCiphertexts,
             )
-            prefs[Keys.NODE_ID] = nodeId.trim().ifEmpty { "android-node" }.take(64)
-            prefs[Keys.NODE_ROLE] = nodeRole.wireValue
-            prefs[Keys.ENABLE_YOUTUBE] = enableYoutube
-            prefs[Keys.ENABLE_INSTAGRAM] = enableInstagram
-            prefs[Keys.ENABLE_ALL_PROVIDERS] = enableAllProviders
+            prefs[Keys.NODE_ID] = draft.nodeId.trim().ifEmpty { "android-node" }.take(64)
+            prefs[Keys.NODE_ROLE] = draft.nodeRole.wireValue
+            prefs[Keys.ENABLE_YOUTUBE] = draft.enableYoutube
+            prefs[Keys.ENABLE_INSTAGRAM] = draft.enableInstagram
+            prefs[Keys.ENABLE_ALL_PROVIDERS] = draft.enableAllProviders
             prefs[Keys.INSTAGRAM_SESSION_ID] = resolveSecretForStorage(
                 existingStored = prefs[Keys.INSTAGRAM_SESSION_ID],
-                incomingPlaintext = instagramSessionId,
+                incomingPlaintext = draft.instagramSessionId,
                 unreadableCiphertexts = unreadableSecretCiphertexts,
             )
-            prefs[Keys.YOUTUBE_PLAYER_CLIENTS] = youtubePlayerClients.trim()
-            prefs[Keys.YOUTUBE_POT_PROVIDER_URL] = NodeSettings.normalizePotProviderUrl(youtubePotProviderUrl)
-            prefs[Keys.REDDIT_CLIENT_ID] = redditClientId.trim()
+            prefs[Keys.YOUTUBE_PLAYER_CLIENTS] = draft.youtubePlayerClients.trim()
+            prefs[Keys.YOUTUBE_POT_PROVIDER_URL] = NodeSettings.normalizePotProviderUrl(draft.youtubePotProviderUrl)
+            prefs[Keys.REDDIT_CLIENT_ID] = draft.redditClientId.trim()
             prefs[Keys.REDDIT_CLIENT_SECRET] = resolveSecretForStorage(
                 existingStored = prefs[Keys.REDDIT_CLIENT_SECRET],
-                incomingPlaintext = redditClientSecret,
+                incomingPlaintext = draft.redditClientSecret,
                 unreadableCiphertexts = unreadableSecretCiphertexts,
             )
-            prefs[Keys.ALLOW_CELLULAR] = allowCellular
-            prefs[Keys.ALLOW_WIFI] = allowWifi
-            prefs[Keys.ONLY_WHILE_CHARGING] = onlyWhileCharging
-            prefs[Keys.AUTO_START_ON_BOOT] = autoStartOnBoot
-            prefs[Keys.AUTO_UPDATE_APP] = autoUpdateApp
-            prefs[Keys.AUTO_UPDATE_TOOLS] = autoUpdateTools
-            prefs[Keys.PREFERRED_CAPACITY] = preferredCapacity.coerceIn(1, 8)
-            prefs[Keys.GITHUB_RELEASES_REPO] = githubReleasesRepo.trim().ifEmpty { NodeSettings.DEFAULT_GITHUB_REPO }
-            prefs[Keys.THEME_PREFERENCE] = themePreference.storageValue
+            prefs[Keys.ALLOW_CELLULAR] = draft.allowCellular
+            prefs[Keys.ALLOW_WIFI] = draft.allowWifi
+            prefs[Keys.ONLY_WHILE_CHARGING] = draft.onlyWhileCharging
+            prefs[Keys.AUTO_START_ON_BOOT] = draft.autoStartOnBoot
+            prefs[Keys.AUTO_UPDATE_APP] = draft.autoUpdateApp
+            prefs[Keys.AUTO_UPDATE_TOOLS] = draft.autoUpdateTools
+            prefs[Keys.PREFERRED_CAPACITY] = draft.preferredCapacity.coerceIn(1, 8)
+            prefs[Keys.GITHUB_RELEASES_REPO] = draft.githubReleasesRepo.trim().ifEmpty { NodeSettings.DEFAULT_GITHUB_REPO }
+            prefs[Keys.THEME_PREFERENCE] = draft.themePreference.storageValue
         }
     }
 

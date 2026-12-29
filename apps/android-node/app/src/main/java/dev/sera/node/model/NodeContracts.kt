@@ -103,6 +103,7 @@ data class ClaimRequest(
     val ytdlpVersion: String? = null,
     val ffmpegVersion: String? = null,
     val platform: String? = null,
+    val acceptKinds: List<String>? = null,
 )
 
 @Serializable

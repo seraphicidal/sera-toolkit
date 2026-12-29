@@ -11,7 +11,6 @@ const nextConfig: NextConfig = {
   output: 'standalone',
   experimental: {
     isrFlushToDisk: false,
-    proxyTimeout: 600_000,
   },
   outputFileTracingRoot: fileURLToPath(new URL('../../', import.meta.url)),
 

@@ -32,14 +32,14 @@ RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
         ffmpeg \
+        python3 \
         ca-certificates \
         tini; \
     rm -rf /var/lib/apt/lists/*; \
-    ffmpeg -version | head -n 1
+    ffmpeg -version | head -n 1; \
+    python3 --version
 
 ARG YTDLP_VERSION=2026.12.12
-
-ARG TARGETARCH
 
 ENV NODE_ENV=production \
     HOME=/tmp \
@@ -48,12 +48,7 @@ ENV NODE_ENV=production \
     SERA_PORT=4000
 
 RUN set -eux; \
-    case "${TARGETARCH}" in \
-        amd64) YTDLP_ASSET=yt-dlp_linux ;; \
-        arm64) YTDLP_ASSET=yt-dlp_linux_aarch64 ;; \
-        *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
-    esac; \
-    YTDLP_VERSION="${YTDLP_VERSION}" YTDLP_ASSET="${YTDLP_ASSET}" node -e ' \
+    YTDLP_VERSION="${YTDLP_VERSION}" YTDLP_ASSET="yt-dlp" node -e ' \
       const { createHash } = require("node:crypto"); \
       const { chmodSync, writeFileSync } = require("node:fs"); \
       (async () => { \

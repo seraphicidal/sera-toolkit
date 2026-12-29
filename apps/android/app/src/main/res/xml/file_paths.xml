@@ -6,9 +6,6 @@
     <files-path
         name="updates"
         path="updates/" />
-    <cache-path
-        name="share"
-        path="share/" />
     <external-path
         name="external_downloads"
         path="Download/SERA/" />

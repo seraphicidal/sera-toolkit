@@ -5,6 +5,7 @@ import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import dev.sera.toolkit.data.DownloadTaskRecord
@@ -12,12 +13,15 @@ import dev.sera.toolkit.data.DownloadTaskStatus
 import dev.sera.toolkit.data.SeraApiClient
 import dev.sera.toolkit.data.SeraPreferences
 import dev.sera.toolkit.data.UserSettings
+import dev.sera.toolkit.domain.Formatters
 import dev.sera.toolkit.domain.HistoryEntry
 import dev.sera.toolkit.model.MediaInfo
 import dev.sera.toolkit.model.MediaKind
 import dev.sera.toolkit.model.PackagingMode
 import dev.sera.toolkit.model.SubtitleRequest
 import dev.sera.toolkit.model.TrimRequest
+import java.net.URLEncoder
+import java.time.Instant
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -178,6 +182,42 @@ class DownloadCoordinator internal constructor(
         val settings = taskStore.currentSettings()
         val taskId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
+        val cleanFilename = filename?.trim()?.takeIf { it.isNotEmpty() }
+        val directOption = if (
+            optionIds.size == 1 &&
+            trim == null &&
+            subtitles == null &&
+            packaging != PackagingMode.ZIP
+        ) {
+            val targetId = optionIds.first()
+            info.items.asSequence()
+                .flatMap { it.options.asSequence() }
+                .firstOrNull { it.id == targetId && Formatters.isSafeDownloadPath(it.streamUrl) }
+        } else {
+            null
+        }
+        val directStreamPath = directOption?.streamUrl?.let { path ->
+            if (cleanFilename != null) {
+                val sep = if ('?' in path) '&' else '?'
+                "$path${sep}filename=${URLEncoder.encode(cleanFilename, "UTF-8")}"
+            } else {
+                path
+            }
+        }
+        val directStreamFilename = directOption?.let { opt ->
+            val rawStem = (cleanFilename ?: info.title.ifBlank { "download" })
+                .replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]+"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .take(120)
+                .ifEmpty { "download" }
+            val ext = opt.container.lowercase().filter { it.isLetterOrDigit() }.ifEmpty { "bin" }
+            if (rawStem.lowercase().endsWith(".$ext")) rawStem else "$rawStem.$ext"
+        }
+        val directStreamMime = directOption?.container?.let(::mimeTypeForContainer)
+        val directStreamExpiresAt = directOption?.let {
+            Instant.ofEpochMilli(now + info.expiresIn.coerceAtLeast(60L) * 1_000L).toString()
+        }
         val record = DownloadTaskRecord(
             id = taskId,
             sourceUrl = sourceUrl,
@@ -190,10 +230,15 @@ class DownloadCoordinator internal constructor(
             selectedKind = selectedKind,
             selectedQualityLabel = selectedQualityLabel,
             packaging = packaging,
-            filename = filename?.trim()?.takeIf { it.isNotEmpty() },
+            filename = cleanFilename,
             trim = trim,
             subtitles = subtitles,
             maxItemsPerJob = maxItemsPerJob,
+            directStreamPath = directStreamPath,
+            directStreamFilename = directStreamFilename,
+            directStreamMimeType = directStreamMime,
+            directStreamSizeBytes = directOption?.filesizeBytes,
+            directStreamExpiresAt = directStreamExpiresAt,
             status = DownloadTaskStatus.QUEUED,
             step = "Queued",
             createdAtEpochMs = now,
@@ -281,6 +326,11 @@ class DownloadCoordinator internal constructor(
                         serverUrl = settings.serverUrl,
                         infoId = null,
                         optionIds = emptyList(),
+                        directStreamPath = null,
+                        directStreamFilename = null,
+                        directStreamMimeType = null,
+                        directStreamSizeBytes = null,
+                        directStreamExpiresAt = null,
                         remoteJobId = null,
                         status = DownloadTaskStatus.QUEUED,
                         step = "Queued",
@@ -330,12 +380,33 @@ class DownloadCoordinator internal constructor(
         const val EXTRA_CONSTRAINED_UNMETERED = "extra_constrained_unmetered"
         private const val REMOTE_CANCEL_TIMEOUT_MS = 4_000L
 
+        private fun mimeTypeForContainer(container: String): String {
+            return when (container.lowercase()) {
+                "mp4", "m4v" -> "video/mp4"
+                "webm" -> "video/webm"
+                "mkv" -> "video/x-matroska"
+                "mov" -> "video/quicktime"
+                "mp3" -> "audio/mpeg"
+                "m4a" -> "audio/mp4"
+                "opus", "ogg" -> "audio/ogg"
+                "wav" -> "audio/wav"
+                "flac" -> "audio/flac"
+                "jpg", "jpeg" -> "image/jpeg"
+                "png" -> "image/png"
+                "webp" -> "image/webp"
+                "gif" -> "image/gif"
+                "avif" -> "image/avif"
+                else -> "application/octet-stream"
+            }
+        }
+
         private fun enqueueWorkManager(context: Context, wifiOnly: Boolean, replaceIfIdle: Boolean) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
                 .build()
             val inputData = workDataOf(EXTRA_CONSTRAINED_UNMETERED to wifiOnly)
             val request = OneTimeWorkRequestBuilder<DownloadWorker>()
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .setConstraints(constraints)
                 .setInputData(inputData)
                 .build()

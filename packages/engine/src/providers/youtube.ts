@@ -67,6 +67,10 @@ export class YouTubeProvider extends YtdlpProvider {
     return url.pathname.startsWith('/playlist') && url.searchParams.has('list');
   }
 
+  protected override wantsFlatPlaylist(url: URL): boolean {
+    return this.wantsPlaylist(url);
+  }
+
   protected override strategies(
     _url: URL,
     context: ProviderContext,
@@ -99,7 +103,12 @@ export class YouTubeProvider extends YtdlpProvider {
   }
 
   protected override probeExtractorArgs(url: URL, context: ProviderContext): readonly string[] {
-    const args = [...this.extractorArgs(url, context)];
+    const clients = context.config.youtube.playerClients;
+    const args: string[] = [
+      clients
+        ? `youtube:player_client=${clients};skip=translated_subs`
+        : 'youtube:skip=translated_subs',
+    ];
     const provider = context.config.youtube.potProviderUrl;
     if (provider) {
       args.push(`youtubepot-bgutilhttp:base_url=${provider}`);

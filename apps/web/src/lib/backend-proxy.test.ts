@@ -24,6 +24,14 @@ describe('resolveSafeApiPath', () => {
       ok: true,
       path: '/api/media/thumbnail/tok_123',
     });
+    expect(resolveSafeApiPath(['media', 'stream', 'tok_123'], 'GET')).toEqual({
+      ok: true,
+      path: '/api/media/stream/tok_123',
+    });
+    expect(resolveSafeApiPath(['media', 'stream', 'tok_123'], 'HEAD')).toEqual({
+      ok: true,
+      path: '/api/media/stream/tok_123',
+    });
     expect(resolveSafeApiPath(['jobs'], 'POST')).toEqual({ ok: true, path: '/api/jobs' });
     expect(resolveSafeApiPath(['jobs', 'abc123'], 'GET')).toEqual({
       ok: true,

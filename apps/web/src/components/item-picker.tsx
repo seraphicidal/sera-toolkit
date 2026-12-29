@@ -2,18 +2,10 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import type { MediaInfo, MediaItem } from '@sera/contracts/types';
-import { AudioIcon, CheckIcon, CloseIcon, FileIcon, GifIcon, ImageIcon, VideoIcon } from './icons';
-import { cx, formatDuration, isSafeDownloadPath, KIND_LABELS, pluralize } from '@/lib/format';
+import { CheckIcon, CloseIcon } from './icons';
+import { ProxyThumbnail } from './proxy-thumbnail';
+import { cx, formatDuration, KIND_LABELS, pluralize } from '@/lib/format';
 import { filterMediaItems, selectItemRange, selectItemsUpToMax } from '@/lib/selection';
-
-const KIND_ICON = {
-  video: VideoIcon,
-  audio: AudioIcon,
-  image: ImageIcon,
-  gif: GifIcon,
-  file: FileIcon,
-  unknown: VideoIcon,
-} as const;
 
 const FILTER_THRESHOLD = 6;
 
@@ -257,28 +249,7 @@ const ItemTile = memo(function ItemTile({
   readonly disabled: boolean;
   readonly onToggle: (item: MediaItem, event?: MouseEvent) => void;
 }) {
-  const [retryState, setRetryState] = useState<{ readonly url: string; readonly count: number }>({
-    url: '',
-    count: 0,
-  });
-  const [failedThumbnail, setFailedThumbnail] = useState<string | undefined>(undefined);
-  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const Icon = KIND_ICON[item.kind];
-  const safeThumbnail =
-    item.thumbnail && isSafeDownloadPath(item.thumbnail) ? item.thumbnail : undefined;
-  const retries = safeThumbnail && retryState.url === safeThumbnail ? retryState.count : 0;
-  const showThumbnail = Boolean(safeThumbnail) && failedThumbnail !== safeThumbnail;
   const displayTitle = item.title ?? KIND_LABELS[item.kind === 'unknown' ? 'video' : item.kind];
-
-  useEffect(() => {
-    if (retryTimerRef.current) {
-      clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = undefined;
-    }
-    return () => {
-      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-    };
-  }, [safeThumbnail]);
 
   return (
     <label
@@ -313,37 +284,7 @@ const ItemTile = memo(function ItemTile({
       />
 
       <div className="relative aspect-4/3 w-full bg-[var(--color-sunken)]">
-        {showThumbnail ? (
-          <img
-            src={
-              retries > 0 && safeThumbnail
-                ? `${safeThumbnail}${safeThumbnail.includes('?') ? '&' : '?'}retry=${retries}`
-                : safeThumbnail
-            }
-            alt=""
-            loading="lazy"
-            decoding="async"
-            onError={() => {
-              if (!safeThumbnail) return;
-              const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
-              if (!isOffline && retries < 1) {
-                const nextRetry = retries + 1;
-                if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-                retryTimerRef.current = setTimeout(
-                  () => setRetryState({ url: safeThumbnail, count: nextRetry }),
-                  1000,
-                );
-              } else {
-                setFailedThumbnail(safeThumbnail);
-              }
-            }}
-            className="size-full object-cover"
-          />
-        ) : (
-          <span className="grid size-full place-items-center">
-            <Icon size={22} className="text-[var(--color-ink-faint)]" />
-          </span>
-        )}
+        <ProxyThumbnail src={item.thumbnail} kind={item.kind} iconSize={22} />
 
         <span
           aria-hidden="true"

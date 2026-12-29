@@ -10,8 +10,6 @@ import type { DownloadPlan, ResolvedItem, ResolvedMedia } from './types.js';
 const APP_ID = '936619743392459';
 export const INSTAGRAM_EMBED_AGENT = 'SERA.toolkit (+https://github.com/seraphicidal/sera-toolkit)';
 export const INSTAGRAM_SHARE_AGENTS = [INSTAGRAM_EMBED_AGENT, 'curl/8.7.1'] as const;
-export const INSTAGRAM_BROWSER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const LINK_TAG_REGEX = /<link\b[^>]*>/gi;
 const META_TAG_REGEX = /<meta\b[^>]*>/gi;

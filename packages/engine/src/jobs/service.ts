@@ -118,11 +118,13 @@ export class JobService {
       : undefined;
 
     return this.withClientCreateLock(clientKey, async () => {
-      const waiting = await backend.waitingCount();
+      const [waiting, active] = await Promise.all([
+        backend.waitingCount(),
+        backend.activeCountFor(clientKey),
+      ]);
       if (waiting >= config.maxQueueDepth) {
         throw seraError('QUEUE_FULL', { detail: `${waiting} jobs waiting` });
       }
-      const active = await backend.activeCountFor(clientKey);
       if (active >= config.maxConcurrentJobsPerClient) {
         throw seraError('RATE_LIMITED', {
           message: 'You already have downloads in progress.',
@@ -379,6 +381,7 @@ export class JobService {
     id: string,
     signal?: AbortSignal,
     clientKey?: string | readonly string[],
+    initialJob?: Job,
   ): AsyncGenerator<JobEvent> {
     const queue: JobEvent[] = [];
     let notify: (() => void) | undefined;
@@ -396,14 +399,17 @@ export class JobService {
     signal?.addEventListener('abort', onAbort, { once: true });
 
     try {
-      const record = await this.deps.backend.get(id);
-      if (!record || !matchesClientKey(record.clientKey, clientKey)) {
-        throw seraError('NOT_FOUND', { message: 'That download has expired.' });
+      let initial = initialJob;
+      if (!initial) {
+        const record = await this.deps.backend.get(id);
+        if (!record || !matchesClientKey(record.clientKey, clientKey)) {
+          throw seraError('NOT_FOUND', { message: 'That download has expired.' });
+        }
+        initial = toPublicJob(record);
       }
 
-      const initial = toPublicJob(record);
       yield { type: eventTypeFor(initial), job: initial };
-      if (isTerminalJobState(record.state)) return;
+      if (isTerminalJobState(initial.state)) return;
 
       for (;;) {
         while (queue.length) {

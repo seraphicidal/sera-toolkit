@@ -1760,6 +1760,7 @@ describe('PC primary vs phone backup routing, all-websites node default, and con
         SERA_EXTRACTION_NODE_TOKENS: 'pc:tok-pc-123456,phone:tok-phone-123456',
         SERA_EXTRACTION_CLAIM_HOLD_SECONDS: '1',
         SERA_EXTRACTION_PRIMARY_GRACE_MS: '400',
+        SERA_EXTRACTION_PREFER_NODES: 'true',
       }),
     });
     const roleApp = await buildServer(roleEngine);
@@ -2094,6 +2095,7 @@ describe('PC primary vs phone backup routing, all-websites node default, and con
         SERA_EXTRACTION_NODE_TOKENS: `laptop:${pcToken},phone:${phoneToken}`,
         SERA_EXTRACTION_CLAIM_HOLD_SECONDS: '2',
         SERA_EXTRACTION_PRIMARY_GRACE_MS: '5000',
+        SERA_EXTRACTION_PREFER_NODES: 'true',
       }),
     });
     const discApp = await buildServer(discEngine);

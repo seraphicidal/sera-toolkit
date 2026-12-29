@@ -3,6 +3,8 @@ package dev.sera.node.extractor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -26,14 +28,24 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.io.RandomAccessFile
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.UnknownHostException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resumeWithException
 import kotlin.math.max
 import kotlin.math.min
 
 private const val DEFAULT_MAX_REDIRECTS = 5
+private const val DNS_CACHE_TTL_NS = 30_000_000_000L
+private const val DNS_CACHE_MAX_ENTRIES = 256
+private const val PARALLEL_DOWNLOAD_MIN_BYTES = 4L * 1024L * 1024L
+private const val PARALLEL_DOWNLOAD_CONNECTIONS = 4
 private val ALLOWED_PORTS = setOf(80, 443)
 private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
 
@@ -43,10 +55,48 @@ private class DirectByteArrayOutputStream(initialCapacity: Int) : ByteArrayOutpu
     fun toUtf8String(): String = String(buf, 0, count, Charsets.UTF_8)
 }
 
+private data class CachedDnsEntry(
+    val addresses: List<InetAddress>,
+    val expiresAtNs: Long,
+)
+
+private class CachingIpv4FirstDns(
+    private val delegate: Dns,
+) : Dns {
+    private val cache = ConcurrentHashMap<String, CachedDnsEntry>()
+
+    override fun lookup(hostname: String): List<InetAddress> {
+        val key = hostname.lowercase().trim().trimEnd('.')
+        val now = System.nanoTime()
+        cache[key]?.let { entry ->
+            if (entry.expiresAtNs > now) return entry.addresses
+        }
+        val resolved = delegate.lookup(hostname)
+        val ordered = if (resolved.size > 1) {
+            val v4 = resolved.filterIsInstance<Inet4Address>()
+            val v6 = resolved.filter { it !is Inet4Address }
+            if (v4.isNotEmpty() && v6.isNotEmpty()) v4 + v6 else resolved
+        } else {
+            resolved
+        }
+        if (ordered.isNotEmpty()) {
+            if (cache.size >= DNS_CACHE_MAX_ENTRIES) cache.clear()
+            cache[key] = CachedDnsEntry(ordered, now + DNS_CACHE_TTL_NS)
+        }
+        return ordered
+    }
+}
+
 class OkHttpFetcher(
     private val baseClient: OkHttpClient,
     private val dnsResolver: Dns = Dns.SYSTEM,
 ) : HttpFetcher {
+
+    private val effectiveDns: Dns = if (dnsResolver === Dns.SYSTEM) {
+        CachingIpv4FirstDns(dnsResolver)
+    } else {
+        dnsResolver
+    }
 
     private val publicGuardedDns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
@@ -54,7 +104,7 @@ class OkHttpFetcher(
             if (isBlockedLocalHostname(cleanHost)) {
                 throw BlockedAddressIoException("blocked local host $cleanHost")
             }
-            val resolved = dnsResolver.lookup(hostname)
+            val resolved = effectiveDns.lookup(hostname)
             if (resolved.isEmpty() || resolved.any { !isPublicInetAddress(it) }) {
                 throw BlockedAddressIoException("non-public dns resolution for $cleanHost")
             }
@@ -70,7 +120,7 @@ class OkHttpFetcher(
         .build()
 
     private val privateAllowedClient: OkHttpClient = baseClient.newBuilder()
-        .dns(dnsResolver)
+        .dns(effectiveDns)
         .followRedirects(false)
         .followSslRedirects(false)
         .callTimeout(0L, TimeUnit.MILLISECONDS)
@@ -356,6 +406,35 @@ class OkHttpFetcher(
                         throw seraError(SeraErrorCode.TOO_LARGE, detail = "content-length $declared > $maxBytes")
                     }
 
+                    val contentEncoding = response.header("content-encoding")?.trim()
+                    val acceptRanges = response.header("accept-ranges")?.lowercase().orEmpty()
+                    val etag = response.header("etag")?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("W/", ignoreCase = true) }
+                    val canParallelize = response.code == 200 &&
+                        declared != null &&
+                        declared >= PARALLEL_DOWNLOAD_MIN_BYTES &&
+                        contentEncoding.isNullOrEmpty() &&
+                        acceptRanges.contains("bytes") &&
+                        etag != null
+
+                    if (canParallelize) {
+                        val parallelOutcome = tryParallelRangeDownload(
+                            initialOpened = opened,
+                            totalBytes = declared!!,
+                            etag = etag!!,
+                            destination = destination,
+                            headers = mergedHeaders,
+                            userAgent = customUa ?: dev.sera.node.model.DEFAULT_INSTAGRAM_USER_AGENT,
+                            timeoutMs = timeoutMs,
+                            allowPrivateAddresses = allowPrivateAddresses,
+                            allowUrl = allowUrl,
+                            isCancelled = isCancelled,
+                            onProgress = onProgress,
+                        )
+                        if (parallelOutcome != null) {
+                            return@withContext parallelOutcome
+                        }
+                    }
+
                     destination.parentFile?.mkdirs()
                     var received = 0L
                     val startedAtNs = System.nanoTime()
@@ -408,7 +487,6 @@ class OkHttpFetcher(
                         destination.delete()
                         throw seraError(SeraErrorCode.MEDIA_UNAVAILABLE, detail = "server returned an empty file")
                     }
-                    val contentEncoding = response.header("content-encoding")?.trim()
                     if (declared != null && contentEncoding.isNullOrEmpty() && received < declared) {
                         destination.delete()
                         throw seraError(
@@ -445,6 +523,156 @@ class OkHttpFetcher(
             throw seraError(SeraErrorCode.NETWORK_ERROR, detail = error.message ?: "stream to disk failed", cause = error)
         } finally {
             opened.response.close()
+        }
+    }
+
+    private suspend fun tryParallelRangeDownload(
+        initialOpened: OpenedHttp,
+        totalBytes: Long,
+        etag: String,
+        destination: File,
+        headers: Map<String, String>,
+        userAgent: String,
+        timeoutMs: Long,
+        allowPrivateAddresses: Boolean,
+        allowUrl: (HttpUrl) -> Boolean,
+        isCancelled: () -> Boolean,
+        onProgress: (DirectDownloadProgress) -> Unit,
+    ): DirectDownloadResult? {
+        val partCount = PARALLEL_DOWNLOAD_CONNECTIONS
+        val chunkSize = (totalBytes + partCount - 1L) / partCount
+        val ranges = (0 until partCount).mapNotNull { idx ->
+            val start = idx.toLong() * chunkSize
+            if (start >= totalBytes) {
+                null
+            } else {
+                val end = min(totalBytes - 1L, start + chunkSize - 1L)
+                start to end
+            }
+        }
+        if (ranges.size <= 1) return null
+
+        val targetUrl = initialOpened.finalUrl
+        val contentType = initialOpened.response.header("content-type")
+        initialOpened.call.cancel()
+        initialOpened.response.close()
+
+        destination.parentFile?.mkdirs()
+        val downloadedCounter = AtomicLong(0L)
+        val startedAtNs = System.nanoTime()
+        val lastReportNs = AtomicLong(startedAtNs)
+
+        fun reportDelta(delta: Long) {
+            val done = downloadedCounter.addAndGet(delta)
+            val now = System.nanoTime()
+            val prev = lastReportNs.get()
+            if (now - prev >= 250_000_000L && lastReportNs.compareAndSet(prev, now)) {
+                val elapsed = (now - startedAtNs) / 1_000_000_000.0
+                val speed = if (elapsed > 0.0) done / elapsed else null
+                val eta = if (speed != null && speed > 0.0) max(0.0, (totalBytes - done) / speed) else null
+                onProgress(
+                    DirectDownloadProgress(
+                        bytesDownloaded = done,
+                        bytesTotal = totalBytes,
+                        speedBytesPerSecond = speed,
+                        etaSeconds = eta,
+                    ),
+                )
+            }
+        }
+
+        RandomAccessFile(destination, "rw").use { raf ->
+            raf.setLength(totalBytes)
+            val channel = raf.channel
+            coroutineScope {
+                ranges.map { (start, end) ->
+                    async(Dispatchers.IO) {
+                        val rangeHeaders = LinkedHashMap<String, String>(headers.size + 2)
+                        rangeHeaders.putAll(headers)
+                        rangeHeaders["Range"] = "bytes=$start-$end"
+                        rangeHeaders["If-Range"] = etag
+                        val chunkOpened = openWithRedirects(
+                            initialUrl = targetUrl,
+                            headers = rangeHeaders,
+                            keepCookies = false,
+                            allowPrivateAddresses = allowPrivateAddresses,
+                            timeoutMs = timeoutMs,
+                            userAgent = userAgent,
+                            allowUrl = allowUrl,
+                            isCancelled = isCancelled,
+                        )
+                        try {
+                            val chunkResp = chunkOpened.response
+                            if (chunkResp.code != 206) {
+                                throw seraError(
+                                    SeraErrorCode.NETWORK_ERROR,
+                                    detail = "expected HTTP 206 for range $start-$end, got ${chunkResp.code}",
+                                )
+                            }
+                            val chunkBody = chunkResp.body
+                                ?: throw seraError(SeraErrorCode.MEDIA_UNAVAILABLE, detail = "empty range response")
+                            val expectedLen = end - start + 1L
+                            val buf = ByteArray(256 * 1024)
+                            var offset = start
+                            var chunkRead = 0L
+                            chunkBody.byteStream().use { input ->
+                                while (chunkRead < expectedLen) {
+                                    currentCoroutineContext().ensureActive()
+                                    if (isCancelled()) {
+                                        chunkOpened.call.cancel()
+                                        throw seraError(SeraErrorCode.CANCELLED)
+                                    }
+                                    val toRead = min(buf.size.toLong(), expectedLen - chunkRead).toInt()
+                                    val read = input.read(buf, 0, toRead)
+                                    if (read < 0) break
+                                    writeFullyToChannel(channel, buf, read, offset)
+                                    offset += read
+                                    chunkRead += read
+                                    reportDelta(read.toLong())
+                                }
+                            }
+                            if (chunkRead < expectedLen) {
+                                throw seraError(
+                                    SeraErrorCode.NETWORK_ERROR,
+                                    detail = "incomplete range $start-$end: got $chunkRead of $expectedLen",
+                                )
+                            }
+                        } finally {
+                            chunkOpened.response.close()
+                        }
+                    }
+                }.awaitAll()
+            }
+        }
+
+        val totalDone = downloadedCounter.get()
+        if (totalDone != totalBytes) {
+            destination.delete()
+            throw seraError(
+                SeraErrorCode.NETWORK_ERROR,
+                detail = "incomplete parallel download: received $totalDone of $totalBytes bytes",
+            )
+        }
+        onProgress(
+            DirectDownloadProgress(
+                bytesDownloaded = totalDone,
+                bytesTotal = totalBytes,
+            ),
+        )
+        return DirectDownloadResult(
+            bytes = totalDone,
+            contentType = contentType,
+            url = targetUrl.toString(),
+        )
+    }
+
+    private fun writeFullyToChannel(channel: FileChannel, buffer: ByteArray, length: Int, startPos: Long) {
+        val bb = ByteBuffer.wrap(buffer, 0, length)
+        var pos = startPos
+        while (bb.hasRemaining()) {
+            val written = channel.write(bb, pos)
+            if (written <= 0) throw IOException("Short write to FileChannel")
+            pos += written
         }
     }
 

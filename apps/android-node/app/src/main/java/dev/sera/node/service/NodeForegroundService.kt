@@ -35,6 +35,7 @@ import dev.sera.node.model.ProgressRequest
 import dev.sera.node.model.RemoteTask
 import dev.sera.node.model.TaskExecutionOutcome
 import dev.sera.node.model.TaskProgress
+import dev.sera.node.model.ToolsVersionInfo
 import dev.sera.node.model.isValidTaskId
 import dev.sera.node.updater.UpdateCoordinator
 import kotlinx.coroutines.CancellationException
@@ -61,312 +62,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.File
-import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
-
-internal data class ServiceCommand(
-    val action: String?,
-    val startId: Int,
-)
-
-internal class SupersededStopCancellationException : CancellationException("Stop superseded by start")
-
-internal class DisconnectDrainController {
-    private val lock = Any()
-    private var connected = false
-    private var pendingDisconnect = false
-    private val activeTaskIds = LinkedHashSet<String>()
-
-    fun markConnected() {
-        synchronized(lock) {
-            connected = true
-            pendingDisconnect = false
-        }
-    }
-
-    fun cancelDeferredDisconnect() {
-        synchronized(lock) {
-            pendingDisconnect = false
-        }
-    }
-
-    fun onTaskStarted(taskId: String) {
-        synchronized(lock) {
-            activeTaskIds.add(taskId)
-        }
-    }
-
-    fun shouldDisconnectNowOnPauseOrBlock(): Boolean = synchronized(lock) {
-        if (!connected) {
-            pendingDisconnect = false
-            false
-        } else if (activeTaskIds.isEmpty()) {
-            pendingDisconnect = false
-            connected = false
-            true
-        } else {
-            pendingDisconnect = true
-            false
-        }
-    }
-
-    fun shouldDisconnectNowOnStop(): Boolean = synchronized(lock) {
-        pendingDisconnect = false
-        if (connected) {
-            connected = false
-            true
-        } else {
-            false
-        }
-    }
-
-    fun onTaskFinished(taskId: String): Boolean = synchronized(lock) {
-        activeTaskIds.remove(taskId)
-        if (activeTaskIds.isEmpty() && pendingDisconnect && connected) {
-            pendingDisconnect = false
-            connected = false
-            true
-        } else {
-            false
-        }
-    }
-
-    fun hasPendingDisconnect(): Boolean = synchronized(lock) { pendingDisconnect }
-
-    fun isConnected(): Boolean = synchronized(lock) { connected }
-
-    fun markDisconnectedIfIdle() {
-        synchronized(lock) {
-            if (activeTaskIds.isEmpty()) {
-                connected = false
-                pendingDisconnect = false
-            }
-        }
-    }
-
-    fun reset() {
-        synchronized(lock) {
-            connected = false
-            pendingDisconnect = false
-            activeTaskIds.clear()
-        }
-    }
-}
-
-internal class WakeLockRenewalTracker(
-    private val renewIntervalMs: Long = NodeForegroundService.WAKE_LOCK_RENEW_INTERVAL_MS,
-) {
-    private val lastRenewAtMs = AtomicLong(0L)
-
-    fun shouldRenew(hasActiveTasks: Boolean, nowMs: Long): Boolean {
-        if (!hasActiveTasks) return false
-        val last = lastRenewAtMs.get()
-        return last <= 0L || nowMs - last >= renewIntervalMs
-    }
-
-    fun recordSynced(hasActiveTasks: Boolean, nowMs: Long) {
-        if (hasActiveTasks) {
-            lastRenewAtMs.set(nowMs)
-        } else {
-            lastRenewAtMs.set(0L)
-        }
-    }
-
-    fun reset() {
-        lastRenewAtMs.set(0L)
-    }
-}
-
-internal class TaskProgressDispatcher(
-    private val scope: CoroutineScope,
-    private val activeTaskCountProvider: () -> Int,
-    private val progressBackoffUntilMs: AtomicLong,
-    private val nowMsProvider: () -> Long = System::currentTimeMillis,
-    private val onHeartbeatTick: (Long) -> Unit = {},
-    private val onLocalUpdate: (TaskProgress) -> Unit = {},
-    private val onServerCancelled: () -> Unit = {},
-    private val pushRemote: suspend (TaskProgress) -> Boolean,
-) {
-    private val currentProgress = AtomicReference(TaskProgress(percent = 0.0, step = "Working"))
-    private val lastProgressSentAt = AtomicLong(Long.MIN_VALUE / 4L)
-    private val urgentPending = AtomicBoolean(false)
-    private val progressInFlight = AtomicBoolean(false)
-    private val cancelledByServer = AtomicBoolean(false)
-    private val urgentProgressSignal = Channel<Unit>(Channel.CONFLATED)
-    private var heartbeatJob: Job? = null
-
-    fun isCancelledByServer(): Boolean = cancelledByServer.get()
-
-    fun start() {
-        if (heartbeatJob != null) return
-        heartbeatJob = scope.launch {
-            while (isActive && !cancelledByServer.get()) {
-                val throttleMs = NodeServicePolicy.effectiveProgressThrottleMs(activeTaskCountProvider())
-                val heartbeatMs = max(NodeServicePolicy.PROGRESS_HEARTBEAT_MS, throttleMs)
-                val received = withTimeoutOrNull(heartbeatMs) {
-                    urgentProgressSignal.receiveCatching()
-                }
-                if (received != null && received.isClosed) break
-                val signaled = received?.isSuccess == true
-                val now = nowMsProvider()
-                onHeartbeatTick(now)
-                if (cancelledByServer.get()) break
-                if (now < progressBackoffUntilMs.get()) continue
-                val isUrgent = urgentPending.getAndSet(false)
-                val elapsed = now - lastProgressSentAt.get()
-                val shouldPush = isUrgent ||
-                    (signaled && elapsed >= throttleMs) ||
-                    elapsed >= heartbeatMs
-                if (shouldPush) {
-                    if (!pushSnapshot(now)) break
-                }
-            }
-        }
-    }
-
-    fun onProgress(update: TaskProgress): Boolean {
-        if (cancelledByServer.get()) return false
-        val previous = currentProgress.getAndSet(update)
-        onLocalUpdate(update)
-        val stepChanged = previous.step != update.step
-        val now = nowMsProvider()
-        val throttleMs = NodeServicePolicy.effectiveProgressThrottleMs(activeTaskCountProvider())
-        if (stepChanged) {
-            urgentPending.set(true)
-            urgentProgressSignal.trySend(Unit)
-        } else if (now - lastProgressSentAt.get() >= throttleMs) {
-            urgentProgressSignal.trySend(Unit)
-        }
-        return !cancelledByServer.get()
-    }
-
-    fun recordUploadProgress(update: TaskProgress) {
-        if (cancelledByServer.get()) return
-        val previous = currentProgress.getAndSet(update)
-        val stepChanged = previous.step != update.step
-        val now = nowMsProvider()
-        val throttleMs = NodeServicePolicy.effectiveProgressThrottleMs(activeTaskCountProvider())
-        if (stepChanged) {
-            urgentPending.set(true)
-            urgentProgressSignal.trySend(Unit)
-        } else if (now - lastProgressSentAt.get() >= throttleMs) {
-            urgentProgressSignal.trySend(Unit)
-        }
-    }
-
-    private suspend fun pushSnapshot(now: Long): Boolean {
-        if (cancelledByServer.get()) return false
-        if (now < progressBackoffUntilMs.get()) return true
-        if (!progressInFlight.compareAndSet(false, true)) return true
-        return try {
-            lastProgressSentAt.set(now)
-            val snapshot = currentProgress.get()
-            val keepGoing = pushRemote(snapshot)
-            if (!keepGoing) {
-                cancelledByServer.set(true)
-                onServerCancelled()
-            }
-            keepGoing
-        } finally {
-            progressInFlight.set(false)
-        }
-    }
-
-    fun stop() {
-        heartbeatJob?.cancel()
-        heartbeatJob = null
-        urgentProgressSignal.close()
-    }
-}
-
-internal class ServiceCommandSerializer(
-    scope: CoroutineScope,
-    private val handler: suspend (ServiceCommand, isStopSuperseded: (Int) -> Boolean) -> Unit,
-) {
-    private val commands = Channel<ServiceCommand>(Channel.UNLIMITED)
-    private val latestStartIdRef = AtomicInteger(0)
-    private val latestStartActionIdRef = AtomicInteger(0)
-    private val pendingStartCount = AtomicInteger(0)
-    private val activeStopJob = AtomicReference<Job?>(null)
-    private val consumerJob: Job
-
-    val latestStartId: Int
-        get() = latestStartIdRef.get()
-
-    init {
-        consumerJob = scope.launch {
-            for (command in commands) {
-                val isStopCandidate = command.action == NodeForegroundService.ACTION_STOP ||
-                    command.action !in NON_STOP_ACTIONS
-                if (isStopCandidate) {
-                    if (isStopSuperseded(command.startId)) continue
-                    val stopJob = launch {
-                        try {
-                            handler(command, ::isStopSuperseded)
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Throwable) {
-                        }
-                    }
-                    activeStopJob.set(stopJob)
-                    if (isStopSuperseded(command.startId)) {
-                        stopJob.cancel(SupersededStopCancellationException())
-                    }
-                    try {
-                        stopJob.join()
-                    } finally {
-                        activeStopJob.compareAndSet(stopJob, null)
-                    }
-                } else {
-                    try {
-                        handler(command, ::isStopSuperseded)
-                    } catch (cancelled: CancellationException) {
-                        if (!isActive) throw cancelled
-                    } catch (_: Throwable) {
-                    } finally {
-                        if (command.action == NodeForegroundService.ACTION_START) {
-                            pendingStartCount.updateAndGet { prev -> max(0, prev - 1) }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fun isStopSuperseded(startId: Int): Boolean = latestStartActionIdRef.get() > startId
-
-    fun hasPendingStart(): Boolean = pendingStartCount.get() > 0
-
-    fun enqueue(action: String?, startId: Int) {
-        latestStartIdRef.updateAndGet { prev -> max(prev, startId) }
-        if (action == NodeForegroundService.ACTION_START) {
-            pendingStartCount.incrementAndGet()
-            latestStartActionIdRef.updateAndGet { prev -> max(prev, startId) }
-            activeStopJob.get()?.cancel(SupersededStopCancellationException())
-        }
-        commands.trySend(ServiceCommand(action = action, startId = startId))
-    }
-
-    fun close() {
-        activeStopJob.get()?.cancel(SupersededStopCancellationException())
-        commands.close()
-        consumerJob.cancel()
-    }
-
-    private companion object {
-        val NON_STOP_ACTIONS = setOf(
-            NodeForegroundService.ACTION_START,
-            NodeForegroundService.ACTION_PAUSE,
-            NodeForegroundService.ACTION_RESUME,
-            NodeForegroundService.ACTION_CHECK_UPDATES,
-        )
-    }
-}
+import kotlin.math.min
 
 class NodeForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -382,9 +83,11 @@ class NodeForegroundService : Service() {
     private val progressBackoffMs = AtomicLong(0L)
     private val lastRateLimitLogAtMs = AtomicLong(0L)
     private val latestSettingsRef = AtomicReference<NodeSettings?>(null)
+    private val cachedToolsInfoRef = AtomicReference<ToolsVersionInfo?>(null)
     private val activeClaimCall = AtomicReference<Call?>(null)
     private val claimCancelledIntentionally = AtomicBoolean(false)
     private val activeTasks = ConcurrentHashMap<String, Job>()
+    private val activeTaskKinds = ConcurrentHashMap<String, String>()
     private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
 
     private fun cancelActiveClaim() {
@@ -584,6 +287,7 @@ class NodeForegroundService : Service() {
         }
         activeTasks.values.forEach { it.cancel() }
         activeTasks.clear()
+        activeTaskKinds.clear()
         ToolSwapDrainGate.shared.clearActiveWork()
         disconnectController.reset()
         unregisterBatteryObserver()
@@ -682,15 +386,26 @@ class NodeForegroundService : Service() {
         periodicUpdateJob = serviceScope.launch {
             runCatchingCancellable { toolsManager.ensureReady() }
             updateCoordinator.refreshToolsStatus()
+            cachedToolsInfoRef.set(updateCoordinator.state.value.toolsVersionInfo)
             val settings = preferences.current()
             if (settings.autoUpdateTools || settings.autoUpdateApp) {
                 updateCoordinator.checkAndApplyUpdates(force = false, allowAppInstall = settings.autoUpdateApp)
+                cachedToolsInfoRef.set(updateCoordinator.state.value.toolsVersionInfo)
             }
             while (isActive) {
                 delay(UpdateCoordinator.UPDATE_CHECK_INTERVAL_MS)
                 val latest = preferences.current()
                 if (latest.autoUpdateTools || latest.autoUpdateApp) {
                     updateCoordinator.checkAndApplyUpdates(force = false, allowAppInstall = latest.autoUpdateApp)
+                    cachedToolsInfoRef.set(updateCoordinator.state.value.toolsVersionInfo)
+                }
+            }
+        }
+
+        serviceScope.launch {
+            updateCoordinator.state.collectLatest { state ->
+                if (state.toolsVersionInfo.ready || state.toolsVersionInfo.ytdlpVersion != null) {
+                    cachedToolsInfoRef.set(state.toolsVersionInfo)
                 }
             }
         }
@@ -702,6 +417,11 @@ class NodeForegroundService : Service() {
                 .onFailure {
                     logStore.warn("YTDLP", "Initial tool setup warning: ${it.message}")
                 }
+            if (cachedToolsInfoRef.get() == null) {
+                runCatchingCancellable { toolsManager.getToolsVersions() }.getOrNull()?.let {
+                    cachedToolsInfoRef.set(it)
+                }
+            }
 
             var consecutiveErrors = 0
             var authFailures = 0
@@ -725,12 +445,26 @@ class NodeForegroundService : Service() {
                     continue
                 }
                 val capacity = settings.preferredCapacity.coerceIn(1, 8)
-                if (activeTasks.size >= capacity) {
+                val resolveCapacity = min(8, max(4, capacity * 2))
+                var activeJobs = 0
+                var activeResolves = 0
+                for (kind in activeTaskKinds.values) {
+                    if (kind == "resolve") activeResolves += 1 else activeJobs += 1
+                }
+                val canAcceptJob = activeJobs < capacity
+                val canAcceptResolve = activeResolves < resolveCapacity
+                if (!canAcceptJob && !canAcceptResolve) {
                     withTimeoutOrNull(2_000L) { wakeSignal.receive() }
                     continue
                 }
+                val acceptKinds = when {
+                    canAcceptJob && canAcceptResolve -> null
+                    canAcceptResolve -> listOf("resolve")
+                    else -> listOf("job")
+                }
 
-                val netState = connectivity.refreshNow()
+                val currentNet = connectivity.networkState.value
+                val netState = if (currentNet.isConnected) currentNet else connectivity.refreshNow()
                 val blocked = NodeServicePolicy.evaluateBlockingCondition(
                     isConfigured = settings.isConfigured,
                     isPaused = isPaused.get(),
@@ -763,7 +497,7 @@ class NodeForegroundService : Service() {
 
                 disconnectController.cancelDeferredDisconnect()
 
-                val toolsInfo = runCatchingCancellable { toolsManager.getToolsVersions() }.getOrNull()
+                val toolsInfo = cachedToolsInfoRef.get()
                 val activeProviders = settings.activeProviders()
                 if (activeProviders.isEmpty()) {
                     tracker.update {
@@ -806,6 +540,7 @@ class NodeForegroundService : Service() {
                     ytdlpVersion = toolsInfo?.ytdlpVersion?.take(64),
                     ffmpegVersion = toolsInfo?.ffmpegVersion?.take(64),
                     platform = "android",
+                    acceptKinds = acceptKinds,
                 )
 
                 val claimStartId = commandSerializer?.latestStartId ?: 0
@@ -1332,6 +1067,7 @@ class NodeForegroundService : Service() {
                 }
                 tracker.removeTask(task.id)
                 activeTasks.remove(task.id, selfJob)
+                activeTaskKinds.remove(task.id)
                 ToolSwapDrainGate.shared.onTaskFinished(task.id)
                 val shouldSendDeferredDisconnect = disconnectController.onTaskFinished(task.id)
                 if (shouldSendDeferredDisconnect) {
@@ -1348,6 +1084,7 @@ class NodeForegroundService : Service() {
         if (activeTasks.putIfAbsent(task.id, job) != null) {
             return false
         }
+        activeTaskKinds[task.id] = task.kind
         disconnectController.onTaskStarted(task.id)
         if (fromActiveClaim) {
             ToolSwapDrainGate.shared.promoteClaimToTask(task.id)

@@ -102,7 +102,7 @@ class InstagramExtractor(
             return listOf(embedStrategy, oembedStrategy)
         }
 
-        val preferWebApi = hasSession && (context.requireSession || !isInstagramReelPath(url))
+        val preferWebApi = hasSession
 
         val igConfig = context.hotConfig?.instagram
         val configuredOrder = igConfig?.strategyOrder?.takeIf { it.isNotEmpty() }

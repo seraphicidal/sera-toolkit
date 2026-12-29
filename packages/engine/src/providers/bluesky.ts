@@ -3,6 +3,7 @@ import { SeraError, seraError } from '../errors.js';
 import { ensureRecommendations } from '../normalize/plans.js';
 import { isSafeProviderMediaUrl, normalizeContainer } from './direct.js';
 import { urlExtension } from '../security/url.js';
+import { TtlCache } from '../util/cache.js';
 import { nonEmpty, truncate } from '../util/format.js';
 import type { DownloadPlan, ProviderContext, ResolvedItem, ResolvedMedia } from './types.js';
 import { YtdlpProvider } from './ytdlp-base.js';
@@ -13,6 +14,7 @@ export class BlueskyProvider extends YtdlpProvider {
   readonly label = 'Bluesky';
   readonly hosts = ['bsky.app', 'bsky.social'];
   override readonly priority = 30;
+  private readonly handleCache = new TtlCache<string>(500, 15 * 60_000);
 
   override readonly capabilities: ProviderCapabilities = declare({
     image: true,
@@ -57,11 +59,76 @@ export class BlueskyProvider extends YtdlpProvider {
     }
 
     const images = imagesIn(post, context);
-    if (!images.length) return undefined;
+    const video = videoIn(post, context);
+    if (!images.length && !video) return undefined;
 
     const author = nonEmpty(post.author?.displayName) ?? post.author?.handle;
     const text = typeof post.record?.text === 'string' ? post.record.text.trim() : '';
     const title = text ? truncate(text, 200) : `Post by ${author ?? 'Bluesky user'}`;
+
+    if (video && !images.length) {
+      const width = video.aspectRatio?.width;
+      const height = video.aspectRatio?.height;
+      const thumb = isSafeProviderMediaUrl(video.thumbnail, context) ? video.thumbnail : undefined;
+      const plans: DownloadPlan[] = [
+        {
+          kind: 'video',
+          container: 'mp4',
+          label: height ? `${height}p` : 'Best',
+          detail: ['MP4', width && height ? `${width} × ${height}` : undefined]
+            .filter(Boolean)
+            .join(' · '),
+          ...(width ? { width } : {}),
+          ...(height ? { height } : {}),
+          requiresConversion: false,
+          recommended: true,
+          fetch: {
+            via: 'ytdlp',
+            target: video.playlist,
+            selector: 'bestvideo+bestaudio/best',
+            merge: 'mp4',
+          },
+        },
+        {
+          kind: 'audio',
+          container: 'mp3',
+          label: 'MP3',
+          detail: '320 kbps · extracted',
+          audioBitrateKbps: 320,
+          requiresConversion: true,
+          recommended: true,
+          fetch: {
+            via: 'ytdlp',
+            target: video.playlist,
+            selector: 'bestaudio/best',
+            audio: { format: 'mp3', quality: '320K' },
+          },
+        },
+      ];
+      return {
+        provider: this.id,
+        providerLabel: this.label,
+        url: url.toString(),
+        type: 'single',
+        title,
+        ...(text ? { description: truncate(text, 500) } : {}),
+        ...(author ? { author } : {}),
+        ...(thumb ? { thumbnailUrl: thumb } : {}),
+        items: [
+          {
+            sourceId: video.cid ?? rkey,
+            index: 0,
+            kind: 'video',
+            title,
+            ...(thumb ? { thumbnailUrl: thumb } : {}),
+            ...(width ? { width } : {}),
+            ...(height ? { height } : {}),
+            container: 'mp4',
+            plans: ensureRecommendations(plans),
+          },
+        ],
+      };
+    }
 
     const items: ResolvedItem[] = images
       .slice(0, context.config.maxItemsPerJob)
@@ -123,6 +190,9 @@ export class BlueskyProvider extends YtdlpProvider {
   }
 
   private async resolveHandle(handle: string, context: ProviderContext): Promise<string> {
+    const key = handle.toLowerCase();
+    const cached = this.handleCache.get(key);
+    if (cached) return cached;
     const endpoint = new URL('https://public.api.bsky.app/xrpc/com.atproto.identity.resolveHandle');
     endpoint.searchParams.set('handle', handle);
     const { body } = await context.fetchText(endpoint, 64 * 1024);
@@ -130,6 +200,7 @@ export class BlueskyProvider extends YtdlpProvider {
     if (typeof did !== 'string' || !did.startsWith('did:')) {
       throw seraError('MEDIA_UNAVAILABLE', { detail: 'bluesky: handle did not resolve' });
     }
+    this.handleCache.set(key, did);
     return did;
   }
 
@@ -156,15 +227,49 @@ interface BlueskyImage {
   readonly aspectRatio?: { readonly width?: number; readonly height?: number };
 }
 
+interface BlueskyVideo {
+  readonly cid?: string;
+  readonly playlist: string;
+  readonly thumbnail?: string;
+  readonly aspectRatio?: { readonly width?: number; readonly height?: number };
+}
+
 interface BlueskyEmbed {
+  readonly $type?: string;
+  readonly cid?: string;
+  readonly playlist?: string;
+  readonly thumbnail?: string;
+  readonly aspectRatio?: { readonly width?: number; readonly height?: number };
   readonly images?: readonly BlueskyImage[];
-  readonly media?: { readonly images?: readonly BlueskyImage[] };
+  readonly media?: {
+    readonly $type?: string;
+    readonly cid?: string;
+    readonly playlist?: string;
+    readonly thumbnail?: string;
+    readonly aspectRatio?: { readonly width?: number; readonly height?: number };
+    readonly images?: readonly BlueskyImage[];
+  };
 }
 
 interface BlueskyPost {
   readonly author?: { readonly handle?: string; readonly displayName?: string };
   readonly record?: { readonly text?: unknown };
   readonly embed?: BlueskyEmbed;
+}
+
+function videoIn(post: BlueskyPost, context: ProviderContext): BlueskyVideo | undefined {
+  const candidates = [post.embed, post.embed?.media];
+  for (const candidate of candidates) {
+    if (!candidate?.playlist) continue;
+    if (!isSafeProviderMediaUrl(candidate.playlist, context)) continue;
+    return {
+      ...(candidate.cid ? { cid: candidate.cid } : {}),
+      playlist: candidate.playlist,
+      ...(candidate.thumbnail ? { thumbnail: candidate.thumbnail } : {}),
+      ...(candidate.aspectRatio ? { aspectRatio: candidate.aspectRatio } : {}),
+    };
+  }
+  return undefined;
 }
 
 function imagesIn(post: BlueskyPost, context: ProviderContext): readonly BlueskyImage[] {

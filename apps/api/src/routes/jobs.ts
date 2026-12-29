@@ -14,7 +14,12 @@ import {
   SeraError,
 } from '@sera/engine';
 import { ZodError } from 'zod';
-import { abuseGuardFor, requesterSnapshotFor } from '../plugins/client.js';
+import {
+  abuseGuardFor,
+  attachGeoToActivity,
+  hostOf,
+  requesterSnapshotFor,
+} from '../plugins/client.js';
 import { clientAbortSignal } from '../plugins/disconnect.js';
 import { formatZodError } from '../plugins/errors.js';
 
@@ -56,14 +61,6 @@ function isEnoentError(error: unknown): boolean {
     'code' in error &&
     (error as { code?: unknown }).code === 'ENOENT'
   );
-}
-
-function hostOf(rawUrl: string): string | undefined {
-  try {
-    return new URL(rawUrl).hostname.toLowerCase();
-  } catch {
-    return undefined;
-  }
 }
 
 function peekJobSource(
@@ -124,13 +121,7 @@ export function registerJobRoutes(app: FastifyInstance, engine: SeraEngine): voi
           },
         });
         if (!request.canary && geoPromise) {
-          void geoPromise.then((geo) => {
-            if (!geo) return;
-            void engine.activity.patch(job.id, {
-              place: geo.place,
-              ...(geo.countryCode ? { countryCode: geo.countryCode } : {}),
-            });
-          });
+          attachGeoToActivity(engine, request, job.id, geoPromise);
         }
         abuse.recordSuccess();
         return await reply.status(202).header('cache-control', 'no-store').send(job);
@@ -163,13 +154,7 @@ export function registerJobRoutes(app: FastifyInstance, engine: SeraEngine): voi
             createdAt: startedAt,
             updatedAt: now,
           });
-          void engine.geoIp.resolve(request.clientIp, request.clientGeoHint).then((geo) => {
-            if (!geo) return;
-            void engine.activity.patch(failureId, {
-              place: geo.place,
-              ...(geo.countryCode ? { countryCode: geo.countryCode } : {}),
-            });
-          });
+          attachGeoToActivity(engine, request, failureId);
         }
         throw error;
       }
@@ -292,9 +277,9 @@ export function registerJobRoutes(app: FastifyInstance, engine: SeraEngine): voi
           }
         };
 
-        writeSse('retry: 3000\n\n', false);
+        writeSse('retry: 1500\n\n', false);
 
-        for await (const event of engine.jobs.events(id, signal, request.clientKeys)) {
+        for await (const event of engine.jobs.events(id, signal, request.clientKeys, existingJob)) {
           if (signal.aborted || reply.raw.destroyed) break;
           if (event.type === 'ping') {
             writeSse(': ping\n\n', true);

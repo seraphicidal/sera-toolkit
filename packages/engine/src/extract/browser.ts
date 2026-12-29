@@ -2156,17 +2156,17 @@ export async function sniffPageMedia(
     cdp.on('Page.domContentEventFired', onDomContentEvent);
 
     try {
-      await cdp.send('Page.enable');
-      await cdp.send('Network.enable', {
-        maxTotalBufferSize: 1_048_576,
-        maxResourceBufferSize: 524_288,
-      });
-      await cdp.send('Network.setCacheDisabled', { cacheDisabled: true }).catch(() => undefined);
-      await cdp
-        .send('Network.setBlockedURLs', { urls: BLOCKED_ASSET_PATTERNS })
-        .catch(() => undefined);
-      await cdp.send('Runtime.addBinding', { name: '__seraReportDrm' }).catch(() => undefined);
-      await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: DRM_OBSERVER_SCRIPT });
+      await Promise.all([
+        cdp.send('Page.enable'),
+        cdp.send('Network.enable', {
+          maxTotalBufferSize: 1_048_576,
+          maxResourceBufferSize: 524_288,
+        }),
+        cdp.send('Network.setCacheDisabled', { cacheDisabled: true }).catch(() => undefined),
+        cdp.send('Network.setBlockedURLs', { urls: BLOCKED_ASSET_PATTERNS }).catch(() => undefined),
+        cdp.send('Runtime.addBinding', { name: '__seraReportDrm' }).catch(() => undefined),
+        cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: DRM_OBSERVER_SCRIPT }),
+      ]);
 
       const navBudget = Math.max(
         50,
@@ -2188,10 +2188,10 @@ export async function sniffPageMedia(
       }
 
       if (!navError && !loadFired && remainingMs() > 300) {
-        const loadWaitMs = Math.min(
-          remainingMs() - 250,
-          Math.max(400, Math.floor(timeoutMs * 0.4)),
-        );
+        const loadCap = hasHighConfidenceMedia()
+          ? Math.min(1_200, Math.max(400, Math.floor(timeoutMs * 0.4)))
+          : Math.max(400, Math.floor(timeoutMs * 0.4));
+        const loadWaitMs = Math.min(remainingMs() - 250, loadCap);
         if (loadWaitMs > 0) {
           const sleep = sleepAbortable(loadWaitMs, options.signal);
           try {

@@ -1,5 +1,6 @@
 package dev.sera.node.extractor
 
+import dev.sera.node.model.AudioExtractSpec
 import dev.sera.node.model.FetchHeaders
 import dev.sera.node.model.FetchPlan
 import dev.sera.node.model.MediaTags
@@ -45,6 +46,8 @@ abstract class YtdlpBaseExtractor(
     open fun normalize(url: HttpUrl): HttpUrl = url
 
     protected open fun wantsPlaylist(url: HttpUrl): Boolean = false
+
+    protected open fun wantsFlatPlaylist(url: HttpUrl): Boolean = false
 
     protected open fun multiItemType(url: HttpUrl): String = "collection"
 
@@ -136,6 +139,7 @@ abstract class YtdlpBaseExtractor(
             url.toString(),
             YtdlpProbeOptions(
                 playlist = wantsPlaylist(url),
+                flatPlaylist = wantsFlatPlaylist(url),
                 extractorArgs = extractorArgs(url, context) + localOnlyExtractorArgs(url, context),
                 extraArgs = extraYtdlpArgs(url, context),
                 remoteComponents = remoteComponents(url, context),
@@ -275,6 +279,16 @@ abstract class YtdlpBaseExtractor(
             }
         }
 
+        if (plans.isEmpty() && formats.isEmpty()) {
+            val flatTarget = validateProviderUrl(
+                entry.webpage_url.asStr() ?: entry.url.asStr(),
+                allowPrivateAddresses = allowPrivateAddresses,
+            )
+            if (flatTarget != null) {
+                plans.addAll(buildFlatPlaylistFallbackPlans(flatTarget))
+            }
+        }
+
         if (plans.isEmpty()) return null
 
         val width = entry.width.asInt()?.takeIf { it > 0 } ?: plans.firstNotNullOfOrNull { it.width }
@@ -338,6 +352,78 @@ abstract class YtdlpBaseExtractor(
         }
         return decoded.replace(Regex("""[-_]+"""), " ")
     }
+
+    private fun buildFlatPlaylistFallbackPlans(targetUrl: String): List<ResolvedPlan> = listOf(
+        ResolvedPlan(
+            kind = "video",
+            container = "mp4",
+            label = "1080p",
+            detail = "MP4 \u00b7 up to 1080p",
+            height = 1080,
+            requiresConversion = false,
+            recommended = true,
+            fetch = FetchPlan.Ytdlp(
+                selector = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+                merge = "mp4",
+                target = targetUrl,
+            ),
+        ),
+        ResolvedPlan(
+            kind = "video",
+            container = "mp4",
+            label = "720p",
+            detail = "MP4 \u00b7 up to 720p",
+            height = 720,
+            requiresConversion = false,
+            recommended = false,
+            fetch = FetchPlan.Ytdlp(
+                selector = "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+                merge = "mp4",
+                target = targetUrl,
+            ),
+        ),
+        ResolvedPlan(
+            kind = "video",
+            container = "mp4",
+            label = "480p",
+            detail = "MP4 \u00b7 up to 480p",
+            height = 480,
+            requiresConversion = false,
+            recommended = false,
+            fetch = FetchPlan.Ytdlp(
+                selector = "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+                merge = "mp4",
+                target = targetUrl,
+            ),
+        ),
+        ResolvedPlan(
+            kind = "audio",
+            container = "mp3",
+            label = "MP3",
+            detail = "192 kbps \u00b7 audio",
+            audioBitrateKbps = 192.0,
+            requiresConversion = true,
+            recommended = true,
+            fetch = FetchPlan.Ytdlp(
+                selector = "bestaudio/best",
+                audio = AudioExtractSpec(format = "mp3", quality = "192K"),
+                target = targetUrl,
+            ),
+        ),
+        ResolvedPlan(
+            kind = "audio",
+            container = "m4a",
+            label = "M4A",
+            detail = "Original quality \u00b7 AAC",
+            requiresConversion = false,
+            recommended = false,
+            fetch = FetchPlan.Ytdlp(
+                selector = "bestaudio[acodec^=mp4a]/bestaudio/best",
+                audio = AudioExtractSpec(format = "m4a", quality = "0"),
+                target = targetUrl,
+            ),
+        ),
+    )
 }
 
 fun collectEntries(info: YtdlpInfo): List<YtdlpInfo> {

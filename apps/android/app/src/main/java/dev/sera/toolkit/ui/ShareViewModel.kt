@@ -21,9 +21,8 @@ import dev.sera.toolkit.model.PackagingMode
 import dev.sera.toolkit.model.ServiceInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -33,7 +32,6 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 
 sealed interface PendingShareAction {
@@ -300,18 +298,15 @@ class ShareViewModel internal constructor(
         val initiallyOffline = serviceInfo?.nodeAvailability?.let { it.enabled && it.healthyNodes == 0 } ?: false
         _uiState.value = ShareUiState.SingleResolving(url = url, nodesOffline = initiallyOffline)
 
-        val infoDeferred = async {
-            runCatchingCancellable { apiClient.fetchServiceInfo(serverUrl) }.getOrNull()
+        launch {
+            fetchServiceInfoQuietly(serverUrl)
         }
 
         try {
             val resolved = apiClient.resolveMedia(serverUrl, url)
-            val fetchedServiceInfo = withTimeoutOrNull(SERVICE_INFO_AWAIT_TIMEOUT_MS) {
-                infoDeferred.await()
-            } ?: serviceInfo
-            serviceInfo = fetchedServiceInfo
-            val maxItems = fetchedServiceInfo?.limits?.maxItemsPerJob?.coerceIn(1, 200) ?: MAX_SELECTED_ITEMS
-            val nodesOffline = fetchedServiceInfo?.nodeAvailability?.let { it.enabled && it.healthyNodes == 0 } ?: false
+            val currentServiceInfo = serviceInfo
+            val maxItems = currentServiceInfo?.limits?.maxItemsPerJob?.coerceIn(1, 200) ?: MAX_SELECTED_ITEMS
+            val nodesOffline = currentServiceInfo?.nodeAvailability?.let { it.enabled && it.healthyNodes == 0 } ?: false
             val selectedIds = SelectionLogic.selectItemsUpToMax(resolved.items, maxItems)
             val available = SelectionLogic.availableKinds(resolved, selectedIds)
             val preferred = currentSettings.preferredKind
@@ -334,11 +329,8 @@ class ShareViewModel internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: SeraApiException) {
-            val fetchedServiceInfo = withTimeoutOrNull(SERVICE_INFO_AWAIT_TIMEOUT_MS) {
-                infoDeferred.await()
-            } ?: serviceInfo
-            serviceInfo = fetchedServiceInfo
-            val nodesOffline = fetchedServiceInfo?.nodeAvailability?.let { it.enabled && it.healthyNodes == 0 } ?: false
+            val currentServiceInfo = serviceInfo
+            val nodesOffline = currentServiceInfo?.nodeAvailability?.let { it.enabled && it.healthyNodes == 0 } ?: false
             _uiState.value = ShareUiState.SingleError(
                 url = url,
                 error = e.apiError,
@@ -353,8 +345,6 @@ class ShareViewModel internal constructor(
                     retryable = true,
                 ),
             )
-        } finally {
-            infoDeferred.cancel()
         }
     }
 
@@ -462,9 +452,5 @@ class ShareViewModel internal constructor(
             maxItemsPerJob = serviceInfo?.limits?.maxItemsPerJob ?: MAX_SELECTED_ITEMS,
         )
         return true
-    }
-
-    companion object {
-        private const val SERVICE_INFO_AWAIT_TIMEOUT_MS = 1_000L
     }
 }

@@ -66,6 +66,7 @@ beforeAll(async () => {
       SERA_DATA_DIR: dataDir,
       SERA_EXTRACTION_NODE_TOKEN: TOKEN,
       SERA_EXTRACTION_CLAIM_HOLD_SECONDS: '1',
+      SERA_EXTRACTION_PREFER_NODES: 'true',
     }),
     probe: () =>
       Promise.reject(seraError('UNSUPPORTED_SOURCE', { detail: 'There is no video in this post' })),

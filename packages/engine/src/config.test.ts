@@ -61,17 +61,17 @@ describe('production secret and worker token hardening', () => {
     expect(withExplicit.extractionNodes.workerToken).toBe('worker-secret-token');
   });
 
-  it('defaults extraction node routing to prefer nodes with 5000ms primary grace window', () => {
+  it('defaults extraction node routing to cloud-first with 500ms primary grace window', () => {
     const defaults = loadConfig(base);
-    expect(defaults.extractionNodes.preferNodes).toBe(true);
-    expect(defaults.extractionNodes.primaryGraceMs).toBe(5_000);
+    expect(defaults.extractionNodes.preferNodes).toBe(false);
+    expect(defaults.extractionNodes.primaryGraceMs).toBe(500);
 
     const custom = loadConfig({
       ...base,
-      SERA_EXTRACTION_PREFER_NODES: 'false',
+      SERA_EXTRACTION_PREFER_NODES: 'true',
       SERA_EXTRACTION_PRIMARY_GRACE_MS: '1500',
     });
-    expect(custom.extractionNodes.preferNodes).toBe(false);
+    expect(custom.extractionNodes.preferNodes).toBe(true);
     expect(custom.extractionNodes.primaryGraceMs).toBe(1_500);
   });
 

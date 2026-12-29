@@ -13,7 +13,6 @@ import {
   INSTAGRAM_EMBED_AGENT,
   INSTAGRAM_MEDIA_HOSTS,
   INSTAGRAM_SHARE_AGENTS,
-  isReelPath,
   isSharePath,
   itemsFrom,
   mediaIdFromShortcode,
@@ -195,7 +194,6 @@ export class InstagramProvider extends YtdlpProvider {
           followRedirects: false,
           headers: {
             'user-agent': userAgent,
-            'accept-encoding': 'identity',
           },
         });
         location = header(response.headers, 'location');
@@ -441,7 +439,7 @@ export class InstagramProvider extends YtdlpProvider {
       return [embedStrategy, oembedStrategy];
     }
 
-    const preferWebApi = hasSession && !isReelPath(url);
+    const preferWebApi = hasSession;
 
     const ytdlpStrategy: ExtractionStrategy = {
       id: 'ytdlp',

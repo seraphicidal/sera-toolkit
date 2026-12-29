@@ -65,11 +65,11 @@ android {
         versionCode = buildConfigOption(
             listOf("SERA_VERSION_CODE", "SERA_ANDROID_VERSION_CODE"),
             listOf("SERA_ANDROID_VERSION_CODE", "SERA_VERSION_CODE"),
-        )?.toIntOrNull() ?: 1
+        )?.toIntOrNull() ?: 2
         versionName = buildConfigOption(
             listOf("SERA_VERSION_NAME", "SERA_ANDROID_VERSION_NAME"),
             listOf("SERA_ANDROID_VERSION_NAME", "SERA_VERSION_NAME"),
-        ) ?: "2.0.1"
+        ) ?: "2.0.2"
 
         buildConfigField("String", "DEFAULT_SERVER_URL", escapeBuildConfigString(defaultServerUrl))
 

@@ -1,8 +1,10 @@
 import { Downloader } from '@/components/downloader';
 import { ShareHint } from '@/components/share-hint';
 import { Wordmark } from '@/components/wordmark';
+import { loadServiceInfo } from '@/lib/service-info';
 
-export default function HomePage() {
+export default async function HomePage() {
+  const initialServiceInfo = await loadServiceInfo();
   return (
     <div className="flex flex-1 flex-col justify-center pt-6 pb-14 sm:pt-10">
       <div className="mb-8 text-center sm:mb-10">
@@ -14,7 +16,7 @@ export default function HomePage() {
         </p>
       </div>
 
-      <Downloader />
+      <Downloader initialServiceInfo={initialServiceInfo} />
       <ShareHint />
     </div>
   );

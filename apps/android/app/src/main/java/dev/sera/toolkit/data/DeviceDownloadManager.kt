@@ -45,7 +45,6 @@ data class SavedDownloadFile(
     val filename: String,
     val mimeType: String,
     val sizeBytes: Long,
-    val savedToPublicDownloads: Boolean,
 )
 
 class DeviceDownloadManager(
@@ -216,40 +215,22 @@ class DeviceDownloadManager(
                             parallelConnections = connections,
                             onProgress = onProgress,
                         )
-                        fos.flush()
                         written
                     }
                 }
             }
 
-            val actualFilename = withContext(Dispatchers.IO) {
+            withContext(Dispatchers.IO) {
                 val finalizeValues = ContentValues().apply {
                     put(MediaStore.Downloads.IS_PENDING, 0)
                 }
                 resolver.update(itemUri, finalizeValues, null, null)
-                runCatching {
-                    resolver.query(
-                        itemUri,
-                        arrayOf(MediaStore.Downloads.DISPLAY_NAME),
-                        null,
-                        null,
-                        null,
-                    )?.use { cursor ->
-                        if (cursor.moveToFirst()) {
-                            val col = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
-                            if (col >= 0) cursor.getString(col)?.takeIf { it.isNotBlank() } else null
-                        } else {
-                            null
-                        }
-                    }
-                }.getOrNull() ?: filename
             }
             return SavedDownloadFile(
                 uri = itemUri,
-                filename = actualFilename,
+                filename = filename,
                 mimeType = mimeType,
                 sizeBytes = writtenBytes,
-                savedToPublicDownloads = true,
             )
         } catch (t: Throwable) {
             withContext(NonCancellable + Dispatchers.IO) {
@@ -266,19 +247,19 @@ class DeviceDownloadManager(
         expectedSizeBytes: Long?,
         onProgress: suspend (TransferProgress) -> Unit,
     ): SavedDownloadFile {
-        val (targetDir, isPublic) = withContext(Dispatchers.IO) {
+        val targetDir = withContext(Dispatchers.IO) {
             val canWritePublic = hasLegacyStoragePermission(context)
             if (canWritePublic) {
                 @Suppress("DEPRECATION")
                 val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                 val seraPublic = File(publicDownloads, "SERA")
                 if (seraPublic.exists() || seraPublic.mkdirs()) {
-                    seraPublic to true
+                    seraPublic
                 } else {
-                    File(context.filesDir, "SERA").apply { mkdirs() } to false
+                    File(context.filesDir, "SERA").apply { mkdirs() }
                 }
             } else {
-                File(context.filesDir, "SERA").apply { mkdirs() } to false
+                File(context.filesDir, "SERA").apply { mkdirs() }
             }
         }
         val destFile = withContext(Dispatchers.IO) { uniqueFile(targetDir, filename) }
@@ -312,7 +293,6 @@ class DeviceDownloadManager(
                 filename = destFile.name,
                 mimeType = mimeType,
                 sizeBytes = writtenBytes,
-                savedToPublicDownloads = isPublic,
             )
         } catch (t: Throwable) {
             withContext(NonCancellable + Dispatchers.IO) {

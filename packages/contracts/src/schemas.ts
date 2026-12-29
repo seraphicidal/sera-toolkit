@@ -139,6 +139,7 @@ export const downloadOptionSchema = z.object({
   filesizeIsApproximate: z.boolean().optional(),
   requiresConversion: z.boolean(),
   recommended: z.boolean(),
+  streamUrl: z.string().optional(),
 });
 
 export const MAX_URL_LENGTH = 2048;
@@ -327,8 +328,6 @@ export const serviceInfoSchema = z.object({
   }),
   nodeAvailability: nodeAvailabilitySchema.optional(),
 });
-
-export const ServiceInfoSchema = serviceInfoSchema;
 
 export const httpUrlSchema = z
   .string()
@@ -524,21 +523,25 @@ export const remoteTaskSchema = z.object({
   createdAt: z.number().nonnegative(),
 });
 
+export const nodeNetworkScopeSchema = z.enum(['lan', 'isolated', 'public']);
+
 export const claimSchema = z.object({
   nodeId: z.string().min(1).max(64),
   providers: z.array(z.string().min(1).max(32)).max(50),
-  capacity: z.coerce.number().int().min(1).max(8).default(1),
+  capacity: z.coerce.number().int().min(1).max(16).default(1),
   networkClass: nodeNetworkClassSchema.default('residential'),
   features: z.array(z.string().min(1).max(32)).max(20).default([]),
   transport: nodeTransportSchema.optional(),
   role: nodeRoleSchema.optional(),
   priority: z.coerce.number().int().min(-1000).max(1000).optional(),
+  platform: z.string().trim().min(1).max(32).optional(),
+  lan: z.boolean().optional(),
+  networkScope: nodeNetworkScopeSchema.optional(),
+  acceptKinds: z.array(remoteTaskKindSchema).min(1).max(2).optional(),
   appVersion: z.string().min(1).max(64).optional(),
   ytdlpVersion: z.string().min(1).max(64).optional(),
   ffmpegVersion: z.string().min(1).max(64).optional(),
 });
-
-export const claimBodySchema = claimSchema;
 
 export const disconnectSchema = z.object({
   nodeId: z.string().min(1).max(64),
@@ -728,7 +731,7 @@ export const resolvedBodySchema = z.object({
   media: resolvedMediaSchema,
 });
 
-const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i);
+export const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i);
 
 export const ytdlpUpdateInfoSchema = z.object({
   version: z.string().min(1).max(64),

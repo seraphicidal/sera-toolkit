@@ -30,11 +30,24 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicBoolean
 
 class DownloadWorker(
     appContext: Context,
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
+
+    override suspend fun getForegroundInfo(): ForegroundInfo {
+        val app = applicationContext as SeraApplication
+        return buildForegroundInfo(
+            downloadManager = app.downloadManager,
+            taskId = "",
+            title = "SERA downloads",
+            statusText = "Starting…",
+            percent = 0,
+            indeterminate = true,
+        )
+    }
 
     override suspend fun doWork(): Result {
         val app = applicationContext as SeraApplication
@@ -72,8 +85,10 @@ class DownloadWorker(
             isNetworkMetered = { connectivityManager?.isActiveNetworkMetered == true },
             constrainedUnmetered = constrainedUnmetered,
             onCleanupOrphanedPending = {
-                downloadManager.cleanupOrphanedPendingMediaStoreDownloads {
-                    !coordinator.hasActiveTasks()
+                if (orphanCleanupStarted.compareAndSet(false, true)) {
+                    downloadManager.cleanupOrphanedPendingMediaStoreDownloads {
+                        !coordinator.hasActiveTasks()
+                    }
                 }
             },
             onSetForeground = { taskId, title, statusText, percent, indeterminate ->
@@ -148,6 +163,13 @@ class DownloadWorker(
 
     companion object {
         internal const val PROGRESS_NOTIFICATION_THROTTLE_MS = 600L
+        private val orphanCleanupStarted = AtomicBoolean(false)
+
+        private data class TaskMetadataPatch(
+            val remoteJobId: String?,
+            val title: String,
+            val providerLabel: String,
+        )
 
         private data class ProgressNotificationUpdate(
             val taskId: String,
@@ -392,6 +414,7 @@ class DownloadWorker(
             var outcome: PipelineResult? = null
             coroutineScope {
                 val notificationChannel = Channel<ProgressNotificationUpdate>(Channel.CONFLATED)
+                val metadataChannel = Channel<TaskMetadataPatch>(Channel.CONFLATED)
                 val notifierJob = launch(Dispatchers.Default) {
                     for (update in notificationChannel) {
                         runCatchingCancellable {
@@ -402,6 +425,27 @@ class DownloadWorker(
                                 update.percent,
                                 update.indeterminate,
                             )
+                        }
+                    }
+                }
+                val metadataJob = launch(Dispatchers.IO) {
+                    for (patch in metadataChannel) {
+                        val nowEpochMs = System.currentTimeMillis()
+                        runCatchingCancellable {
+                            taskStore.updateDownloadTasks { tasks ->
+                                tasks.map { existing ->
+                                    if (existing.id == task.id) {
+                                        existing.copy(
+                                            remoteJobId = patch.remoteJobId,
+                                            title = patch.title,
+                                            providerLabel = patch.providerLabel,
+                                            updatedAtEpochMs = nowEpochMs,
+                                        )
+                                    } else {
+                                        existing
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -432,21 +476,13 @@ class DownloadWorker(
                             persistedRemoteJobId = nextRemoteJobId
                             persistedTitle = nextTitle
                             persistedProvider = nextProvider
-                            val nowEpochMs = System.currentTimeMillis()
-                            taskStore.updateDownloadTasks { tasks ->
-                                tasks.map { existing ->
-                                    if (existing.id == task.id) {
-                                        existing.copy(
-                                            remoteJobId = nextRemoteJobId,
-                                            title = nextTitle,
-                                            providerLabel = nextProvider,
-                                            updatedAtEpochMs = nowEpochMs,
-                                        )
-                                    } else {
-                                        existing
-                                    }
-                                }
-                            }
+                            metadataChannel.trySend(
+                                TaskMetadataPatch(
+                                    remoteJobId = nextRemoteJobId,
+                                    title = nextTitle,
+                                    providerLabel = nextProvider,
+                                ),
+                            )
                         }
 
                         val nowMonoMs = nowMillis()
@@ -471,12 +507,18 @@ class DownloadWorker(
                     }
                     childJob.join()
                     notificationChannel.close()
+                    metadataChannel.close()
                     notifierJob.join()
+                    metadataJob.join()
                 } finally {
                     coordinator.unregisterRunningTask(task.id, childJob)
                     notificationChannel.close()
+                    metadataChannel.close()
                     if (notifierJob.isActive) {
                         notifierJob.cancel()
+                    }
+                    if (metadataJob.isActive) {
+                        metadataJob.cancel()
                     }
                 }
             }

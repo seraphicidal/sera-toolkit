@@ -248,12 +248,16 @@ export class ExtractionNode {
   private readonly role: NodeRole;
   private readonly priority: number | undefined;
   private readonly concurrency: number;
+  private readonly resolveConcurrency: number;
+  private readonly jobConcurrency: number;
   private readonly features: NodeFeature[];
   private stopping = false;
   private stopController = new AbortController();
   private claimAbort: AbortController | undefined;
   private readonly taskAborts = new Set<AbortController>();
   private readonly inFlight = new Set<Promise<void>>();
+  private activeResolves = 0;
+  private activeJobs = 0;
 
   constructor(
     options: NodeOptions,
@@ -276,6 +280,8 @@ export class ExtractionNode {
     this.concurrency = Number.isFinite(rawConcurrency)
       ? Math.max(1, Math.min(MAX_NODE_CONCURRENCY, Math.floor(rawConcurrency)))
       : DEFAULT_NODE_CONCURRENCY;
+    this.jobConcurrency = this.concurrency;
+    this.resolveConcurrency = Math.min(8, Math.max(4, this.concurrency * 2));
     this.features = nodeFeatures(config);
 
     if (!this.apiUrl || !this.token) {
@@ -314,18 +320,23 @@ export class ExtractionNode {
 
     try {
       while (!this.stopping) {
-        if (this.inFlight.size >= this.concurrency) {
+        const acceptKinds = this.currentAcceptKinds();
+        if (!acceptKinds.length) {
           await Promise.race(this.inFlight);
           continue;
         }
         try {
-          const task = await this.claim();
+          const task = await this.claim(acceptKinds);
           backoff = ERROR_BACKOFF_MS;
           authFailures = 0;
           if (!task || this.stopping) continue;
+          if (task.kind === 'resolve') this.activeResolves += 1;
+          else this.activeJobs += 1;
           const runPromise = this.handle(task);
           this.inFlight.add(runPromise);
           void runPromise.finally(() => {
+            if (task.kind === 'resolve') this.activeResolves = Math.max(0, this.activeResolves - 1);
+            else this.activeJobs = Math.max(0, this.activeJobs - 1);
             this.inFlight.delete(runPromise);
           });
         } catch (error) {
@@ -370,7 +381,16 @@ export class ExtractionNode {
     } catch {}
   }
 
-  private async claim(): Promise<RemoteTask | undefined> {
+  private currentAcceptKinds(): ('resolve' | 'job')[] {
+    const kinds: ('resolve' | 'job')[] = [];
+    if (this.activeResolves < this.resolveConcurrency) kinds.push('resolve');
+    if (this.activeJobs < this.jobConcurrency) kinds.push('job');
+    return kinds;
+  }
+
+  private async claim(
+    acceptKinds: readonly ('resolve' | 'job')[],
+  ): Promise<RemoteTask | undefined> {
     const controller = new AbortController();
     this.claimAbort = controller;
     const startedAt = Date.now();
@@ -385,6 +405,7 @@ export class ExtractionNode {
           role: this.role,
           ...(this.priority !== undefined ? { priority: this.priority } : {}),
           features: this.features,
+          ...(acceptKinds.length === 1 ? { acceptKinds } : {}),
         },
         CLAIM_TIMEOUT_MS,
         controller.signal,

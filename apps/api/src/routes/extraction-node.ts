@@ -34,10 +34,12 @@ import { z } from 'zod';
 import {
   authenticateExtractionNode,
   authenticateExtractionWorker,
-  createExtractionUpdatesService,
   extractionInternalRateLimit,
-  type ExtractionUpdatesService,
   type NodeAuthIdentity,
+} from '../plugins/extraction-auth.js';
+import {
+  createExtractionUpdatesService,
+  type ExtractionUpdatesService,
 } from './extraction-updates.js';
 
 function apiError(code: ErrorCode, message: string): ApiErrorBody {
@@ -109,12 +111,6 @@ const dispatchPollQuerySchema = z.object({
 
 const activityQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(100),
-});
-
-const nodeClaimSchema = claimSchema.extend({
-  platform: z.string().trim().min(1).max(32).optional(),
-  lan: z.boolean().optional(),
-  networkScope: z.enum(['lan', 'isolated', 'public']).optional(),
 });
 
 const RESOLVED_BODY_LIMIT = 4 * 1024 * 1024;
@@ -381,7 +377,7 @@ export function registerExtractionNodeRoutes(
       const auth = authenticateNode(request, reply);
       if (!auth) return reply;
 
-      const parsed = nodeClaimSchema.safeParse(request.body);
+      const parsed = claimSchema.safeParse(request.body);
       if (!parsed.success) {
         throw seraError('VALIDATION_ERROR', {
           message: 'Malformed claim.',
@@ -404,6 +400,7 @@ export function registerExtractionNodeRoutes(
         platform,
         lan,
         networkScope,
+        acceptKinds,
       } = parsed.data;
       if (!auth.isLegacy && auth.nodeId !== nodeId) {
         void reply.status(403).send(apiError('FORBIDDEN', 'Forbidden.'));
@@ -435,6 +432,7 @@ export function registerExtractionNodeRoutes(
           ...(ffmpegVersion ? { ffmpegVersion } : {}),
           ...(platform ? { platform } : {}),
           ...(effectiveLan !== undefined ? { lan: effectiveLan } : {}),
+          ...(acceptKinds?.length ? { acceptKinds } : {}),
         },
         request.signal,
       );
@@ -681,9 +679,6 @@ export function registerExtractionNodeRoutes(
         }
 
         const { taskId } = request.params;
-        if (!/^[a-f0-9]{16,64}$/.test(taskId)) {
-          throw seraError('NOT_FOUND', { detail: 'node: malformed task id' });
-        }
         if (!validateTaskOwnership(taskId, auth, reply)) return reply;
         if (extractionNodes.isCancelled(taskId)) {
           return reply.status(409).send({ accepted: false, cancelled: true });

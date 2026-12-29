@@ -60,6 +60,10 @@ export abstract class YtdlpProvider implements MediaProvider {
     return false;
   }
 
+  protected wantsFlatPlaylist(_url: URL): boolean {
+    return false;
+  }
+
   protected extractorArgs(_url: URL, _context: ProviderContext): readonly string[] {
     return [];
   }
@@ -123,8 +127,10 @@ export abstract class YtdlpProvider implements MediaProvider {
       blockedHosts: context.config.blockedHosts,
       ...(context.allowUrl ? { allowUrl: context.allowUrl } : {}),
     });
+    const flatPlaylist = this.wantsFlatPlaylist(url);
     const info = await context.probe(url.toString(), {
       playlist: this.wantsPlaylist(url),
+      ...(flatPlaylist ? { flatPlaylist: true } : {}),
       extractorArgs: this.probeExtractorArgs(url, context),
       timeoutMs: context.config.resolveTimeoutMsFor(this.id),
       maxEntries: context.config.maxItemsPerJob,
@@ -459,6 +465,74 @@ function buildFallbackPlans(
   const width = num(entry.width);
   const height = num(entry.height);
   const needsRemux = Boolean(rawExt && !STANDARD_VIDEO_EXTS.has(rawExt));
+  const rawEntryUrl = str(entry.webpage_url) ?? str(entry.url);
+  const targetUrl =
+    rawEntryUrl && !rawFormats.length ? validateProviderUrl(rawEntryUrl, urlValidation) : undefined;
+
+  if (!rawFormats.length && targetUrl) {
+    const heights = [2160, 1440, 1080, 720, 480];
+    return [
+      {
+        kind: 'video',
+        container: 'mp4',
+        label: 'Best',
+        detail: 'MP4 · highest available',
+        requiresConversion: false,
+        recommended: true,
+        fetch: {
+          via: 'ytdlp',
+          target: targetUrl,
+          selector: 'bestvideo+bestaudio/best',
+          merge: 'mp4',
+        },
+      },
+      ...heights.map((h) => ({
+        kind: 'video' as const,
+        container: 'mp4' as const,
+        label: `${h}p`,
+        height: h,
+        detail: 'MP4',
+        requiresConversion: false,
+        recommended: false,
+        fetch: {
+          via: 'ytdlp' as const,
+          target: targetUrl,
+          selector: `bestvideo[height<=${h}]+bestaudio/best[height<=${h}]/best`,
+          merge: 'mp4' as const,
+        },
+      })),
+      {
+        kind: 'audio',
+        container: 'mp3',
+        label: 'MP3',
+        detail: '320 kbps · extracted',
+        audioBitrateKbps: 320,
+        requiresConversion: true,
+        recommended: true,
+        fetch: {
+          via: 'ytdlp',
+          target: targetUrl,
+          selector: 'bestaudio/best',
+          audio: { format: 'mp3', quality: '320K' },
+        },
+      },
+      {
+        kind: 'audio',
+        container: 'm4a',
+        label: 'M4A',
+        detail: '256 kbps · extracted',
+        audioBitrateKbps: 256,
+        requiresConversion: true,
+        recommended: false,
+        fetch: {
+          via: 'ytdlp',
+          target: targetUrl,
+          selector: 'bestaudio[acodec^=mp4a]/bestaudio/best',
+          audio: { format: 'm4a', quality: '256K' },
+        },
+      },
+    ];
+  }
 
   return [
     {

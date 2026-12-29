@@ -138,16 +138,16 @@ describe('nextPollDelayMs', () => {
       progress: { percent: 25 },
     });
 
-    expect(POLL_INTERVAL_MS).toBe(1_000);
-    expect(MAX_POLL_INTERVAL_MS).toBe(3_000);
+    expect(POLL_INTERVAL_MS).toBe(500);
+    expect(MAX_POLL_INTERVAL_MS).toBe(2_000);
     expect(hasJobPollChanged(undefined, first)).toBe(true);
     expect(nextPollDelayMs(undefined, first, POLL_INTERVAL_MS)).toBe(POLL_INTERVAL_MS);
-    expect(nextPollDelayMs(first, morePercent, 3_000)).toBe(POLL_INTERVAL_MS);
-    expect(nextPollDelayMs(morePercent, newStep, 3_000)).toBe(POLL_INTERVAL_MS);
-    expect(nextPollDelayMs(newStep, newState, 3_000)).toBe(POLL_INTERVAL_MS);
+    expect(nextPollDelayMs(first, morePercent, 2_000)).toBe(POLL_INTERVAL_MS);
+    expect(nextPollDelayMs(morePercent, newStep, 2_000)).toBe(POLL_INTERVAL_MS);
+    expect(nextPollDelayMs(newStep, newState, 2_000)).toBe(POLL_INTERVAL_MS);
   });
 
-  it('backs off gently up to 3000ms on identical consecutive polls and resets on any change', () => {
+  it('backs off gently up to 2000ms on identical consecutive polls and resets on any change', () => {
     const stagnant = makeJob({
       state: 'downloading',
       step: 'Downloading',
@@ -165,10 +165,10 @@ describe('nextPollDelayMs', () => {
     const delay3 = nextPollDelayMs(stagnant, same, delay2);
     const delay4 = nextPollDelayMs(stagnant, same, delay3);
 
-    expect(delay1).toBe(1_500);
-    expect(delay2).toBe(2_250);
-    expect(delay3).toBe(3_000);
-    expect(delay4).toBe(3_000);
+    expect(delay1).toBe(750);
+    expect(delay2).toBe(1_125);
+    expect(delay3).toBe(1_688);
+    expect(delay4).toBe(2_000);
 
     const moved = makeJob({
       state: 'downloading',

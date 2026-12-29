@@ -68,11 +68,6 @@ export class MastodonProvider extends YtdlpProvider {
               detail: 'mastodon: the status carries no attachments this API can read',
             });
           }
-          if (!media.items.every((item) => item.kind === 'image')) {
-            throw seraError('UNSUPPORTED_SOURCE', {
-              detail: 'mastodon: video, which the extractor renders in more qualities',
-            });
-          }
           return media;
         },
       },
@@ -83,22 +78,6 @@ export class MastodonProvider extends YtdlpProvider {
           hostMatchesAny(url.hostname, this.hosts) ||
           hostMatchesAny(url.hostname, ctx.config.extraAllowedHosts),
         run: (target, ctx) => this.runExtractor(target, ctx),
-      },
-      {
-        id: 'instance-api-anything',
-        label: "the instance's public API, taking whatever it has",
-        run: async (target, ctx) => {
-          const media = await resolveApiOnce(target, ctx);
-          if (!media?.items.length) {
-            if (!hostMatchesAny(target.hostname, this.hosts)) {
-              throw seraError('UNSUPPORTED_SOURCE', {
-                detail: 'mastodon: nothing in the status',
-              });
-            }
-            throw seraError('MEDIA_UNAVAILABLE', { detail: 'mastodon: nothing in the status' });
-          }
-          return media;
-        },
       },
     ];
   }

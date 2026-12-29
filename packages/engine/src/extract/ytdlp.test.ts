@@ -656,8 +656,13 @@ describe('GenericProvider universal extraction waterfall', () => {
   });
 
   it('sanitizes remote node fetch headers in MediaResolver.validateRemoteMedia', async () => {
+    const remoteCfg = loadConfig({
+      NODE_ENV: 'test',
+      LOG_LEVEL: 'silent',
+      SERA_EXTRACTION_PREFER_NODES: 'true',
+    });
     const resolver = new MediaResolver({
-      config: baseCfg,
+      config: remoteCfg,
       logger: silentLogger(),
       egress: new EgressGuard({
         resolve: () => Promise.resolve([{ address: '93.184.216.34', family: 4 }]),

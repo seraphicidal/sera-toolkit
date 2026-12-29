@@ -4,15 +4,13 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import type { LegalReportCategory, LegalReportResponse } from '@sera/contracts/types';
 import { AlertIcon, CheckIcon, SpinnerIcon } from '@/components/icons';
-import { createTimeoutSignal } from '@/lib/abort';
+import { ApiError, submitLegalReport } from '@/lib/api';
 import { cleanEmail } from '@/lib/contact';
 
 export interface LegalReportFormProps {
   authoritiesEmail?: string | undefined;
   legalEmail?: string | undefined;
 }
-
-const REQUEST_TIMEOUT_MS = 15_000;
 
 function formatReceivedAt(iso: string): string {
   const parsed = Date.parse(iso);
@@ -83,15 +81,11 @@ export function LegalReportForm({ authoritiesEmail, legalEmail }: LegalReportFor
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
-    const timeout = createTimeoutSignal(controller.signal, REQUEST_TIMEOUT_MS);
     submittingRef.current = true;
     setBusy(true);
     try {
-      const response = await fetch('/api/legal/report', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        signal: timeout.signal,
-        body: JSON.stringify({
+      const data = await submitLegalReport(
+        {
           targetUrl: trimmedUrl,
           category,
           explanation: trimmedExplanation,
@@ -99,33 +93,26 @@ export function LegalReportForm({ authoritiesEmail, legalEmail }: LegalReportFor
           ...(trimmedOrg ? { notifierOrganization: trimmedOrg } : {}),
           notifierEmail: trimmedEmail,
           goodFaithConfirmed: true,
-        }),
-      });
+        },
+        controller.signal,
+      );
 
       if (controller.signal.aborted) return;
-
-      if (!response.ok) {
-        let message = 'Failed to submit notice.';
-        try {
-          const err = (await response.json()) as { error?: { message?: string; hint?: string } };
-          if (err.error?.hint) message = err.error.hint;
-          else if (err.error?.message) message = err.error.message;
-        } catch {}
-        setError(message);
-        return;
-      }
-
-      const data = (await response.json()) as LegalReportResponse;
       setReceipt(data);
-    } catch {
+    } catch (caught) {
       if (controller.signal.aborted) return;
-      if (timeout.signal.aborted && !controller.signal.aborted) {
-        setError('The request timed out while submitting the report. Please try again.');
+      if (caught instanceof ApiError) {
+        if (caught.code === 'TIMEOUT') {
+          setError('The request timed out while submitting the report. Please try again.');
+        } else if (caught.code === 'NETWORK_ERROR') {
+          setError('A network error occurred while submitting the report. Please try again.');
+        } else {
+          setError(caught.hint ?? caught.message ?? 'Failed to submit notice.');
+        }
       } else {
         setError('A network error occurred while submitting the report. Please try again.');
       }
     } finally {
-      timeout.cleanup();
       submittingRef.current = false;
       if (!controller.signal.aborted) setBusy(false);
     }

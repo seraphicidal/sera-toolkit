@@ -3,7 +3,6 @@ package dev.sera.toolkit.data
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -11,12 +10,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -25,11 +22,11 @@ import java.io.IOException
 import java.net.UnknownServiceException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLException
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToInt
 
 class DownloadExpiredException(message: String) : IOException(message)
@@ -125,7 +122,6 @@ class FileChannelSink(
     }
 
     override fun flush() {
-        channel.force(false)
     }
 
     override fun close() {
@@ -133,80 +129,29 @@ class FileChannelSink(
     }
 }
 
-internal class SlidingWindowSpeedEstimator(
-    private val startAtMs: Long,
-    private val windowMs: Long = DEFAULT_WINDOW_MS,
-    private val minElapsedMs: Long = DEFAULT_MIN_ELAPSED_MS,
-    private val ewmaAlpha: Double = DEFAULT_EWMA_ALPHA,
-) {
-    private val bucketTimestamps = LongArray(BUCKET_CAPACITY)
-    private val bucketBytes = LongArray(BUCKET_CAPACITY)
-    private var head = 0
-    private var count = 0
-    private var windowBytes = 0L
-    private var smoothedSpeed: Double? = null
+private object DirectBufferPool {
+    private const val MAX_POOLED = 8
+    private val pool = ConcurrentLinkedQueue<ByteBuffer>()
+    private val pooledCount = AtomicInteger(0)
 
-    @Synchronized
-    fun record(nowMs: Long, deltaBytes: Long): Double? {
-        val clampedNow = nowMs.coerceAtLeast(startAtMs)
-        val cutoff = clampedNow - windowMs
-        while (count > 0 && bucketTimestamps[head] < cutoff) {
-            windowBytes -= bucketBytes[head]
-            head = (head + 1) % BUCKET_CAPACITY
-            count -= 1
+    fun acquire(size: Int): ByteBuffer {
+        val existing = pool.poll()
+        if (existing != null && existing.capacity() == size) {
+            pooledCount.decrementAndGet()
+            existing.clear()
+            return existing
         }
-        if (deltaBytes > 0L) {
-            if (count > 0) {
-                val lastIndex = (head + count - 1) % BUCKET_CAPACITY
-                if (clampedNow - bucketTimestamps[lastIndex] < BUCKET_GRANULARITY_MS) {
-                    bucketBytes[lastIndex] += deltaBytes
-                    windowBytes += deltaBytes
-                } else {
-                    appendBucket(clampedNow, deltaBytes)
-                }
-            } else {
-                appendBucket(clampedNow, deltaBytes)
-            }
-        }
-        val totalElapsedMs = clampedNow - startAtMs
-        if (totalElapsedMs < minElapsedMs) {
-            return null
-        }
-        if (windowBytes <= 0L) {
-            smoothedSpeed = 0.0
-            return 0.0
-        }
-        val effectiveSpanMs = totalElapsedMs.coerceAtMost(windowMs).coerceAtLeast(1L)
-        val windowSpeed = (windowBytes.toDouble() * 1_000.0) / effectiveSpanMs.toDouble()
-        val prev = smoothedSpeed
-        val next = if (prev == null || prev <= 0.0) {
-            windowSpeed
+        return ByteBuffer.allocateDirect(size)
+    }
+
+    fun release(buffer: ByteBuffer) {
+        if (buffer.capacity() != ResumableDownloader.DIRECT_BUFFER_SIZE) return
+        if (pooledCount.incrementAndGet() <= MAX_POOLED) {
+            buffer.clear()
+            pool.offer(buffer)
         } else {
-            ewmaAlpha * windowSpeed + (1.0 - ewmaAlpha) * prev
+            pooledCount.decrementAndGet()
         }
-        smoothedSpeed = next
-        return next
-    }
-
-    private fun appendBucket(timestampMs: Long, bytes: Long) {
-        if (count == BUCKET_CAPACITY) {
-            windowBytes -= bucketBytes[head]
-            head = (head + 1) % BUCKET_CAPACITY
-            count -= 1
-        }
-        val tail = (head + count) % BUCKET_CAPACITY
-        bucketTimestamps[tail] = timestampMs
-        bucketBytes[tail] = bytes
-        count += 1
-        windowBytes += bytes
-    }
-
-    companion object {
-        const val DEFAULT_WINDOW_MS = 2_500L
-        const val DEFAULT_MIN_ELAPSED_MS = 250L
-        const val DEFAULT_EWMA_ALPHA = 0.45
-        private const val BUCKET_GRANULARITY_MS = 50L
-        private const val BUCKET_CAPACITY = 64
     }
 }
 
@@ -544,15 +489,17 @@ class ResumableDownloader(
         val remainingStart = chunk0End + 1L
         val remainingBytes = actualTotal - remainingStart
         val extraWorkers = minOf((connections - 1).toLong(), remainingBytes).toInt().coerceAtLeast(1)
-        val extraChunks = buildList(extraWorkers) {
-            var cursor = remainingStart
-            val baseSize = remainingBytes / extraWorkers
-            val remainder = remainingBytes % extraWorkers
-            for (idx in 0 until extraWorkers) {
-                val len = baseSize + if (idx < remainder) 1L else 0L
-                val end = cursor + len - 1L
-                add(ByteRangeChunk(start = cursor, end = end))
-                cursor = end + 1L
+        val workSliceBytes = minOf(WORK_STEALING_CHUNK_BYTES, maxOf(1L, (remainingBytes + extraWorkers - 1L) / extraWorkers))
+        val nextRangeCursor = AtomicLong(remainingStart)
+
+        fun claimNextRange(): ByteRangeChunk? {
+            while (true) {
+                val start = nextRangeCursor.get()
+                if (start >= actualTotal) return null
+                val end = minOf(actualTotal - 1L, start + workSliceBytes - 1L)
+                if (nextRangeCursor.compareAndSet(start, end + 1L)) {
+                    return ByteRangeChunk(start = start, end = end)
+                }
             }
         }
 
@@ -598,70 +545,95 @@ class ResumableDownloader(
 
         coroutineScope {
             val worker0 = async(ioDispatcher) {
-                val directBuf = ByteBuffer.allocateDirect(DIRECT_BUFFER_SIZE)
-                var chunk0Offset = 0L
-                var chunk0Error: IOException? = null
+                val directBuf = DirectBufferPool.acquire(DIRECT_BUFFER_SIZE)
                 try {
-                    withCallCancellation(call0) {
-                        res0.use { initialRes ->
-                            val body0 = initialRes.body ?: throw IOException("Empty response body.")
-                            streamPositionalBody(
-                                body = body0,
-                                sink = sink,
-                                startOffset = 0L,
-                                chunkEnd = chunk0End,
-                                directBuf = directBuf,
-                                onOffsetUpdated = { chunk0Offset = it },
-                                onChunkWritten = { delta -> reportParallelProgress(delta) },
-                            )
+                    var chunk0Offset = 0L
+                    var chunk0Error: IOException? = null
+                    try {
+                        withCallCancellation(call0) {
+                            res0.use { initialRes ->
+                                val body0 = initialRes.body ?: throw IOException("Empty response body.")
+                                streamPositionalBody(
+                                    body = body0,
+                                    sink = sink,
+                                    startOffset = 0L,
+                                    chunkEnd = chunk0End,
+                                    directBuf = directBuf,
+                                    onOffsetUpdated = { chunk0Offset = it },
+                                    onChunkWritten = { delta -> reportParallelProgress(delta) },
+                                )
+                            }
                         }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: DiskWriteException) {
+                        throw e
+                    } catch (e: SSLException) {
+                        throw e
+                    } catch (e: UnknownServiceException) {
+                        throw e
+                    } catch (e: IOException) {
+                        if (!currentCoroutineContext().isActive) {
+                            throw CancellationException("Download cancelled", e)
+                        }
+                        chunk0Error = e
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: DiskWriteException) {
-                    throw e
-                } catch (e: SSLException) {
-                    throw e
-                } catch (e: UnknownServiceException) {
-                    throw e
-                } catch (e: IOException) {
-                    if (!currentCoroutineContext().isActive) {
-                        throw CancellationException("Download cancelled", e)
+                    if (chunk0Offset <= chunk0End) {
+                        if (chunk0Error != null) {
+                            sleeper(backoffMillis(1))
+                        }
+                        downloadChunkRange(
+                            url = url,
+                            sink = sink,
+                            initialStart = chunk0Offset,
+                            chunkEnd = chunk0End,
+                            expectedTotal = actualTotal,
+                            strongEtag = strongEtag,
+                            directBuf = directBuf,
+                            initialTotalResumes = if (chunk0Error != null) 1 else 0,
+                            onChunkWritten = { delta -> reportParallelProgress(delta) },
+                        )
                     }
-                    chunk0Error = e
-                }
-                if (chunk0Offset <= chunk0End) {
-                    if (chunk0Error != null) {
-                        sleeper(backoffMillis(1))
+                    while (true) {
+                        val nextChunk = claimNextRange() ?: break
+                        downloadChunkRange(
+                            url = url,
+                            sink = sink,
+                            initialStart = nextChunk.start,
+                            chunkEnd = nextChunk.end,
+                            expectedTotal = actualTotal,
+                            strongEtag = strongEtag,
+                            directBuf = directBuf,
+                            initialTotalResumes = 0,
+                            onChunkWritten = { delta -> reportParallelProgress(delta) },
+                        )
                     }
-                    downloadChunkRange(
-                        url = url,
-                        sink = sink,
-                        initialStart = chunk0Offset,
-                        chunkEnd = chunk0End,
-                        expectedTotal = actualTotal,
-                        strongEtag = strongEtag,
-                        directBuf = directBuf,
-                        initialTotalResumes = if (chunk0Error != null) 1 else 0,
-                        onChunkWritten = { delta -> reportParallelProgress(delta) },
-                    )
+                } finally {
+                    DirectBufferPool.release(directBuf)
                 }
             }
 
-            val siblingWorkers = extraChunks.map { chunk ->
+            val siblingWorkers = List(extraWorkers) {
                 async(ioDispatcher) {
-                    val directBuf = ByteBuffer.allocateDirect(DIRECT_BUFFER_SIZE)
-                    downloadChunkRange(
-                        url = url,
-                        sink = sink,
-                        initialStart = chunk.start,
-                        chunkEnd = chunk.end,
-                        expectedTotal = actualTotal,
-                        strongEtag = strongEtag,
-                        directBuf = directBuf,
-                        initialTotalResumes = 0,
-                        onChunkWritten = { delta -> reportParallelProgress(delta) },
-                    )
+                    val directBuf = DirectBufferPool.acquire(DIRECT_BUFFER_SIZE)
+                    try {
+                        while (true) {
+                            val chunk = claimNextRange() ?: break
+                            downloadChunkRange(
+                                url = url,
+                                sink = sink,
+                                initialStart = chunk.start,
+                                chunkEnd = chunk.end,
+                                expectedTotal = actualTotal,
+                                strongEtag = strongEtag,
+                                directBuf = directBuf,
+                                initialTotalResumes = 0,
+                                onChunkWritten = { delta -> reportParallelProgress(delta) },
+                            )
+                        }
+                    } finally {
+                        DirectBufferPool.release(directBuf)
+                    }
                 }
             }
 
@@ -1105,7 +1077,7 @@ class ResumableDownloader(
         var hasNotified = false
         var flushedFirst = false
         val speedEstimator = SlidingWindowSpeedEstimator(startAtMs = sessionStartAt)
-        val directBuf = ByteBuffer.allocateDirect(DIRECT_BUFFER_SIZE)
+        val directBuf = DirectBufferPool.acquire(DIRECT_BUFFER_SIZE)
 
         val source = body.source()
         try {
@@ -1179,6 +1151,7 @@ class ResumableDownloader(
             }
         } finally {
             runCatching { source.close() }
+            DirectBufferPool.release(directBuf)
         }
         bytesWritten
     }
@@ -1224,8 +1197,9 @@ class ResumableDownloader(
 
     companion object {
         internal const val DIRECT_BUFFER_SIZE = 256 * 1024
-        internal const val DEFAULT_PARALLEL_MIN_SIZE_BYTES = 8L * 1024L * 1024L
+        internal const val DEFAULT_PARALLEL_MIN_SIZE_BYTES = 16L * 1024L * 1024L
         internal const val DEFAULT_PARALLEL_FOUR_WAY_MIN_SIZE_BYTES = 24L * 1024L * 1024L
+        private const val WORK_STEALING_CHUNK_BYTES = 4L * 1024L * 1024L
         private const val MAX_PARALLEL_CONNECTIONS = 8
         private const val PROGRESS_THROTTLE_MS = 200L
         private const val DEFAULT_MAX_RESUME_ATTEMPTS = 5
@@ -1233,48 +1207,5 @@ class ResumableDownloader(
         private const val MAX_RETRY_AFTER_MS = 60_000L
         private val CONTENT_RANGE_PATTERN = Regex("^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)$", RegexOption.IGNORE_CASE)
         private val UNSATISFIABLE_RANGE_PATTERN = Regex("^bytes\\s+\\*/(\\d+)$", RegexOption.IGNORE_CASE)
-    }
-}
-
-internal suspend fun Call.awaitResponse(): Response {
-    return suspendCancellableCoroutine { cont ->
-        cont.invokeOnCancellation { cancel() }
-        enqueue(
-            object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    if (cont.isActive) {
-                        cont.resumeWithException(e)
-                    }
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    if (cont.isActive) {
-                        cont.resume(response) { _, value, _ ->
-                            value.close()
-                        }
-                    } else {
-                        response.close()
-                    }
-                }
-            },
-        )
-    }
-}
-
-internal suspend inline fun <T> withCallCancellation(
-    call: Call,
-    block: () -> T,
-): T {
-    val cancelHook = Job(currentCoroutineContext()[Job])
-    val handle = cancelHook.invokeOnCompletion { cause ->
-        if (cause != null) {
-            call.cancel()
-        }
-    }
-    return try {
-        block()
-    } finally {
-        handle.dispose()
-        cancelHook.complete()
     }
 }

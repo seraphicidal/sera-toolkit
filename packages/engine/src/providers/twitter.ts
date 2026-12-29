@@ -172,16 +172,28 @@ export class TwitterProvider extends YtdlpProvider {
     _url: URL,
     _context: ProviderContext,
   ): readonly ExtractionStrategy[] {
+    let prefetchedFx: Promise<ResolvedMedia> | undefined;
+    const fxFor = (target: URL, ctx: ProviderContext): Promise<ResolvedMedia> => {
+      if (!prefetchedFx) {
+        prefetchedFx = this.viaFxTwitter(target, ctx);
+        prefetchedFx.catch(() => undefined);
+      }
+      return prefetchedFx;
+    };
+
     return [
       {
         id: 'syndication',
         label: "the endpoint X's embed widget calls",
-        run: (target, ctx) => this.viaSyndication(target, ctx),
+        run: (target, ctx) => {
+          void fxFor(target, ctx);
+          return this.viaSyndication(target, ctx);
+        },
       },
       {
         id: 'fxtwitter',
         label: 'the FixTweet API',
-        run: (target, ctx) => this.viaFxTwitter(target, ctx),
+        run: (target, ctx) => fxFor(target, ctx),
       },
       {
         id: 'gallerydl',
@@ -272,7 +284,7 @@ export class TwitterProvider extends YtdlpProvider {
     endpoint.searchParams.set('token', token);
     endpoint.searchParams.set('lang', 'en');
 
-    const { body } = await context.fetchText(endpoint, 2 * 1024 * 1024);
+    const { body } = await context.fetchText(endpoint, 2 * 1024 * 1024, { timeoutMs: 5_000 });
     const tweet = JSON.parse(body) as SyndicatedTweet;
     return typeof tweet?.id_str === 'string' ? tweet : undefined;
   }
@@ -284,7 +296,7 @@ export class TwitterProvider extends YtdlpProvider {
     }
 
     const endpoint = new URL(`https://api.fxtwitter.com/status/${id}`);
-    const { body } = await context.fetchText(endpoint, 4 * 1024 * 1024);
+    const { body } = await context.fetchText(endpoint, 4 * 1024 * 1024, { timeoutMs: 5_000 });
     let parsed: FxTweetResponse;
     try {
       parsed = JSON.parse(body) as FxTweetResponse;

@@ -31,6 +31,8 @@ class YoutubeExtractor(
     override fun wantsPlaylist(url: HttpUrl): Boolean =
         url.encodedPath.startsWith("/playlist") && url.queryParameter("list") != null
 
+    override fun wantsFlatPlaylist(url: HttpUrl): Boolean = wantsPlaylist(url)
+
     private fun sanitizePlayerClients(raw: String?): String? {
         val cleaned = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val tokens = cleaned.split(',')

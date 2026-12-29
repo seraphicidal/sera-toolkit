@@ -1,41 +1,12 @@
 'use client';
 
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo } from 'react';
 import type { MediaInfo } from '@sera/contracts/types';
-import { AudioIcon, FileIcon, GifIcon, ImageIcon, VideoIcon } from './icons';
-import { cx, formatDuration, isSafeDownloadPath, pluralize } from '@/lib/format';
-
-const KIND_ICON = {
-  video: VideoIcon,
-  audio: AudioIcon,
-  image: ImageIcon,
-  gif: GifIcon,
-  file: FileIcon,
-  unknown: VideoIcon,
-} as const;
+import { cx, formatDuration, pluralize } from '@/lib/format';
+import { ProxyThumbnail } from './proxy-thumbnail';
 
 export const MediaPreview = memo(function MediaPreview({ info }: { readonly info: MediaInfo }) {
-  const [retries, setRetries] = useState(0);
-  const [failedThumbnail, setFailedThumbnail] = useState<string>();
-  const retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const primary = info.items[0];
-  const Icon = KIND_ICON[primary?.kind ?? 'unknown'];
-  const safeThumbnail =
-    info.thumbnail && isSafeDownloadPath(info.thumbnail) ? info.thumbnail : undefined;
-  const showThumbnail = Boolean(safeThumbnail) && failedThumbnail !== safeThumbnail;
-
-  useEffect(() => {
-    setRetries(0);
-    setFailedThumbnail(undefined);
-    if (retryTimer.current) {
-      clearTimeout(retryTimer.current);
-      retryTimer.current = undefined;
-    }
-    return () => {
-      if (retryTimer.current) clearTimeout(retryTimer.current);
-    };
-  }, [safeThumbnail]);
-
   const subtitle = [
     info.author,
     info.duration ? formatDuration(info.duration) : undefined,
@@ -56,30 +27,12 @@ export const MediaPreview = memo(function MediaPreview({ info }: { readonly info
             'size-20 sm:size-24',
           )}
         >
-          {showThumbnail ? (
-            <img
-              src={
-                retries > 0 && safeThumbnail
-                  ? `${safeThumbnail}${safeThumbnail.includes('?') ? '&' : '?'}retry=${retries}`
-                  : safeThumbnail
-              }
-              alt=""
-              loading="eager"
-              fetchPriority="high"
-              decoding="async"
-              onError={() => {
-                if (retries < 1) {
-                  if (retryTimer.current) clearTimeout(retryTimer.current);
-                  retryTimer.current = setTimeout(() => setRetries((r) => r + 1), 1000);
-                } else {
-                  setFailedThumbnail(safeThumbnail);
-                }
-              }}
-              className="size-full object-cover"
-            />
-          ) : (
-            <Icon size={26} className="text-[var(--color-ink-faint)]" />
-          )}
+          <ProxyThumbnail
+            src={info.thumbnail}
+            kind={primary?.kind ?? 'unknown'}
+            iconSize={26}
+            eager
+          />
         </div>
 
         <div className="flex min-w-0 flex-1 flex-col justify-center gap-1">

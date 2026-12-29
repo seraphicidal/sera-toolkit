@@ -7,14 +7,13 @@ import {
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent,
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
 import { ClipboardIcon, CloseIcon, LinkIcon, SpinnerIcon } from './icons';
 import { cx, pluralize } from '@/lib/format';
 import { firstHttpUrl, parseBatchUrls } from '@/lib/share';
-
-export { parseBatchUrls };
 
 export const MAX_BATCH_URLS = 50;
 
@@ -147,6 +146,39 @@ export const UrlForm = memo(function UrlForm({
     }
   };
 
+  const applyPastedText = (trimmed: string): boolean => {
+    const batch = parseBatchUrls(trimmed);
+    if (batch.length > 1) {
+      const capped = batch.slice(0, MAX_BATCH_URLS);
+      onChange(capped.join('\n'));
+      if (onSubmitBatch) {
+        onSubmitBatch(capped);
+      } else {
+        onSubmit(capped[0]!);
+      }
+      return true;
+    }
+    const cleaned = batch[0] ?? firstHttpUrl(trimmed);
+    if (!cleaned) return false;
+    onChange(cleaned);
+    onSubmit(cleaned);
+    return true;
+  };
+
+  const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>): void => {
+    if (busy || disabled) return;
+    const el = event.currentTarget;
+    const replacesAll =
+      !value.trim() || (el.selectionStart === 0 && el.selectionEnd === el.value.length);
+    if (!replacesAll) return;
+    const pasted = event.clipboardData.getData('text').trim();
+    if (!pasted) return;
+    if (applyPastedText(pasted)) {
+      event.preventDefault();
+      if (pasteHint) setPasteHint('');
+    }
+  };
+
   const paste = async (): Promise<void> => {
     if (busyRef.current || disabledRef.current) return;
     setPasteHint('');
@@ -157,23 +189,11 @@ export const UrlForm = memo(function UrlForm({
         inputRef.current?.focus();
         return;
       }
-      const batch = parseBatchUrls(trimmed);
-      if (batch.length > 1) {
-        const capped = batch.slice(0, MAX_BATCH_URLS);
-        const joined = capped.join('\n');
-        onChange(joined);
-        inputRef.current?.focus();
-        if (onSubmitBatch) {
-          onSubmitBatch(capped);
-        } else {
-          onSubmit(capped[0]!);
-        }
-        return;
+      if (!applyPastedText(trimmed)) {
+        onChange(trimmed);
+        onSubmit(trimmed);
       }
-      const cleaned = batch[0] ?? firstHttpUrl(trimmed) ?? trimmed;
-      onChange(cleaned);
       inputRef.current?.focus();
-      onSubmit(cleaned);
     } catch {
       if (busyRef.current || disabledRef.current) return;
       inputRef.current?.focus();
@@ -217,6 +237,7 @@ export const UrlForm = memo(function UrlForm({
             if (pasteHint) setPasteHint('');
             onChange(event.target.value);
           }}
+          onPaste={handlePaste}
           onKeyDown={handleKeyDown}
           className="max-h-42 min-h-14 min-w-0 flex-1 resize-none border-none bg-transparent py-4 text-base leading-normal text-[var(--color-ink)] ring-0 outline-none placeholder:text-[var(--color-ink-faint)] focus:border-none focus:ring-0 focus:outline-none"
         />

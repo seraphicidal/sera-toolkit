@@ -1,8 +1,9 @@
-import { lookup as dnsLookup, type LookupAddress } from 'node:dns';
+import type { LookupAddress } from 'node:dns';
 import type { Readable, Transform } from 'node:stream';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import { Agent, buildConnector, request, type Dispatcher } from 'undici';
 import { seraError } from '../errors.js';
+import { lookupCachedDnsCallback } from './dns-cache.js';
 import { isIpLiteral, isPublicAddress } from './ip.js';
 
 const permissiveDispatchers = new WeakSet<Dispatcher>();
@@ -25,7 +26,7 @@ function guardedLookup(
   options: { family?: number | undefined; all?: boolean | undefined; hints?: number | undefined },
   callback: LookupCallback,
 ): void {
-  dnsLookup(hostname, { ...options, all: true, verbatim: true }, (err, addresses) => {
+  lookupCachedDnsCallback(hostname, options, (err, addresses) => {
     if (err) {
       callback(err, '', 4);
       return;
@@ -36,7 +37,7 @@ function guardedLookup(
       return;
     }
     if (options.all) {
-      callback(null, safe);
+      callback(null, [...safe]);
       return;
     }
     const first = safe[0]!;

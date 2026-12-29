@@ -313,7 +313,7 @@ class TwitterExtractor(
             url = endpoint,
             maxBytes = 2L * 1024L * 1024L,
             allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
-            timeoutMs = context.resolveTimeoutMs,
+            timeoutMs = kotlin.math.min(context.resolveTimeoutMs, 5_000L),
             isCancelled = context.isCancelled,
         )
         val parsed = runCatchingCancellable {
@@ -368,7 +368,7 @@ class TwitterExtractor(
             url = endpoint,
             maxBytes = 4L * 1024L * 1024L,
             allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
-            timeoutMs = context.resolveTimeoutMs,
+            timeoutMs = kotlin.math.min(context.resolveTimeoutMs, 5_000L),
             isCancelled = context.isCancelled,
         )
         val parsed = try {

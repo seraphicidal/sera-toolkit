@@ -214,6 +214,9 @@ class FfmpegMediaProcessor(
         maxOutputBytes: Long? = null,
         threads: Int = defaultFfmpegThreads(),
         timeoutMs: Long,
+        tags: MediaAudioTags? = null,
+        coverPath: File? = null,
+        scratchDir: File? = null,
         isCancelled: () -> Boolean = { false },
         onProgress: (Double) -> Unit = {},
     ) {
@@ -233,8 +236,29 @@ class FfmpegMediaProcessor(
             )
         }
 
+        val combinedTagging = spec is ConversionSpec.Audio &&
+            spec.container in TAGGABLE_AUDIO &&
+            scratchDir != null &&
+            (tags != null || coverPath != null)
+
+        val args = if (combinedTagging) {
+            buildConvertAndTagAudioArgs(
+                input = input,
+                output = output,
+                spec = spec as ConversionSpec.Audio,
+                source = source,
+                tags = tags ?: MediaAudioTags(),
+                coverPath = coverPath,
+                scratchDir = scratchDir!!,
+                threads = threads,
+                maxOutputBytes = maxOutputBytes,
+                isCancelled = isCancelled,
+            )
+        } else {
+            buildConvertArgs(input, output, spec, source, threads, maxOutputBytes)
+        }
+
         var lastPercent = 0.0
-        val args = buildConvertArgs(input, output, spec, source, threads, maxOutputBytes)
         val result = executor.runFfmpeg(
             args = args,
             workDir = output.parentFile ?: input.parentFile ?: File("."),
@@ -273,6 +297,93 @@ class FfmpegMediaProcessor(
             )
         }
         onProgress(100.0)
+    }
+
+    private suspend fun buildConvertAndTagAudioArgs(
+        input: File,
+        output: File,
+        spec: ConversionSpec.Audio,
+        source: FfprobeResult,
+        tags: MediaAudioTags,
+        coverPath: File?,
+        scratchDir: File,
+        threads: Int,
+        maxOutputBytes: Long?,
+        isCancelled: () -> Boolean,
+    ): List<String> {
+        val extension = spec.container.lowercase()
+        val metadataPath = writeAudioMetadataFile(extension, tags, coverPath, scratchDir, isCancelled)
+        val oggCover = extension == "opus" && coverPath != null
+        val attachedCover = coverPath?.takeIf { !oggCover }
+        val args = mutableListOf(
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-protocol_whitelist",
+            "file,pipe,data",
+            "-i",
+            input.absolutePath,
+            "-i",
+            metadataPath.absolutePath,
+        )
+        if (attachedCover != null) {
+            args.addAll(listOf("-i", attachedCover.absolutePath))
+        }
+        args.addAll(listOf("-threads", threads.toString(), "-max_muxing_queue_size", "1024"))
+        args.addAll(listOf("-map", "0:a"))
+        if (attachedCover != null) {
+            args.addAll(listOf("-map", "2:v"))
+        }
+        args.addAll(listOf("-map_metadata", "1"))
+        val codecArgs = audioArgs(spec, source.audio?.codec).filterNot { it == "-vn" }
+        args.addAll(codecArgs)
+        if (attachedCover != null) {
+            args.addAll(listOf("-c:v", "copy", "-disposition:v", "attached_pic", "-metadata:s:v", "title=Cover"))
+        }
+        if (extension == "mp3") {
+            args.addAll(listOf("-id3v2_version", "3"))
+        }
+        if (extension == "m4a") {
+            args.addAll(listOf("-movflags", "+faststart"))
+        }
+        if (maxOutputBytes != null && maxOutputBytes > 0L) {
+            args.addAll(listOf("-fs", maxOutputBytes.toString()))
+        }
+        args.addAll(listOf("-progress", "pipe:1", "-nostats", output.absolutePath))
+        return args
+    }
+
+    private suspend fun writeAudioMetadataFile(
+        extension: String,
+        tags: MediaAudioTags,
+        coverPath: File?,
+        scratchDir: File,
+        isCancelled: () -> Boolean,
+    ): File {
+        val lines = mutableListOf(";FFMETADATA1")
+        tags.title?.let { lines.add("title=${escapeMetadata(it)}") }
+        tags.artist?.let { lines.add("artist=${escapeMetadata(it)}") }
+        tags.album?.let { lines.add("album=${escapeMetadata(it)}") }
+
+        if (extension == "opus" && coverPath != null) {
+            val jpeg = withContext(Dispatchers.IO) { coverPath.readBytes() }
+            val parsedDims = parseJpegDimensions(jpeg)
+            val (width, height) = if (parsedDims != null) {
+                parsedDims
+            } else {
+                val cover = executor.probeMedia(coverPath, timeoutMs = 30_000L, isCancelled = isCancelled)
+                (cover.video?.width ?: 0) to (cover.video?.height ?: 0)
+            }
+            lines.add("METADATA_BLOCK_PICTURE=${escapeMetadata(pictureBlock(jpeg, width, height))}")
+        }
+
+        val metadataPath = File(scratchDir, "tags.ffmeta")
+        withContext(Dispatchers.IO) {
+            metadataPath.writeText("${lines.joinToString("\n")}\n", Charsets.UTF_8)
+        }
+        return metadataPath
     }
 
     suspend fun trimMedia(
@@ -404,28 +515,8 @@ class FfmpegMediaProcessor(
             throw seraError(SeraErrorCode.CONVERSION_FAILED, detail = "cannot tag .$extension")
         }
 
-        val lines = mutableListOf(";FFMETADATA1")
-        tags.title?.let { lines.add("title=${escapeMetadata(it)}") }
-        tags.artist?.let { lines.add("artist=${escapeMetadata(it)}") }
-        tags.album?.let { lines.add("album=${escapeMetadata(it)}") }
-
         val oggCover = extension == "opus" && coverPath != null
-        if (extension == "opus" && coverPath != null) {
-            val jpeg = withContext(Dispatchers.IO) { coverPath.readBytes() }
-            val parsedDims = parseJpegDimensions(jpeg)
-            val (width, height) = if (parsedDims != null) {
-                parsedDims
-            } else {
-                val cover = executor.probeMedia(coverPath, timeoutMs = 30_000L, isCancelled = isCancelled)
-                (cover.video?.width ?: 0) to (cover.video?.height ?: 0)
-            }
-            lines.add("METADATA_BLOCK_PICTURE=${escapeMetadata(pictureBlock(jpeg, width, height))}")
-        }
-
-        val metadataPath = File(scratchDir, "tags.ffmeta")
-        withContext(Dispatchers.IO) {
-            metadataPath.writeText("${lines.joinToString("\n")}\n", Charsets.UTF_8)
-        }
+        val metadataPath = writeAudioMetadataFile(extension, tags, coverPath, scratchDir, isCancelled)
 
         val picture = coverPath != null && !oggCover
         val args = mutableListOf(

@@ -16,7 +16,7 @@ import { seraError, SeraError } from '../errors.js';
 import type { Logger } from '../logging.js';
 import type { ResolvedMedia } from '../providers/types.js';
 import { urlExtension } from '../security/url.js';
-import type { ExtractionBackend, NetworkClass } from './router.js';
+import type { ExtractionBackend, NetworkClass, ResolveContext } from './router.js';
 
 export type {
   NodeFeature,
@@ -38,6 +38,7 @@ export interface NodeMetadata {
   readonly ffmpegVersion?: string;
   readonly platform?: string;
   readonly lan?: boolean;
+  readonly acceptKinds?: readonly RemoteTaskKind[];
 }
 
 const LAN_PLATFORMS = new Set(['android', 'ios', 'mobile']);
@@ -149,6 +150,7 @@ interface NodeRecord {
   ffmpegVersion?: string;
   platform?: string;
   lan?: boolean;
+  acceptKinds?: readonly RemoteTaskKind[];
   seen: number;
 }
 
@@ -181,7 +183,7 @@ export interface RemoteFile {
 }
 
 const DEFAULT_LEASE_SECONDS = 60;
-const DEFAULT_PRIMARY_GRACE_MS = 5_000;
+const DEFAULT_PRIMARY_GRACE_MS = 500;
 
 function defaultLeaseMs(): number {
   const raw = process.env.SERA_EXTRACTION_LEASE_SECONDS;
@@ -295,6 +297,7 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
     const ffmpegVersion = metadata?.ffmpegVersion ?? known?.ffmpegVersion;
     const platform = metadata?.platform ?? known?.platform;
     const lan = metadata?.lan ?? known?.lan;
+    const acceptKinds = metadata?.acceptKinds;
     const record: NodeRecord = {
       id: nodeId,
       providers: [...providers],
@@ -309,6 +312,7 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
       ...(ffmpegVersion ? { ffmpegVersion } : {}),
       ...(platform ? { platform } : {}),
       ...(lan !== undefined ? { lan } : {}),
+      ...(acceptKinds?.length ? { acceptKinds: [...acceptKinds] } : {}),
       seen: Date.now(),
     };
     this.nodes.set(nodeId, record);
@@ -319,7 +323,8 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
         known.providers.join() !== record.providers.join() ||
         known.features.join() !== record.features.join() ||
         known.platform !== record.platform ||
-        known.lan !== record.lan);
+        known.lan !== record.lan ||
+        (known.acceptKinds?.join() ?? '') !== (record.acceptKinds?.join() ?? ''));
     if (
       known?.features.join() !== record.features.join() ||
       known?.transport !== record.transport ||
@@ -452,8 +457,9 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
     if (task.networkClass && task.networkClass !== node.networkClass) return false;
     if (task.avoid?.includes(node.id)) return false;
     if (!this.nodeAllowedForTask(node, task)) return false;
+    if (node.acceptKinds && !node.acceptKinds.includes(task.kind)) return false;
     if (!requiredFeatures(task).every((feature) => node.features.includes(feature))) return false;
-    return this.inFlightFor(node.id) < node.capacity;
+    return this.hasCapacityFor(node, task.kind);
   }
 
   private eligibleHealthyPrimaries(task: RemoteTask): NodeRecord[] {
@@ -464,6 +470,8 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
         nodeSupportsProvider(node.providers, task.providerId) &&
         !task.avoid?.includes(node.id) &&
         this.nodeAllowedForTask(node, task) &&
+        (!node.acceptKinds || node.acceptKinds.includes(task.kind)) &&
+        this.hasCapacityFor(node, task.kind) &&
         needed.every((feature) => node.features.includes(feature)),
     );
   }
@@ -515,12 +523,21 @@ export class ExtractionNodeRegistry implements RemoteExtraction {
     pending.primaryGraceUntil = undefined;
   }
 
-  private inFlightFor(nodeId: string): number {
+  private inFlightFor(nodeId: string, kind?: RemoteTask['kind']): number {
     let count = 0;
     for (const pending of this.pending.values()) {
-      if (pending.claimedBy === nodeId) count += 1;
+      if (pending.claimedBy === nodeId && (kind === undefined || pending.task.kind === kind)) {
+        count += 1;
+      }
     }
     return count;
+  }
+
+  private hasCapacityFor(node: NodeRecord, kind: RemoteTask['kind']): boolean {
+    if (kind === 'resolve' && node.acceptKinds?.includes('resolve')) {
+      return this.inFlightFor(node.id, 'resolve') < Math.min(8, Math.max(4, node.capacity * 2));
+    }
+    return this.inFlightFor(node.id) < node.capacity;
   }
 
   claim(
@@ -1135,6 +1152,70 @@ function newTaskId(): string {
   return randomUUID().replace(/-/g, '');
 }
 
+async function dispatchResolveWithFailover(
+  registry: RemoteExtraction,
+  url: URL,
+  providerId: string,
+  options: {
+    readonly networkClass?: NetworkClass;
+    readonly requires?: readonly NodeFeature[];
+    readonly stopOnAuthRequired?: boolean;
+    readonly signal?: AbortSignal;
+    readonly context?: ResolveContext;
+  },
+): Promise<ResolvedMedia> {
+  const tried: string[] = [];
+  for (;;) {
+    let claimedBy: string | undefined;
+    try {
+      return await registry.dispatch(
+        {
+          kind: 'resolve',
+          url: url.toString(),
+          providerId,
+          ...(options.networkClass ? { networkClass: options.networkClass } : {}),
+          ...(options.requires?.length ? { requires: options.requires } : {}),
+          ...(tried.length ? { avoid: [...tried] } : {}),
+          ...(options.context?.activityId ? { activityId: options.context.activityId } : {}),
+          ...(options.context?.requester ? { requester: options.context.requester } : {}),
+        },
+        {
+          onClaimed: (nodeId) => {
+            claimedBy = nodeId;
+            options.context?.onHandledBy?.(nodeId);
+          },
+          ...(options.signal ? { signal: options.signal } : {}),
+        },
+      );
+    } catch (error) {
+      const failure = classifyFailure(error);
+      const code = SeraError.from(error).code;
+      if (
+        !claimedBy ||
+        isDefinitive(failure) ||
+        (options.stopOnAuthRequired && code === 'PROVIDER_AUTH_REQUIRED') ||
+        options.signal?.aborted
+      ) {
+        throw error;
+      }
+      tried.push(claimedBy);
+      await registry.refreshStatus?.().catch(() => undefined);
+      if (
+        !hasAlternativeNode(
+          registry,
+          providerId,
+          url.toString(),
+          options.networkClass,
+          tried,
+          options.requires ?? [],
+        )
+      ) {
+        throw error;
+      }
+    }
+  }
+}
+
 export function remoteBackend(
   registry: RemoteExtraction,
   networkClass: NetworkClass = 'residential',
@@ -1147,48 +1228,13 @@ export function remoteBackend(
       return registry.availableProviders(networkClass);
     },
     isHealthy: () => registry.hasHealthyNode(networkClass),
-    resolve: async (url, providerId, signal, context) => {
-      const tried: string[] = [];
-      for (;;) {
-        let claimedBy: string | undefined;
-        try {
-          return await registry.dispatch(
-            {
-              kind: 'resolve',
-              url: url.toString(),
-              providerId,
-              networkClass,
-              ...(tried.length ? { avoid: [...tried] } : {}),
-              ...(context?.activityId ? { activityId: context.activityId } : {}),
-              ...(context?.requester ? { requester: context.requester } : {}),
-            },
-            {
-              onClaimed: (nodeId) => {
-                claimedBy = nodeId;
-                context?.onHandledBy?.(nodeId);
-              },
-              ...(signal ? { signal } : {}),
-            },
-          );
-        } catch (error) {
-          const failure = classifyFailure(error);
-          const code = SeraError.from(error).code;
-          if (
-            !claimedBy ||
-            isDefinitive(failure) ||
-            code === 'PROVIDER_AUTH_REQUIRED' ||
-            signal?.aborted
-          ) {
-            throw error;
-          }
-          tried.push(claimedBy);
-          await registry.refreshStatus?.().catch(() => undefined);
-          if (!hasAlternativeNode(registry, providerId, url.toString(), networkClass, tried)) {
-            throw error;
-          }
-        }
-      }
-    },
+    resolve: (url, providerId, signal, context) =>
+      dispatchResolveWithFailover(registry, url, providerId, {
+        networkClass,
+        stopOnAuthRequired: true,
+        ...(signal ? { signal } : {}),
+        ...(context ? { context } : {}),
+      }),
   };
 }
 
@@ -1209,40 +1255,11 @@ export function sessionBackend(
       return registry.availableProviders();
     },
     isHealthy: () => registry.hasFeature(feature, providerId),
-    resolve: async (url, providerId, signal, context) => {
-      const tried: string[] = [];
-      for (;;) {
-        let claimedBy: string | undefined;
-        try {
-          return await registry.dispatch(
-            {
-              kind: 'resolve',
-              url: url.toString(),
-              providerId,
-              requires: [feature],
-              ...(tried.length ? { avoid: [...tried] } : {}),
-              ...(context?.activityId ? { activityId: context.activityId } : {}),
-              ...(context?.requester ? { requester: context.requester } : {}),
-            },
-            {
-              onClaimed: (nodeId) => {
-                claimedBy = nodeId;
-                context?.onHandledBy?.(nodeId);
-              },
-              ...(signal ? { signal } : {}),
-            },
-          );
-        } catch (error) {
-          if (!claimedBy || isDefinitive(classifyFailure(error))) throw error;
-          tried.push(claimedBy);
-          await registry.refreshStatus?.().catch(() => undefined);
-          if (
-            !hasAlternativeNode(registry, providerId, url.toString(), undefined, tried, [feature])
-          ) {
-            throw error;
-          }
-        }
-      }
-    },
+    resolve: (url, providerId, signal, context) =>
+      dispatchResolveWithFailover(registry, url, providerId, {
+        requires: [feature],
+        ...(signal ? { signal } : {}),
+        ...(context ? { context } : {}),
+      }),
   };
 }

@@ -30,11 +30,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.decodeFromStream
 import okhttp3.Cache
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -351,7 +352,6 @@ class SeraApiClient(
                             return@launch
                         }
                         sleeper(currentDelayMs)
-                        currentDelayMs = (currentDelayMs * 5L / 4L).coerceAtMost(MAX_POLL_INTERVAL_MS)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: SeraApiException) {
@@ -512,6 +512,7 @@ class SeraApiClient(
         }
     }.buffer(Channel.UNLIMITED)
 
+    @OptIn(ExperimentalSerializationApi::class)
     private suspend inline fun <reified T> executeJson(
         request: Request,
         crossinline onDecoded: (T) -> Unit = {},
@@ -524,9 +525,12 @@ class SeraApiClient(
                     val call = resolvedHttpClient().newCall(request)
                     withCallCancellation(call) {
                         call.awaitResponse().use { res ->
-                            val rawBody = readBoundedUtf8Body(res.body)
+                            val bounded = readBoundedBuffer(res.body)
                             val retryAfter = parseRetryAfterSeconds(res.header("Retry-After"))
                             if (!res.isSuccessful) {
+                                val rawBody = bounded.readString(
+                                    res.body?.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8,
+                                )
                                 val parsedError = try {
                                     json.decodeFromString<ApiErrorBody>(rawBody).error
                                 } catch (_: Exception) {
@@ -560,7 +564,12 @@ class SeraApiClient(
                                 )
                             } else {
                                 try {
-                                    val decoded = json.decodeFromString<T>(rawBody)
+                                    val charset = res.body?.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+                                    val decoded = if (charset == Charsets.UTF_8) {
+                                        json.decodeFromStream<T>(bounded.inputStream())
+                                    } else {
+                                        json.decodeFromString<T>(bounded.readString(charset))
+                                    }
                                     onDecoded(decoded)
                                     HttpJsonOutcome.Success(decoded)
                                 } catch (_: Exception) {
@@ -615,7 +624,7 @@ class SeraApiClient(
 
     companion object {
         const val STREAM_GRACE_MS = 2_500L
-        const val POLL_INTERVAL_MS = 800L
+        const val POLL_INTERVAL_MS = 600L
         const val SSE_IDLE_READ_TIMEOUT_MS = 90_000L
         const val DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES = 12
         const val DEFAULT_MAX_OBSERVE_DURATION_MS = 30L * 60L * 1_000L
@@ -629,9 +638,6 @@ class SeraApiClient(
         private const val MAX_RETRY_AFTER_MS = 60_000L
         private const val REMOTE_CANCEL_TIMEOUT_MS = 4_000L
         private val JOB_ID_PATTERN = Regex("^[A-Za-z0-9_-]{1,64}$")
-        private val SCHEME_PREFIX_PATTERN = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
-        private val HOST_LABEL_PATTERN = Regex("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
-        private val DIGITS_ONLY_PATTERN = Regex("^\\d+$")
 
         val INVALID_SERVER_URL = JobError(
             code = ErrorCodes.INVALID_URL,
@@ -715,85 +721,17 @@ class SeraApiClient(
             return builder.build()
         }
 
-        fun parseBaseUrlOrNull(raw: String): String? {
-            val trimmed = raw.trim()
-            if (trimmed.isEmpty()) return null
-            if (trimmed.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f }) return null
-            if (trimmed.contains('\\')) return null
-
-            val hasHttpScheme = trimmed.startsWith("http://", ignoreCase = true) ||
-                trimmed.startsWith("https://", ignoreCase = true)
-
-            val candidate = if (hasHttpScheme) {
-                val afterScheme = trimmed.substring(trimmed.indexOf("://") + 3)
-                if (afterScheme.isEmpty() || afterScheme.startsWith('/')) return null
-                val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
-                if (authority.isEmpty() || authority.contains('@')) return null
-                trimmed
-            } else {
-                if (trimmed.contains("://") || trimmed.startsWith('/')) return null
-                val beforeQuery = trimmed.substringBefore('?').substringBefore('#')
-                if (beforeQuery.contains("//")) return null
-                val authority = beforeQuery.substringBefore('/')
-                if (authority.isEmpty() || authority.contains('@')) return null
-                if (SCHEME_PREFIX_PATTERN.containsMatchIn(trimmed) && !authority.startsWith('[')) {
-                    val colonIdx = authority.indexOf(':')
-                    val afterColon = if (colonIdx >= 0) authority.substring(colonIdx + 1) else ""
-                    if (!DIGITS_ONLY_PATTERN.matches(afterColon)) return null
-                }
-                "https://$trimmed"
-            }
-
-            val parsed = candidate.toHttpUrlOrNull() ?: return null
-            if (parsed.scheme != "http" && parsed.scheme != "https") return null
-            if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return null
-            if (!isValidHost(parsed.host, allowSingleLabel = hasHttpScheme)) return null
-
-            return parsed.newBuilder()
-                .query(null)
-                .fragment(null)
-                .build()
-                .toString()
-                .trimEnd('/')
-        }
-
-        private fun isValidHost(host: String, allowSingleLabel: Boolean): Boolean {
-            if (host.isEmpty() || host.length > 253) return false
-            if (host.contains(':')) return true
-            if (host.startsWith('.') || host.endsWith('.') || host.contains("..")) return false
-            val labels = host.split('.')
-            if (labels.any { !HOST_LABEL_PATTERN.matches(it) }) return false
-            val lastLabel = labels.last()
-            if (DIGITS_ONLY_PATTERN.matches(lastLabel)) {
-                if (labels.size != 4) return false
-                if (labels.any { (it.toIntOrNull() ?: -1) !in 0..255 }) return false
-                return true
-            }
-            if (!allowSingleLabel && labels.size < 2 && !host.equals("localhost", ignoreCase = true)) {
-                return false
-            }
-            return true
-        }
+        fun parseBaseUrlOrNull(raw: String): String? = ServerUrlValidator.parseBaseUrlOrNull(raw)
 
         private fun requireBaseUrl(baseUrl: String): String {
             if (baseUrl.isBlank()) return DEFAULT_SERVER_URL
             return parseBaseUrlOrNull(baseUrl) ?: throw SeraApiException(INVALID_SERVER_URL)
         }
 
-        fun normalizeBaseUrl(raw: String): String {
-            if (raw.isBlank()) return DEFAULT_SERVER_URL
-            return parseBaseUrlOrNull(raw) ?: DEFAULT_SERVER_URL
-        }
+        fun normalizeBaseUrl(raw: String): String = ServerUrlValidator.normalizeBaseUrl(raw)
 
-        fun resolveApiPath(baseUrl: String, path: String?): String? {
-            if (!Formatters.isSafeDownloadPath(path)) return null
-            val resolvedBase = if (baseUrl.isBlank()) {
-                DEFAULT_SERVER_URL
-            } else {
-                parseBaseUrlOrNull(baseUrl) ?: return null
-            }
-            return "$resolvedBase$path"
-        }
+        fun resolveApiPath(baseUrl: String, path: String?): String? =
+            ServerUrlValidator.resolveApiPath(baseUrl, path)
     }
 }
 
@@ -801,17 +739,17 @@ internal const val MAX_JSON_BODY_BYTES = 4L * 1024L * 1024L
 
 internal class ResponseBodyTooLargeException(message: String) : IOException(message)
 
-internal fun readBoundedUtf8Body(
+internal fun readBoundedBuffer(
     body: ResponseBody?,
     maxBytes: Long = MAX_JSON_BODY_BYTES,
-): String {
-    if (body == null) return ""
+): okio.Buffer {
+    val buffer = okio.Buffer()
+    if (body == null) return buffer
     val contentLength = body.contentLength()
     if (contentLength > maxBytes) {
         throw ResponseBodyTooLargeException("Response body exceeds maximum allowed size ($maxBytes bytes).")
     }
     val source = body.source()
-    val buffer = okio.Buffer()
     var totalRead = 0L
     while (true) {
         val toRead = (maxBytes - totalRead + 1L).coerceAtMost(8_192L)
@@ -822,6 +760,15 @@ internal fun readBoundedUtf8Body(
             throw ResponseBodyTooLargeException("Response body exceeds maximum allowed size ($maxBytes bytes).")
         }
     }
+    return buffer
+}
+
+internal fun readBoundedUtf8Body(
+    body: ResponseBody?,
+    maxBytes: Long = MAX_JSON_BODY_BYTES,
+): String {
+    if (body == null) return ""
+    val buffer = readBoundedBuffer(body, maxBytes)
     val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
     return buffer.readString(charset)
 }

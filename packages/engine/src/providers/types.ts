@@ -139,9 +139,16 @@ export interface ProviderContext {
     options?: {
       readonly headers?: Readonly<Record<string, string>>;
       readonly keepCookies?: boolean;
+      readonly timeoutMs?: number;
     },
   ) => Promise<{ body: string; url: string }>;
-  readonly head: (url: URL) => Promise<{
+  readonly head: (
+    url: URL,
+    options?: {
+      readonly headers?: Readonly<Record<string, string>>;
+      readonly timeoutMs?: number;
+    },
+  ) => Promise<{
     status: number;
     contentType?: string;
     contentLength?: number;
