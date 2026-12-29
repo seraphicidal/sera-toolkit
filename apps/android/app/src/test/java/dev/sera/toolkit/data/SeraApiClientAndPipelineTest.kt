@@ -5,11 +5,18 @@ import dev.sera.toolkit.domain.DownloadPipeline
 import dev.sera.toolkit.domain.PipelineProgress
 import dev.sera.toolkit.domain.PipelineResult
 import dev.sera.toolkit.domain.SavedMediaFile
+import dev.sera.toolkit.domain.SelectionLogic
 import dev.sera.toolkit.model.CreateJobRequest
+import dev.sera.toolkit.model.DownloadOption
 import dev.sera.toolkit.model.ErrorCodes
 import dev.sera.toolkit.model.JobState
+import dev.sera.toolkit.model.MAX_FILENAME_LENGTH
+import dev.sera.toolkit.model.MediaInfo
+import dev.sera.toolkit.model.MediaInfoType
+import dev.sera.toolkit.model.MediaItem
 import dev.sera.toolkit.model.MediaKind
 import dev.sera.toolkit.model.PackagingMode
+import dev.sera.toolkit.model.SeraJson
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
@@ -417,6 +424,72 @@ class SeraApiClientAndPipelineTest {
         val recCompleted = recResult as PipelineResult.Completed
         assertEquals(listOf("rec-1.jpg", "rec-2.jpg", "rec-3.jpg"), recCompleted.files.map { it.filename })
         assertEquals(1, saveCounts.count { it == "rec-1.jpg" })
+    }
+
+    @Test(timeout = 15_000)
+    fun pipelineClampsOverlongFilenameAndDeduplicatesOptionIds() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(202).setBody(sampleJobJson("3333333333333333", "queued", 0)))
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "text/event-stream; charset=utf-8")
+                .setBody("event: done\ndata: {\"type\":\"done\",\"job\":${sampleReadyJobJson("3333333333333333")}}\n\n"),
+        )
+
+        val client = SeraApiClient(sleeper = {}, streamGraceMs = 200L, pollIntervalMs = 10L)
+        val pipeline = DownloadPipeline(
+            apiClient = client,
+            fileSaver = DeviceFileSaver { _, _, filename, mimeType, _, _ ->
+                SavedMediaFile("content://downloads/1", filename, mimeType, 1024L)
+            },
+        )
+        val overlongName = "a".repeat(MAX_FILENAME_LENGTH + 40)
+        val task = DownloadTaskRecord(
+            id = "task-clamp",
+            sourceUrl = "https://youtu.be/dQw4w9WgXcQ",
+            serverUrl = baseUrl,
+            title = "Sample Video",
+            providerLabel = "YouTube",
+            infoId = "info-clamp",
+            optionIds = listOf("opt-1", "opt-1", "opt-2"),
+            filename = overlongName,
+        )
+
+        val result = pipeline.execute(task)
+        assertTrue(result is PipelineResult.Completed)
+
+        val req = server.takeRequest()
+        val parsed = SeraJson.decodeFromString(CreateJobRequest.serializer(), req.body.readUtf8())
+        assertEquals(MAX_FILENAME_LENGTH, parsed.filename?.length)
+        assertEquals(listOf("opt-1", "opt-2"), parsed.optionIds)
+
+        val dupOpt = DownloadOption(
+            id = "same-opt",
+            itemId = "i1",
+            kind = MediaKind.IMAGE,
+            container = "jpg",
+            label = "Original",
+            filesizeBytes = 50L,
+            requiresConversion = false,
+            recommended = true,
+        )
+        val dupInfo = MediaInfo(
+            id = "info-dup",
+            provider = "instagram",
+            providerLabel = "Instagram",
+            url = "https://www.instagram.com/p/abc/",
+            type = MediaInfoType.COLLECTION,
+            title = "Dup",
+            items = listOf(
+                MediaItem(id = "i1", index = 1, kind = MediaKind.IMAGE, options = listOf(dupOpt)),
+                MediaItem(id = "i2", index = 2, kind = MediaKind.IMAGE, options = listOf(dupOpt)),
+            ),
+            expiresIn = 600,
+        )
+        val resolvedSel = SelectionLogic.resolveSelection(dupInfo, setOf("i1", "i2"), MediaKind.IMAGE, "Original")
+        assertEquals(listOf("same-opt"), resolvedSel.optionIds)
+        assertEquals(1, resolvedSel.fileCount)
+        assertEquals(50L, resolvedSel.totalBytes)
     }
 
     private fun sampleMediaInfoJson(infoId: String, videoOptionId: String): String {

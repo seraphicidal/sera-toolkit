@@ -7,6 +7,7 @@ import { loadConfig } from '../config.js';
 import { seraError, HINTS, MESSAGES } from '../errors.js';
 import { silentLogger } from '../logging.js';
 import { GenericProvider } from '../providers/generic.js';
+import { VimeoProvider } from '../providers/vimeo.js';
 import {
   sanitizeFetchHeaders,
   toRequestHeaders,
@@ -54,6 +55,11 @@ describe('classifyYtdlpFailure', () => {
       'ERROR: [youtube] Xz3UMZvhgeY: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.',
       'SOURCE_BLOCKED',
     ],
+    [
+      'ERROR: [vimeo] 22439234: Got HTTP Error 403 when using impersonate target "chrome-152:windows-10"',
+      'SOURCE_BLOCKED',
+    ],
+    ['ERROR: [vimeo] 22439234: HTTP Error 403: Your IP may be blocked', 'SOURCE_BLOCKED'],
     [
       'ERROR: [vimeo] 123: The web client only works when logged-in. Use --cookies',
       'LOGIN_REQUIRED',
@@ -341,6 +347,54 @@ describe('HTTP header sanitization and yt-dlp header flags', () => {
       selector: 'bestvideo+bestaudio/best',
       merge: 'mp4',
       headers: { referer: 'https://example.com/page' },
+    });
+  });
+
+  it('sends https://vimeo.com/ as default Referer on VimeoProvider and preserves custom referers', async () => {
+    const cfg = loadConfig({ NODE_ENV: 'test', LOG_LEVEL: 'silent' });
+    const vimeo = new VimeoProvider();
+    const capturedHeaders: (FetchHeaders | undefined)[] = [];
+    const sampleInfo: YtdlpInfo = {
+      id: '22439234',
+      title: 'The Mountain',
+      ext: 'mp4',
+      formats: [
+        {
+          format_id: 'hls-1080',
+          ext: 'mp4',
+          protocol: 'https',
+          vcodec: 'avc1.640028',
+          acodec: 'mp4a.40.2',
+          width: 1920,
+          height: 1080,
+          tbr: 4000,
+        },
+      ],
+    };
+
+    const makeCtx = (referer?: string): ProviderContext => ({
+      config: cfg,
+      logger: silentLogger(),
+      ...(referer ? { referer } : {}),
+      probe: (_url, options) => {
+        capturedHeaders.push(options?.headers);
+        return Promise.resolve(sampleInfo);
+      },
+      fetchText: () => Promise.reject(new Error('unused')),
+      head: () => Promise.reject(new Error('unused')),
+    });
+
+    const normalized = vimeo.normalize(new URL('https://vimeo.com/22439234'));
+    const defaultMedia = await vimeo.resolve(normalized, makeCtx());
+    expect(capturedHeaders[0]).toEqual({ referer: 'https://vimeo.com/' });
+    expect(defaultMedia.items[0]?.plans[0]?.fetch).toMatchObject({
+      headers: { referer: 'https://vimeo.com/' },
+    });
+
+    const customMedia = await vimeo.resolve(normalized, makeCtx('https://embed.example/post'));
+    expect(capturedHeaders[1]).toEqual({ referer: 'https://embed.example/post' });
+    expect(customMedia.items[0]?.plans[0]?.fetch).toMatchObject({
+      headers: { referer: 'https://embed.example/post' },
     });
   });
 });

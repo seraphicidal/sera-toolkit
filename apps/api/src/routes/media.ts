@@ -14,6 +14,7 @@ import {
 import { ZodError } from 'zod';
 import { abuseGuardFor, requesterSnapshotFor } from '../plugins/client.js';
 import { clientAbortSignal } from '../plugins/disconnect.js';
+import { formatZodError } from '../plugins/errors.js';
 
 const MAX_THUMBNAIL_BYTES = 8 * 1024 * 1024;
 
@@ -134,7 +135,7 @@ function describeActivityError(error: unknown): { code: string; message: string 
   if (error instanceof ZodError) {
     return {
       code: 'VALIDATION_ERROR',
-      message: error.issues[0]?.message ?? 'That request was not valid.',
+      message: formatZodError(error),
     };
   }
   const seraErr = SeraError.from(error);

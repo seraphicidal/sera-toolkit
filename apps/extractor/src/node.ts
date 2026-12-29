@@ -526,17 +526,28 @@ export class ExtractionNode {
       );
     } catch (error) {
       const rawFailure = SeraError.from(error);
+      const cancelled =
+        serverCancelled ||
+        rawFailure.code === 'CANCELLED' ||
+        (abort.signal.aborted && !this.stopping);
       const failure =
-        this.stopping && !serverCancelled
+        this.stopping && !cancelled
           ? seraError('PROVIDER_UNAVAILABLE', {
               message: 'Extraction node is shutting down.',
               detail: 'node: shutting down',
             })
-          : rawFailure;
-      this.logger.info(
-        { task: task.id, kind: task.kind, failureClass: failure.code, detail: failure.detail },
-        'task failed',
-      );
+          : cancelled
+            ? seraError('CANCELLED', { detail: rawFailure.detail ?? 'task cancelled' })
+            : rawFailure;
+      if (cancelled) {
+        this.logger.info({ task: task.id, kind: task.kind, serverCancelled }, 'task cancelled');
+        if (serverCancelled) return;
+      } else {
+        this.logger.info(
+          { task: task.id, kind: task.kind, failureClass: failure.code, detail: failure.detail },
+          'task failed',
+        );
+      }
       const failRes = await this.post(
         `/internal/extraction/${task.id}/failed`,
         {

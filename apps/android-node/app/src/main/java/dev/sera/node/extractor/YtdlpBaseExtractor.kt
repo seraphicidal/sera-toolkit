@@ -1,5 +1,6 @@
 package dev.sera.node.extractor
 
+import dev.sera.node.model.FetchHeaders
 import dev.sera.node.model.FetchPlan
 import dev.sera.node.model.MediaTags
 import dev.sera.node.model.NodeRuntimeConfig
@@ -72,6 +73,11 @@ abstract class YtdlpBaseExtractor(
         context: ExtractionExecutionContext,
     ): String? = null
 
+    protected open fun requestHeaders(
+        url: HttpUrl,
+        context: ExtractionExecutionContext,
+    ): FetchHeaders? = null
+
     protected open fun treatsSilentShortVideoAsGif(): Boolean = false
 
     open suspend fun resolve(
@@ -125,6 +131,7 @@ abstract class YtdlpBaseExtractor(
         context: ExtractionExecutionContext,
         onRawJson: ((String?) -> Unit)? = null,
     ): ExtractorResolveResult {
+        val reqHeaders = requestHeaders(url, context)
         val parsed = executor.dumpInfo(
             url.toString(),
             YtdlpProbeOptions(
@@ -133,6 +140,7 @@ abstract class YtdlpBaseExtractor(
                 extraArgs = extraYtdlpArgs(url, context),
                 remoteComponents = remoteComponents(url, context),
                 useExtractors = useExtractors(url, context),
+                headers = reqHeaders,
                 timeoutMs = context.resolveTimeoutMs,
                 maxEntries = context.maxItemsPerJob,
                 allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
@@ -162,20 +170,24 @@ abstract class YtdlpBaseExtractor(
 
         val args = extractorArgs(url, context)
         val useExt = useExtractors(url, context)
-        val items = if (args.isNotEmpty() || useExt != null) {
+        val reqHeaders = requestHeaders(url, context)
+        val items = if (args.isNotEmpty() || useExt != null || reqHeaders != null) {
             rawItems.map { item ->
                 item.copy(
                     plans = item.plans.map { plan ->
-                        val ytdlpFetch = plan.fetch as? FetchPlan.Ytdlp
-                        if (ytdlpFetch != null) {
-                            plan.copy(
-                                fetch = ytdlpFetch.copy(
-                                    extractorArgs = args.ifEmpty { null },
-                                    useExtractors = useExt,
+                        when (val fetch = plan.fetch) {
+                            is FetchPlan.Ytdlp -> plan.copy(
+                                fetch = fetch.copy(
+                                    extractorArgs = args.ifEmpty { fetch.extractorArgs },
+                                    useExtractors = useExt ?: fetch.useExtractors,
+                                    headers = fetch.headers ?: reqHeaders,
                                 ),
                             )
-                        } else {
-                            plan
+                            is FetchPlan.Direct -> if (reqHeaders != null && fetch.headers == null) {
+                                plan.copy(fetch = fetch.copy(headers = reqHeaders))
+                            } else {
+                                plan
+                            }
                         }
                     },
                 )

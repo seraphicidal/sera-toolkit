@@ -115,6 +115,7 @@ object SelectionLogic {
         label: String?,
     ): ResolvedSelection {
         val optionIds = mutableListOf<String>()
+        val seenOptionIds = HashSet<String>()
         var totalBytes = 0L
         var everySizeKnown = true
         var anyApproximate = false
@@ -122,6 +123,7 @@ object SelectionLogic {
         for (item in info.items) {
             if (item.id !in selectedIds) continue
             val option = optionForItem(item, kind, label) ?: continue
+            if (!seenOptionIds.add(option.id)) continue
             optionIds.add(option.id)
             if (option.filesizeBytes == null) {
                 everySizeKnown = false

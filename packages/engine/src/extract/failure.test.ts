@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { seraError } from '../errors.js';
+import { SeraError, seraError } from '../errors.js';
 import { classifyFailure, FAILURE_BY_CODE, isEgressProblem } from './failure.js';
 
 describe('classifyFailure', () => {
@@ -129,6 +129,10 @@ describe('the taxonomy against the error codes it has to cover', () => {
     const cancelled = classifyFailure(seraError('CANCELLED'));
     expect(cancelled).toBe('CANCELLED');
     expect(isEgressProblem(cancelled)).toBe(false);
+
+    const abortErr = Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
+    expect(SeraError.from(abortErr).code).toBe('CANCELLED');
+    expect(classifyFailure(abortErr)).toBe('CANCELLED');
   });
 
   it('says a live stream is unsupported media, not a bug', () => {

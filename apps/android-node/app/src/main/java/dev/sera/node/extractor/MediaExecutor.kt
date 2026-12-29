@@ -11,6 +11,7 @@ data class YtdlpProbeOptions(
     val extraArgs: List<String> = emptyList(),
     val remoteComponents: List<String> = emptyList(),
     val useExtractors: String? = null,
+    val headers: dev.sera.node.model.FetchHeaders? = null,
     val proxy: String? = null,
     val timeoutMs: Long = 60_000L,
     val maxEntries: Int? = null,

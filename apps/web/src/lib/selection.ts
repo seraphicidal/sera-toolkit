@@ -370,13 +370,15 @@ export function resolveSelection(
 
   const index = getInfoIndex(info);
   const optionIds: string[] = [];
+  const seenOptionIds = new Set<string>();
   let totalBytes = 0;
   let everySizeKnown = true;
   let anyApproximate = false;
 
   forEachSelectedItem(index, selectedIds, false, (entry) => {
     const option = resolveIndexedOption(entry, kind, label);
-    if (!option) return;
+    if (!option || seenOptionIds.has(option.id)) return;
+    seenOptionIds.add(option.id);
     optionIds.push(option.id);
     if (option.filesizeBytes === undefined) everySizeKnown = false;
     else totalBytes += option.filesizeBytes;

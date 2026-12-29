@@ -263,6 +263,36 @@ describe('resolveSelection', () => {
     expect(result.optionIds).toEqual([]);
     expect(result.fileCount).toBe(0);
   });
+
+  it('deduplicates identical option IDs without double-counting bytes', () => {
+    const dupA = item('dup-a', 1, 'image', [
+      option({
+        id: 'same-opt',
+        kind: 'image',
+        label: 'Original',
+        filesizeBytes: 25,
+        recommended: true,
+      }),
+    ]);
+    const dupB = item('dup-b', 2, 'image', [
+      option({
+        id: 'same-opt',
+        kind: 'image',
+        label: 'Original',
+        filesizeBytes: 25,
+        recommended: true,
+      }),
+    ]);
+    const result = resolveSelection(
+      info([dupA, dupB]),
+      new Set(['dup-a', 'dup-b']),
+      'image',
+      'Original',
+    );
+    expect(result.optionIds).toEqual(['same-opt']);
+    expect(result.fileCount).toBe(1);
+    expect(result.totalBytes).toBe(25);
+  });
 });
 
 describe('playlist filtering and bulk selection helpers', () => {

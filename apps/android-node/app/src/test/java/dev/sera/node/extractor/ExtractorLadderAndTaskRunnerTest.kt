@@ -1386,4 +1386,156 @@ class ExtractorLadderAndTaskRunnerTest {
         assertEquals("u/speedy", media.author)
         assertEquals(1, media.items.size)
     }
+
+    @Test
+    fun instagramShareUsesNonSpaAgentsWithCurlFallbackAndNeverLeaksTooLarge() = runTest {
+        val seenAgents = mutableListOf<String>()
+        var shareCalls = 0
+        val executor = object : MediaCommandExecutor {
+            override suspend fun dumpInfo(url: String, options: YtdlpProbeOptions): ParsedYtdlpOutput {
+                throw seraError(SeraErrorCode.UNSUPPORTED_SOURCE, detail = "no video in post")
+            }
+
+            override suspend fun download(options: YtdlpDownloadOptions) = Unit
+            override suspend fun downloadSubtitles(options: YtdlpSubtitleOptions) = throw UnsupportedOperationException()
+            override suspend fun probeMedia(path: File, timeoutMs: Long, isCancelled: () -> Boolean) = throw UnsupportedOperationException()
+            override suspend fun keyframeAtOrBefore(path: File, seconds: Double, timeoutMs: Long, isCancelled: () -> Boolean) = null
+            override suspend fun runFfmpeg(args: List<String>, workDir: File, timeoutMs: Long, onStdoutLine: ((String) -> Unit)?, isCancelled: () -> Boolean) = throw UnsupportedOperationException()
+        }
+
+        val shareFetcher = object : HttpFetcher {
+            override suspend fun fetchNoFollow(
+                url: HttpUrl,
+                maxBytes: Long,
+                headers: Map<String, String>,
+                allowPrivateAddresses: Boolean,
+                timeoutMs: Long,
+                userAgent: String,
+                isCancelled: () -> Boolean,
+            ): HttpTextResponse {
+                shareCalls += 1
+                seenAgents.add(userAgent)
+                return when (shareCalls) {
+                    1 -> HttpTextResponse(
+                        body = """<html><body><div id="mount_0_0"></div></body></html>""",
+                        url = url.toString(),
+                        status = 200,
+                    )
+                    2 -> HttpTextResponse(
+                        body = "",
+                        url = url.toString(),
+                        status = 302,
+                        headers = mapOf("location" to "https://www.instagram.com/accounts/login/?next=%2Fshare%2Fp%2FsecondHop%2F"),
+                    )
+                    else -> HttpTextResponse(
+                        body = """<html><head><link href="https://www.instagram.com/p/DcOX3hWFiey/" rel="canonical"></head></html>""",
+                        url = url.toString(),
+                        status = 200,
+                    )
+                }
+            }
+
+            override suspend fun fetchText(
+                url: HttpUrl,
+                maxBytes: Long,
+                headers: Map<String, String>,
+                keepCookies: Boolean,
+                allowPrivateAddresses: Boolean,
+                timeoutMs: Long,
+                userAgent: String,
+                isCancelled: () -> Boolean,
+            ): HttpTextResponse {
+                throw seraError(SeraErrorCode.TOO_LARGE, detail = "body exceeded limit")
+            }
+
+            override suspend fun downloadDirect(
+                url: String,
+                destination: File,
+                maxBytes: Long,
+                timeoutMs: Long,
+                allowPrivateAddresses: Boolean,
+                allowUrl: (HttpUrl) -> Boolean,
+                isCancelled: () -> Boolean,
+                onProgress: (DirectDownloadProgress) -> Unit,
+            ) = throw UnsupportedOperationException()
+        }
+
+        val extractor = InstagramExtractor(executor, shareFetcher)
+        val sessionCtx = ExtractionExecutionContext(
+            runtimeConfig = NodeRuntimeConfig(
+                apiBaseUrl = "https://api.example.com",
+                nodeToken = "tok",
+                instagramSessionId = "tok123",
+            ),
+            hotConfig = ProviderHotConfig(),
+        )
+        val sessionErr = org.junit.Assert.assertThrows(SeraException::class.java) {
+            kotlinx.coroutines.runBlocking {
+                extractor.resolve("https://www.instagram.com/share/reel/firstHop/".toHttpUrl(), sessionCtx)
+            }
+        }
+        assertEquals(listOf(INSTAGRAM_EMBED_AGENT, "curl/8.7.1", INSTAGRAM_EMBED_AGENT), seenAgents)
+        assertEquals(SeraErrorCode.PROVIDER_AUTH_REQUIRED, sessionErr.code)
+
+        val degradedCtx = ExtractionExecutionContext(
+            runtimeConfig = NodeRuntimeConfig(apiBaseUrl = "https://api.example.com", nodeToken = "tok"),
+            hotConfig = ProviderHotConfig(),
+            allowDegraded = true,
+        )
+        val degradedErr = org.junit.Assert.assertThrows(SeraException::class.java) {
+            kotlinx.coroutines.runBlocking {
+                extractor.resolve("https://www.instagram.com/p/DcOX3hWFiey/".toHttpUrl(), degradedCtx)
+            }
+        }
+        assertEquals(SeraErrorCode.MEDIA_UNAVAILABLE, degradedErr.code)
+    }
+
+    @Test
+    fun vimeoExtractorAttachesVimeoRefererToProbeAndPlans() = runTest {
+        var capturedProbeOptions: YtdlpProbeOptions? = null
+        val vimeoJson = """
+            {
+              "id": "22439234",
+              "title": "The Mountain",
+              "webpage_url": "https://player.vimeo.com/video/22439234",
+              "formats": [
+                { "format_id": "hls-1080", "ext": "mp4", "protocol": "https", "vcodec": "avc1.640028", "acodec": "mp4a.40.2", "width": 1920, "height": 1080, "tbr": 4000 }
+              ]
+            }
+        """.trimIndent()
+        val executor = object : MediaCommandExecutor {
+            override suspend fun dumpInfo(url: String, options: YtdlpProbeOptions): ParsedYtdlpOutput {
+                capturedProbeOptions = options
+                return parseYtdlpInfo(vimeoJson)
+            }
+
+            override suspend fun download(options: YtdlpDownloadOptions) = Unit
+            override suspend fun downloadSubtitles(options: YtdlpSubtitleOptions) = throw UnsupportedOperationException()
+            override suspend fun probeMedia(path: File, timeoutMs: Long, isCancelled: () -> Boolean) = throw UnsupportedOperationException()
+            override suspend fun keyframeAtOrBefore(path: File, seconds: Double, timeoutMs: Long, isCancelled: () -> Boolean) = null
+            override suspend fun runFfmpeg(args: List<String>, workDir: File, timeoutMs: Long, onStdoutLine: ((String) -> Unit)?, isCancelled: () -> Boolean) = throw UnsupportedOperationException()
+        }
+
+        val extractor = VimeoExtractor(executor)
+        val normalized = extractor.normalize("https://vimeo.com/22439234".toHttpUrl())
+        val resolved = extractor.resolve(
+            normalized,
+            ExtractionExecutionContext(
+                runtimeConfig = NodeRuntimeConfig(apiBaseUrl = "https://api.example.com", nodeToken = "tok"),
+                hotConfig = null,
+            ),
+        )
+        assertEquals("https://vimeo.com/", capturedProbeOptions?.headers?.referer)
+        val dumpArgs = YtdlpCommandBuilder.buildDumpInfoArgs(
+            url = normalized.toString(),
+            options = capturedProbeOptions!!,
+            runtimePaths = YtdlpRuntimePaths(),
+        )
+        val addHeaderIdx = dumpArgs.indexOf("--add-header")
+        assertTrue(addHeaderIdx >= 0)
+        assertEquals("Referer:https://vimeo.com/", dumpArgs[addHeaderIdx + 1])
+
+        val planFetch = resolved.media.items.single().plans.first().fetch as FetchPlan.Ytdlp
+        assertEquals("https://vimeo.com/", planFetch.headers?.referer)
+    }
 }

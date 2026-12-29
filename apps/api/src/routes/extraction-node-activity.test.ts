@@ -344,4 +344,89 @@ describe('/internal/extraction/activity and requester propagation', () => {
       engine.activity.patch = originalPatch;
     }
   });
+
+  it('includes the field path on Zod job validation failures and attributes provider/host from valid infoId without duplicate submit failure entries', async () => {
+    await app.inject({
+      method: 'DELETE',
+      url: '/internal/extraction/activity',
+      headers: { authorization: `Bearer ${NODE_TOKEN}` },
+    });
+
+    const missingInfo = await app.inject({
+      method: 'POST',
+      url: '/api/jobs',
+      headers: { 'x-forwarded-for': '8.8.8.8' },
+      payload: { optionIds: ['opt1'] },
+    });
+    expect(missingInfo.statusCode).toBe(400);
+    expect(missingInfo.json()).toMatchObject({
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: expect.stringMatching(/^infoId: /),
+      },
+    });
+
+    const imported = await app.inject({
+      method: 'POST',
+      url: '/api/media/import',
+      headers: { 'x-forwarded-for': '8.8.8.8' },
+      payload: {
+        url: 'https://www.instagram.com/p/AttrCheck1/',
+        node: {
+          code: 'AttrCheck1',
+          media_type: 1,
+          image_versions2: {
+            candidates: [
+              {
+                url: 'https://scontent-vie1-1.cdninstagram.com/v/t51/a.jpg',
+                width: 640,
+                height: 480,
+              },
+            ],
+          },
+        },
+      },
+    });
+    expect(imported.statusCode).toBe(200);
+    const info = imported.json() as {
+      id: string;
+      items: { options: { id: string }[] }[];
+    };
+
+    const badJobWithInfo = await app.inject({
+      method: 'POST',
+      url: '/api/jobs',
+      headers: { 'x-forwarded-for': '8.8.8.8' },
+      payload: { infoId: info.id, optionIds: [] },
+    });
+    expect(badJobWithInfo.statusCode).toBe(400);
+    expect(badJobWithInfo.json()).toMatchObject({
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: expect.stringMatching(/^optionIds: /),
+      },
+    });
+
+    const listRes = await app.inject({
+      method: 'GET',
+      url: '/internal/extraction/activity?limit=10',
+      headers: { authorization: `Bearer ${NODE_TOKEN}` },
+    });
+    const { entries } = listRes.json() as TaskActivityResponse;
+    expect(entries[0]).toMatchObject({
+      kind: 'job',
+      status: 'failed',
+      provider: 'instagram',
+      targetHost: 'www.instagram.com',
+      errorCode: 'VALIDATION_ERROR',
+      errorMessage: expect.stringMatching(/^optionIds: /),
+    });
+    expect(entries[2]).toMatchObject({
+      kind: 'job',
+      status: 'failed',
+      provider: 'other',
+      errorCode: 'VALIDATION_ERROR',
+      errorMessage: expect.stringMatching(/^infoId: /),
+    });
+  });
 });

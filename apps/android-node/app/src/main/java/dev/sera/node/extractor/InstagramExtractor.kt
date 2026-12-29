@@ -8,9 +8,32 @@ import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
-private val CANONICAL_LINK_REGEX = Regex("""<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-private val OG_URL_REGEX = Regex("""<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+private val INSTAGRAM_SHARE_AGENTS = listOf(INSTAGRAM_EMBED_AGENT, "curl/8.7.1")
+private val SHARE_LINK_TAG_REGEX = Regex("""<link\b[^>]*>""", RegexOption.IGNORE_CASE)
+private val SHARE_META_TAG_REGEX = Regex("""<meta\b[^>]*>""", RegexOption.IGNORE_CASE)
+private val SHARE_REL_CANONICAL_REGEX = Regex("""\brel=["']canonical["']""", RegexOption.IGNORE_CASE)
+private val SHARE_HREF_ATTR_REGEX = Regex("""\bhref=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+private val SHARE_OG_URL_REGEX = Regex("""\b(?:property|name)=["']og:url["']""", RegexOption.IGNORE_CASE)
+private val SHARE_CONTENT_ATTR_REGEX = Regex("""\bcontent=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 private val META_REFRESH_URL_REGEX = Regex("""content=["']\d+;\s*url=([^"'>]+)["']""", RegexOption.IGNORE_CASE)
+
+internal fun extractShareRedirectFromHtml(html: String): String? {
+    for (match in SHARE_LINK_TAG_REGEX.findAll(html)) {
+        val tag = match.value
+        if (!SHARE_REL_CANONICAL_REGEX.containsMatchIn(tag)) continue
+        val href = SHARE_HREF_ATTR_REGEX.find(tag)?.groupValues?.get(1)
+        if (!href.isNullOrBlank()) return decodeHtmlEntities(href.replace("\\/", "/"))
+    }
+    for (match in SHARE_META_TAG_REGEX.findAll(html)) {
+        val tag = match.value
+        if (!SHARE_OG_URL_REGEX.containsMatchIn(tag)) continue
+        val content = SHARE_CONTENT_ATTR_REGEX.find(tag)?.groupValues?.get(1)
+        if (!content.isNullOrBlank()) return decodeHtmlEntities(content.replace("\\/", "/"))
+    }
+    val refresh = META_REFRESH_URL_REGEX.find(html)?.groupValues?.get(1)
+    if (!refresh.isNullOrBlank()) return decodeHtmlEntities(refresh.replace("\\/", "/"))
+    return null
+}
 
 private val WEB_API_ANSWERS = setOf(
     FailureClass.UNSUPPORTED_MEDIA,
@@ -52,7 +75,8 @@ class InstagramExtractor(
 
     override fun normalize(url: HttpUrl): HttpUrl = normalizeUrl(normalizeInstagramUrl(url))
 
-    override fun wantsPlaylist(url: HttpUrl): Boolean = true
+    override fun wantsPlaylist(url: HttpUrl): Boolean =
+        shortcodeFrom(url) != null || isInstagramSharePath(url)
 
     override fun strategiesWithRawCapture(
         url: HttpUrl,
@@ -119,60 +143,80 @@ class InstagramExtractor(
         return order.mapNotNull { availableStrategies[it] }
     }
 
+    private fun validateShareCandidate(
+        rawTarget: String,
+        base: HttpUrl,
+        context: ExtractionExecutionContext,
+    ): HttpUrl {
+        val resolved = base.resolve(rawTarget)
+            ?: throw seraError(SeraErrorCode.INVALID_URL, detail = "instagram: malformed share redirect")
+        if (resolved.scheme != "http" && resolved.scheme != "https") {
+            throw seraError(SeraErrorCode.BLOCKED_ADDRESS, detail = "instagram: share redirect to ${resolved.scheme}:")
+        }
+        val parsed = parseUserUrl(
+            resolved.toString(),
+            allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
+        ).url
+        if (!hostMatchesAny(parsed.host, INSTAGRAM_HOSTS)) {
+            throw seraError(
+                SeraErrorCode.UNSUPPORTED_SOURCE,
+                message = "That share link does not point to an Instagram post.",
+                detail = "instagram: share redirect left instagram (${parsed.host})",
+            )
+        }
+        return parsed
+    }
+
     private suspend fun expandShareLink(
         url: HttpUrl,
         context: ExtractionExecutionContext,
     ): HttpUrl {
-        val igConfig = context.hotConfig?.instagram
-        val userAgent = igConfig?.userAgent?.takeIf { it.isNotBlank() } ?: DEFAULT_INSTAGRAM_USER_AGENT
         var current = url
         for (hop in 0 until 4) {
-            val response = httpFetcher.fetchNoFollow(
-                url = current,
-                maxBytes = 64L * 1024L,
-                allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
-                timeoutMs = context.resolveTimeoutMs,
-                userAgent = userAgent,
-                isCancelled = context.isCancelled,
-            )
-            var location = response.headers["location"]
-            if (location.isNullOrBlank() && response.status == 200) {
-                val match = CANONICAL_LINK_REGEX.find(response.body)
-                    ?: OG_URL_REGEX.find(response.body)
-                    ?: META_REFRESH_URL_REGEX.find(response.body)
-                val extracted = match?.groupValues?.get(1)
-                if (!extracted.isNullOrBlank()) {
-                    location = decodeHtmlEntities(extracted.replace("\\/", "/"))
+            var location: String? = null
+            for (userAgent in INSTAGRAM_SHARE_AGENTS) {
+                val response = httpFetcher.fetchNoFollow(
+                    url = current,
+                    maxBytes = 256L * 1024L,
+                    allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
+                    timeoutMs = context.resolveTimeoutMs,
+                    userAgent = userAgent,
+                    isCancelled = context.isCancelled,
+                )
+                location = response.headers["location"]
+                if (location.isNullOrBlank() && response.status == 200) {
+                    location = extractShareRedirectFromHtml(response.body)
                 }
+                if (!location.isNullOrBlank()) break
+                if (response.status == 429) {
+                    throw seraError(SeraErrorCode.RATE_LIMITED, detail = "instagram: share link returned GET 429")
+                }
+                if (response.status != 200) break
             }
             if (location.isNullOrBlank()) break
 
-            val resolved = current.resolve(location)
-                ?: throw seraError(SeraErrorCode.INVALID_URL, detail = "instagram: malformed share redirect")
-            if (resolved.scheme != "http" && resolved.scheme != "https") {
-                throw seraError(SeraErrorCode.BLOCKED_ADDRESS, detail = "instagram: share redirect to ${resolved.scheme}:")
-            }
-            val parsed = parseUserUrl(
-                resolved.toString(),
-                allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
-            ).url
-            if (!hostMatchesAny(parsed.host, INSTAGRAM_HOSTS)) {
-                throw seraError(
-                    SeraErrorCode.UNSUPPORTED_SOURCE,
-                    message = "That share link does not point to an Instagram post.",
-                    detail = "instagram: share redirect left instagram (${parsed.host})",
-                )
-            }
+            val parsed = validateShareCandidate(location, current, context)
             if (parsed.encodedPath.lowercase().startsWith("/accounts/login")) {
                 val nextParam = parsed.queryParameter("next")
                 if (!nextParam.isNullOrBlank()) {
-                    val fromNext = "https://www.instagram.com/".toHttpUrlOrNull()?.resolve(nextParam)
-                    if (
-                        fromNext != null &&
-                        hostMatchesAny(fromNext.host, INSTAGRAM_HOSTS) &&
-                        (shortcodeFrom(fromNext) != null || instagramStoryMediaId(fromNext) != null)
-                    ) {
-                        return normalize(fromNext)
+                    val fromNext = try {
+                        validateShareCandidate(
+                            nextParam,
+                            "https://www.instagram.com/".toHttpUrlOrNull()!!,
+                            context,
+                        )
+                    } catch (error: SeraException) {
+                        if (error.code == SeraErrorCode.BLOCKED_ADDRESS) throw error
+                        null
+                    }
+                    if (fromNext != null) {
+                        if (shortcodeFrom(fromNext) != null || instagramStoryMediaId(fromNext) != null) {
+                            return normalize(fromNext)
+                        }
+                        if (isInstagramSharePath(fromNext)) {
+                            current = normalize(fromNext)
+                            continue
+                        }
                     }
                 }
                 break
@@ -240,6 +284,15 @@ class InstagramExtractor(
                     cause = failure,
                 )
             }
+            if (failure.code == SeraErrorCode.TOO_LARGE) {
+                throw seraError(
+                    SeraErrorCode.PROVIDER_AUTH_REQUIRED,
+                    message = "Instagram rejected the configured session.",
+                    hint = "Refresh the Instagram session ID in Settings with an active web session.",
+                    detail = "instagram: session endpoint returned oversized response",
+                    cause = failure,
+                )
+            }
             throw failure
         }
 
@@ -288,15 +341,28 @@ class InstagramExtractor(
         val cdnHosts = igConfig?.cdnHosts?.takeIf { it.isNotEmpty() } ?: DEFAULT_INSTAGRAM_CDN_HOSTS
         val endpoint = buildInstagramEmbedEndpoint(shortcode)
 
-        val response = httpFetcher.fetchText(
-            url = endpoint,
-            maxBytes = 2L * 1024L * 1024L,
-            headers = mapOf("user-agent" to INSTAGRAM_EMBED_AGENT),
-            allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
-            timeoutMs = context.resolveTimeoutMs,
-            userAgent = INSTAGRAM_EMBED_AGENT,
-            isCancelled = context.isCancelled,
-        )
+        val response = try {
+            httpFetcher.fetchText(
+                url = endpoint,
+                maxBytes = 2L * 1024L * 1024L,
+                headers = mapOf("user-agent" to INSTAGRAM_EMBED_AGENT),
+                allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
+                timeoutMs = context.resolveTimeoutMs,
+                userAgent = INSTAGRAM_EMBED_AGENT,
+                isCancelled = context.isCancelled,
+            )
+        } catch (error: Throwable) {
+            if (error is CancellationException) throw error
+            val failure = SeraException.from(error)
+            if (failure.code == SeraErrorCode.TOO_LARGE) {
+                throw seraError(
+                    SeraErrorCode.MEDIA_UNAVAILABLE,
+                    detail = "instagram: embed page exceeded size limit",
+                    cause = failure,
+                )
+            }
+            throw failure
+        }
 
         return parseInstagramEmbedHtml(response.body, url, cdnHosts)
             ?: throw seraError(SeraErrorCode.MEDIA_UNAVAILABLE, detail = "instagram: embed carried no media")
@@ -311,14 +377,27 @@ class InstagramExtractor(
         val cdnHosts = igConfig?.cdnHosts?.takeIf { it.isNotEmpty() } ?: DEFAULT_INSTAGRAM_CDN_HOSTS
         val endpoint = buildInstagramOembedEndpoint(url)
 
-        val response = httpFetcher.fetchText(
-            url = endpoint,
-            maxBytes = 256L * 1024L,
-            allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
-            timeoutMs = context.resolveTimeoutMs,
-            userAgent = userAgent,
-            isCancelled = context.isCancelled,
-        )
+        val response = try {
+            httpFetcher.fetchText(
+                url = endpoint,
+                maxBytes = 256L * 1024L,
+                allowPrivateAddresses = context.runtimeConfig.allowPrivateAddresses,
+                timeoutMs = context.resolveTimeoutMs,
+                userAgent = userAgent,
+                isCancelled = context.isCancelled,
+            )
+        } catch (error: Throwable) {
+            if (error is CancellationException) throw error
+            val failure = SeraException.from(error)
+            if (failure.code == SeraErrorCode.TOO_LARGE) {
+                throw seraError(
+                    SeraErrorCode.PROVIDER_AUTH_REQUIRED,
+                    detail = "instagram: oembed endpoint returned oversized response",
+                    cause = failure,
+                )
+            }
+            throw failure
+        }
 
         val oembed = try {
             SeraJson.decodeFromString(InstagramOembed.serializer(), response.body)

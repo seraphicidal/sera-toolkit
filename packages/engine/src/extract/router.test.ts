@@ -463,4 +463,131 @@ describe('a post only an account can read', () => {
     expect(primary.calls).toBe(0);
     expect(fallback.calls).toBe(0);
   });
+
+  it('does not invoke authenticated or degraded fallbacks on OUTPUT_ERROR such as TOO_LARGE', async () => {
+    const account = backend('instagram-session', { result: 'ok' });
+    let lastResortCalls = 0;
+    const router = new ExtractionRouter({
+      primary: backend('oracle', { result: seraError('TOO_LARGE') }),
+      logger: silentLogger(),
+      fallbacks: () => [],
+      capabilitiesOf: caps(),
+      authenticated: () => account,
+      lastResort: () => {
+        lastResortCalls += 1;
+        return Promise.resolve(media);
+      },
+    });
+
+    await expect(router.resolve(instagram, 'instagram')).rejects.toMatchObject({
+      code: 'TOO_LARGE',
+    });
+    expect(account.calls).toBe(0);
+    expect(lastResortCalls).toBe(0);
+  });
+
+  it('does not overwrite handledBy when withAccount fails non-definitively', async () => {
+    const reportedNodes: string[] = [];
+    const primary: ExtractionBackend = {
+      id: 'residential',
+      kind: 'remote',
+      networkClass: 'residential',
+      providers: ['instagram'],
+      isHealthy: () => true,
+      resolve: (_u, _p, _s, ctx) => {
+        ctx?.onHandledBy?.('phone');
+        return Promise.reject(seraError('PROVIDER_AUTH_REQUIRED'));
+      },
+    };
+    const account: ExtractionBackend = {
+      id: 'instagram-session',
+      kind: 'remote',
+      networkClass: 'residential',
+      providers: ['instagram'],
+      isHealthy: () => true,
+      resolve: (_u, _p, _s, ctx) => {
+        ctx?.onHandledBy?.('laptop');
+        return Promise.reject(seraError('NETWORK_ERROR'));
+      },
+    };
+    const router = new ExtractionRouter({
+      primary,
+      logger: silentLogger(),
+      fallbacks: () => [],
+      capabilitiesOf: caps(),
+      authenticated: () => account,
+    });
+
+    await expect(
+      router.resolve(instagram, 'instagram', undefined, {
+        onHandledBy: (nodeId) => reportedNodes.push(nodeId),
+      }),
+    ).rejects.toMatchObject({ code: 'PROVIDER_AUTH_REQUIRED' });
+
+    expect(reportedNodes).toEqual(['phone']);
+  });
+
+  it('upgrades a degraded cover-image result via an authenticated node when available and falls back cleanly on failure', async () => {
+    const degradedMedia: ResolvedMedia = {
+      ...media,
+      provider: 'instagram',
+      providerLabel: 'Instagram',
+      metadata: { source: 'embed', degraded: 'cover-image', items: '1' },
+    };
+    const fullMedia: ResolvedMedia = {
+      ...media,
+      provider: 'instagram',
+      providerLabel: 'Instagram',
+      metadata: { source: 'web-api', items: '3' },
+    };
+
+    const phone: ExtractionBackend = {
+      id: 'residential',
+      kind: 'remote',
+      networkClass: 'residential',
+      providers: ['instagram'],
+      isHealthy: () => true,
+      resolve: (_u, _p, _s, ctx) => {
+        ctx?.onHandledBy?.('phone');
+        return Promise.resolve(degradedMedia);
+      },
+    };
+    const laptop: ExtractionBackend = {
+      id: 'instagram-session',
+      kind: 'remote',
+      networkClass: 'residential',
+      providers: ['instagram'],
+      isHealthy: () => true,
+      resolve: (_u, _p, _s, ctx) => {
+        ctx?.onHandledBy?.('laptop');
+        return Promise.resolve(fullMedia);
+      },
+    };
+
+    const upgradedRouter = new ExtractionRouter({
+      primary: backend('oracle', { result: seraError('PROVIDER_AUTH_REQUIRED') }),
+      logger: silentLogger(),
+      fallbacks: () => [phone],
+      capabilitiesOf: caps(),
+      authenticated: () => laptop,
+    });
+    const upgraded = await upgradedRouter.resolve(instagram, 'instagram');
+    expect(upgraded.media.metadata?.source).toBe('web-api');
+    expect(upgraded.handledBy).toBe('laptop');
+
+    const failingLaptop: ExtractionBackend = {
+      ...laptop,
+      resolve: () => Promise.reject(seraError('PROVIDER_AUTH_REQUIRED')),
+    };
+    const fallbackRouter = new ExtractionRouter({
+      primary: backend('oracle', { result: seraError('PROVIDER_AUTH_REQUIRED') }),
+      logger: silentLogger(),
+      fallbacks: () => [phone],
+      capabilitiesOf: caps(),
+      authenticated: () => failingLaptop,
+    });
+    const kept = await fallbackRouter.resolve(instagram, 'instagram');
+    expect(kept.media.metadata?.source).toBe('embed');
+    expect(kept.handledBy).toBe('phone');
+  });
 });

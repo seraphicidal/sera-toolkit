@@ -1,8 +1,10 @@
 import { Readable } from 'node:stream';
+import { gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../config.js';
 import { seraError, type SeraError } from '../errors.js';
 import { createLogger } from '../logging.js';
+import { INSTAGRAM_EMBED_AGENT } from './instagram-media.js';
 import { InstagramProvider } from './instagram.js';
 import type { ProviderContext } from './types.js';
 
@@ -240,5 +242,107 @@ describe('InstagramProvider', () => {
     await expect(
       provider.resolve(new URL('https://www.instagram.com/p/DcOX3hWFiey/'), rateLimitedCtx),
     ).rejects.toMatchObject({ code: 'RATE_LIMITED' } satisfies Partial<SeraError>);
+  });
+
+  it('uses non-SPA agents with curl fallback, compressed HTML parsing, and nested login share redirects', async () => {
+    const seenAgents: string[] = [];
+    let callCount = 0;
+
+    const context = baseContext(
+      {
+        open: (target, options) => {
+          callCount += 1;
+          seenAgents.push(options?.headers?.['user-agent'] ?? '');
+          if (callCount === 1) {
+            return Promise.resolve({
+              status: 200,
+              headers: { 'content-type': 'text/html' },
+              body: Readable.from(['<html><body><div id="mount_0_0"></div></body></html>']),
+              url: target.toString(),
+            });
+          }
+          if (callCount === 2) {
+            return Promise.resolve({
+              status: 302,
+              headers: {
+                location:
+                  'https://www.instagram.com/accounts/login/?next=%2Fshare%2Fp%2FsecondHop%2F',
+              },
+              body: Readable.from([]),
+              url: target.toString(),
+            });
+          }
+          const html =
+            '<html><head><link href="https://www.instagram.com/p/DcOX3hWFiey/" rel="canonical"></head></html>';
+          return Promise.resolve({
+            status: 200,
+            headers: { 'content-encoding': 'gzip' },
+            body: Readable.from([gzipSync(Buffer.from(html))]),
+            url: target.toString(),
+          });
+        },
+        fetchText: (url) =>
+          Promise.resolve({
+            url: url.toString(),
+            body: JSON.stringify({
+              items: [
+                {
+                  id: 'single_2',
+                  media_type: 1,
+                  user: { username: 'nasa' },
+                  image_versions2: {
+                    candidates: [
+                      {
+                        url: 'https://scontent.cdninstagram.com/v/photo.jpg',
+                        width: 1080,
+                        height: 1080,
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+          }),
+      },
+      { SERA_INSTAGRAM_SESSION_ID: 'tok123' },
+    );
+
+    const provider = new InstagramProvider(context.config);
+    const resolved = await provider.resolve(
+      provider.normalize(new URL('https://www.instagram.com/share/reel/firstHop/')),
+      context,
+    );
+
+    expect(seenAgents).toEqual([INSTAGRAM_EMBED_AGENT, 'curl/8.7.1', INSTAGRAM_EMBED_AGENT]);
+    expect(resolved.url).toBe('https://www.instagram.com/p/DcOX3hWFiey/');
+    expect(resolved.items).toHaveLength(1);
+  });
+
+  it('never leaks TOO_LARGE from oversized Instagram HTML responses in session, embed, or oembed', async () => {
+    const tooLargeSessionCtx = baseContext(
+      {
+        fetchText: () => Promise.reject(seraError('TOO_LARGE', { detail: 'body exceeded 4MB' })),
+      },
+      { SERA_INSTAGRAM_SESSION_ID: 'tok123' },
+    );
+    const providerWithSession = new InstagramProvider(tooLargeSessionCtx.config);
+    await expect(
+      providerWithSession.resolve(
+        new URL('https://www.instagram.com/p/DcOX3hWFiey/'),
+        tooLargeSessionCtx,
+      ),
+    ).rejects.toMatchObject({ code: 'PROVIDER_AUTH_REQUIRED' } satisfies Partial<SeraError>);
+
+    const tooLargeDegradedCtx = baseContext({
+      allowDegraded: true,
+      fetchText: () => Promise.reject(seraError('TOO_LARGE', { detail: 'body exceeded 256KB' })),
+    });
+    const providerWithoutSession = new InstagramProvider(tooLargeDegradedCtx.config);
+    await expect(
+      providerWithoutSession.resolve(
+        new URL('https://www.instagram.com/p/DcOX3hWFiey/'),
+        tooLargeDegradedCtx,
+      ),
+    ).rejects.toMatchObject({ code: 'MEDIA_UNAVAILABLE' } satisfies Partial<SeraError>);
   });
 });

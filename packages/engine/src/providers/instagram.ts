@@ -1,3 +1,4 @@
+import type { Readable } from 'node:stream';
 import type { ProviderCapabilities } from '@sera/contracts/types';
 import { declare } from './capabilities.js';
 import type { EngineConfig } from '../config.js';
@@ -8,9 +9,10 @@ import {
   authorUrlFor,
   coverItemFrom,
   embedUrlFor,
-  INSTAGRAM_BROWSER_AGENT,
+  extractShareRedirectFromHtml,
   INSTAGRAM_EMBED_AGENT,
   INSTAGRAM_MEDIA_HOSTS,
+  INSTAGRAM_SHARE_AGENTS,
   isReelPath,
   isSharePath,
   itemsFrom,
@@ -24,11 +26,57 @@ import {
   titleFor,
   type InstagramNode,
 } from './instagram-media.js';
-import { discard, header } from '../security/http.js';
+import { createDecompressors, discard, header, headerJoined } from '../security/http.js';
 import { hostMatchesAny, validateProviderUrl } from '../security/url.js';
-import { decodeHtmlEntities, nonEmpty } from '../util/format.js';
+import { nonEmpty } from '../util/format.js';
 import type { ProviderContext, ResolvedMedia } from './types.js';
 import { YtdlpProvider } from './ytdlp-base.js';
+
+const SHARE_HTML_MAX_BYTES = 256 * 1024;
+
+async function readShareHtml(body: Readable, contentEncoding: string | undefined): Promise<string> {
+  let decoders: ReturnType<typeof createDecompressors>;
+  try {
+    decoders = createDecompressors(contentEncoding);
+  } catch {
+    discard(body, { drain: false });
+    return '';
+  }
+
+  let stream: Readable = body;
+  const streamsToClean: Readable[] = [body];
+  for (const decoder of decoders) {
+    stream.on('error', (error) => {
+      if (!decoder.destroyed) decoder.destroy(error);
+    });
+    stream = stream.pipe(decoder);
+    streamsToClean.push(decoder);
+  }
+
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for await (const chunk of stream) {
+      const buf =
+        typeof chunk === 'string'
+          ? Buffer.from(chunk, 'utf8')
+          : chunk instanceof Uint8Array
+            ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+            : Buffer.from(String(chunk), 'utf8');
+      const remaining = SHARE_HTML_MAX_BYTES - total;
+      if (remaining <= 0) break;
+      if (buf.length > remaining) {
+        chunks.push(buf.subarray(0, remaining));
+        total += remaining;
+        break;
+      }
+      chunks.push(buf);
+      total += buf.length;
+    }
+  } catch {}
+  for (const s of streamsToClean) discard(s, { drain: false });
+  return Buffer.concat(chunks).toString('utf8');
+}
 
 const WEB_API_ANSWERS = [
   'UNSUPPORTED_MEDIA',
@@ -92,8 +140,46 @@ export class InstagramProvider extends YtdlpProvider {
     return out;
   }
 
-  protected override wantsPlaylist(): boolean {
-    return true;
+  protected override wantsPlaylist(url: URL): boolean {
+    return Boolean(shortcodeFrom(url)) || isSharePath(url);
+  }
+
+  private validateShareCandidate(rawTarget: string, base: URL, context: ProviderContext): URL {
+    let candidate: URL;
+    try {
+      candidate = new URL(rawTarget, base);
+    } catch {
+      throw seraError('INVALID_URL', { detail: 'instagram: malformed share redirect' });
+    }
+    if (candidate.protocol !== 'http:' && candidate.protocol !== 'https:') {
+      throw seraError('BLOCKED_ADDRESS', {
+        detail: `instagram: share redirect to ${candidate.protocol}`,
+      });
+    }
+    if (candidate.port !== '' && candidate.port !== '80' && candidate.port !== '443') {
+      throw seraError('BLOCKED_ADDRESS', {
+        detail: `instagram: share redirect to port ${candidate.port}`,
+      });
+    }
+    if (hostMatchesAny(candidate.hostname, context.config.blockedHosts)) {
+      throw seraError('BLOCKED_ADDRESS', { detail: 'instagram: share redirect to blocked host' });
+    }
+    try {
+      context.allowUrl?.(candidate);
+    } catch (error) {
+      if (error instanceof SeraError) throw error;
+      throw seraError('BLOCKED_ADDRESS', {
+        detail: 'instagram: share redirect blocked',
+        cause: error,
+      });
+    }
+    if (!hostMatchesAny(candidate.hostname, this.hosts)) {
+      throw seraError('UNSUPPORTED_SOURCE', {
+        message: 'That share link does not point to an Instagram post.',
+        detail: `instagram: share redirect left instagram (${candidate.hostname})`,
+      });
+    }
+    return candidate;
   }
 
   private async expandShareLink(url: URL, context: ProviderContext): Promise<URL> {
@@ -102,87 +188,59 @@ export class InstagramProvider extends YtdlpProvider {
     }
     let current = url;
     for (let hop = 0; hop < 4; hop += 1) {
-      const response = await context.open(current, {
-        method: 'GET',
-        followRedirects: false,
-        headers: { 'user-agent': INSTAGRAM_BROWSER_AGENT },
-      });
-      let location = header(response.headers, 'location');
-      if (!location && response.status === 200) {
-        let html = '';
-        try {
-          for await (const chunk of response.body) {
-            const text =
-              typeof chunk === 'string'
-                ? chunk
-                : chunk instanceof Uint8Array
-                  ? Buffer.from(chunk).toString('utf8')
-                  : String(chunk);
-            html += text;
-            if (html.length > 64 * 1024) break;
-          }
-        } catch {}
-        discard(response.body);
-        const match =
-          /<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i.exec(html) ??
-          /<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)["']/i.exec(html) ??
-          /content=["']\d+;\s*url=([^"'>]+)["']/i.exec(html);
-        if (match?.[1]) {
-          location = decodeHtmlEntities(match[1].replace(/\\\//g, '/'));
+      let location: string | undefined;
+      for (const userAgent of INSTAGRAM_SHARE_AGENTS) {
+        const response = await context.open(current, {
+          method: 'GET',
+          followRedirects: false,
+          headers: {
+            'user-agent': userAgent,
+            'accept-encoding': 'identity',
+          },
+        });
+        location = header(response.headers, 'location');
+        if (!location && response.status === 200) {
+          const html = await readShareHtml(
+            response.body,
+            headerJoined(response.headers, 'content-encoding'),
+          );
+          location = extractShareRedirectFromHtml(html);
+        } else {
+          discard(response.body);
         }
-      } else {
-        discard(response.body);
+        if (location) break;
+        if (response.status === 429) {
+          throw seraError('RATE_LIMITED', { detail: 'instagram: share link returned GET 429' });
+        }
+        if (response.status !== 200) break;
       }
 
       if (!location) break;
 
-      let candidate: URL;
-      try {
-        candidate = new URL(location, current);
-      } catch {
-        throw seraError('INVALID_URL', { detail: 'instagram: malformed share redirect' });
-      }
-      if (candidate.protocol !== 'http:' && candidate.protocol !== 'https:') {
-        throw seraError('BLOCKED_ADDRESS', {
-          detail: `instagram: share redirect to ${candidate.protocol}`,
-        });
-      }
-      if (candidate.port !== '' && candidate.port !== '80' && candidate.port !== '443') {
-        throw seraError('BLOCKED_ADDRESS', {
-          detail: `instagram: share redirect to port ${candidate.port}`,
-        });
-      }
-      if (hostMatchesAny(candidate.hostname, context.config.blockedHosts)) {
-        throw seraError('BLOCKED_ADDRESS', { detail: 'instagram: share redirect to blocked host' });
-      }
-      try {
-        context.allowUrl?.(candidate);
-      } catch (error) {
-        if (error instanceof SeraError) throw error;
-        throw seraError('BLOCKED_ADDRESS', {
-          detail: 'instagram: share redirect blocked',
-          cause: error,
-        });
-      }
-      if (!hostMatchesAny(candidate.hostname, this.hosts)) {
-        throw seraError('UNSUPPORTED_SOURCE', {
-          message: 'That share link does not point to an Instagram post.',
-          detail: `instagram: share redirect left instagram (${candidate.hostname})`,
-        });
-      }
+      const candidate = this.validateShareCandidate(location, current, context);
 
       if (candidate.pathname.toLowerCase().startsWith('/accounts/login')) {
         const nextParam = candidate.searchParams.get('next');
         if (nextParam) {
+          let fromNext: URL | undefined;
           try {
-            const fromNext = new URL(nextParam, 'https://www.instagram.com');
-            if (
-              hostMatchesAny(fromNext.hostname, this.hosts) &&
-              (shortcodeFrom(fromNext) || storyMediaIdFrom(fromNext))
-            ) {
+            fromNext = this.validateShareCandidate(
+              nextParam,
+              new URL('https://www.instagram.com/'),
+              context,
+            );
+          } catch (error) {
+            if (error instanceof SeraError && error.code === 'BLOCKED_ADDRESS') throw error;
+          }
+          if (fromNext) {
+            if (shortcodeFrom(fromNext) || storyMediaIdFrom(fromNext)) {
               return this.normalize(fromNext);
             }
-          } catch {}
+            if (isSharePath(fromNext)) {
+              current = this.normalize(fromNext);
+              continue;
+            }
+          }
         }
         break;
       }
@@ -231,6 +289,14 @@ export class InstagramProvider extends YtdlpProvider {
       if (failure.detail === 'GET 429') {
         throw seraError('RATE_LIMITED', {
           detail: 'instagram: session endpoint returned GET 429',
+          cause: failure,
+        });
+      }
+      if (failure.code === 'TOO_LARGE') {
+        throw seraError('PROVIDER_AUTH_REQUIRED', {
+          message: 'Instagram rejected the configured session.',
+          hint: 'Refresh SERA_INSTAGRAM_SESSION_ID with an active Instagram web session.',
+          detail: 'instagram: session endpoint returned oversized response',
           cause: failure,
         });
       }
@@ -303,9 +369,21 @@ export class InstagramProvider extends YtdlpProvider {
     if (!shortcode) {
       throw seraError('UNSUPPORTED_SOURCE', { detail: 'instagram: no shortcode for embed' });
     }
-    const { body } = await context.fetchText(embedUrlFor(shortcode), 2 * 1024 * 1024, {
-      headers: { 'user-agent': INSTAGRAM_EMBED_AGENT },
-    });
+    let body: string;
+    try {
+      ({ body } = await context.fetchText(embedUrlFor(shortcode), 2 * 1024 * 1024, {
+        headers: { 'user-agent': INSTAGRAM_EMBED_AGENT },
+      }));
+    } catch (error) {
+      const failure = SeraError.from(error);
+      if (failure.code === 'TOO_LARGE') {
+        throw seraError('MEDIA_UNAVAILABLE', {
+          detail: 'instagram: embed page exceeded size limit',
+          cause: failure,
+        });
+      }
+      throw failure;
+    }
     const parsed = parseEmbedHtml(body, url, INSTAGRAM_MEDIA_HOSTS);
     if (!parsed) {
       throw seraError('MEDIA_UNAVAILABLE', { detail: 'instagram: embed carried no media' });

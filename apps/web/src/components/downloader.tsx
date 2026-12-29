@@ -721,7 +721,11 @@ export function Downloader({
         },
       });
     }
-    if (!importMode && error.code === 'PROVIDER_AUTH_REQUIRED') {
+    const isInstagramAuth =
+      info?.provider === 'instagram' ||
+      /(?:^|\/\/|\.)(?:instagram\.com|instagr\.am|ddinstagram\.com)(?:\/|$)/i.test(url.trim()) ||
+      /instagram/i.test(error.message);
+    if (!importMode && error.code === 'PROVIDER_AUTH_REQUIRED' && isInstagramAuth) {
       actions.push({
         label: 'Download from your browser',
         primary: !error.retryable,

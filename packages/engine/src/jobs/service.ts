@@ -61,7 +61,12 @@ export class JobService {
     {
       uncounted = false,
       requester,
-    }: { readonly uncounted?: boolean; readonly requester?: TaskRequester } = {},
+      onActivityRecorded,
+    }: {
+      readonly uncounted?: boolean;
+      readonly requester?: TaskRequester;
+      readonly onActivityRecorded?: (activityId: string) => void;
+    } = {},
   ): Promise<Job> {
     const { config, resolver, backend } = this.deps;
 
@@ -212,6 +217,7 @@ export class JobService {
             createdAt: nowMs,
             updatedAt: nowMs,
           })
+          .then(() => onActivityRecorded?.(spec.jobId))
           .catch(() => undefined);
       }
       try {

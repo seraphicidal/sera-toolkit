@@ -12,6 +12,7 @@ import dev.sera.toolkit.model.ErrorCodes
 import dev.sera.toolkit.model.Job
 import dev.sera.toolkit.model.JobError
 import dev.sera.toolkit.model.JobState
+import dev.sera.toolkit.model.MAX_FILENAME_LENGTH
 import dev.sera.toolkit.model.MAX_SELECTED_ITEMS
 import dev.sera.toolkit.model.MediaInfo
 import kotlinx.coroutines.CancellationException
@@ -138,9 +139,9 @@ class DownloadPipeline(
 
                 val createRequest = CreateJobRequest(
                     infoId = activeInfoId,
-                    optionIds = activeOptionIds,
+                    optionIds = activeOptionIds.distinct(),
                     packaging = task.packaging,
-                    filename = task.filename?.trim()?.takeIf { it.isNotEmpty() },
+                    filename = task.filename?.trim()?.take(MAX_FILENAME_LENGTH)?.takeIf { it.isNotEmpty() },
                     trim = task.trim,
                     subtitles = task.subtitles,
                 )
@@ -464,7 +465,7 @@ class DownloadPipeline(
         val cappedItems = targetItems.take(limit)
         return cappedItems.mapNotNull { item ->
             SelectionLogic.optionForItem(item, task.selectedKind, task.selectedQualityLabel)?.id
-        }
+        }.distinct()
     }
 
     private fun isRecoverableExpiry(exception: SeraApiException): Boolean {

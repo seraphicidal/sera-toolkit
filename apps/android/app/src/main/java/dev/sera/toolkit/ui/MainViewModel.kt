@@ -33,6 +33,7 @@ import dev.sera.toolkit.model.DownloadOption
 import dev.sera.toolkit.model.ErrorCodes
 import dev.sera.toolkit.model.HealthReport
 import dev.sera.toolkit.model.JobError
+import dev.sera.toolkit.model.MAX_FILENAME_LENGTH
 import dev.sera.toolkit.model.MAX_SELECTED_ITEMS
 import dev.sera.toolkit.model.MediaInfo
 import dev.sera.toolkit.model.MediaItem
@@ -587,7 +588,7 @@ class MainViewModel internal constructor(
     }
 
     fun updateFilename(filename: String) {
-        _homeState.update { it.copy(filename = filename) }
+        _homeState.update { it.copy(filename = filename.take(MAX_FILENAME_LENGTH)) }
     }
 
     fun toggleAdvanced() {

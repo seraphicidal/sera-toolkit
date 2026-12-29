@@ -645,7 +645,11 @@ export function classifyYtdlpFailure(stderr: string, exitCode: number): SeraErro
       'confirm you are not a bot',
       'unusual traffic',
       'suspicious activity',
-    )
+      'your ip may be blocked',
+      'ip is blocked',
+      'blocked by cloudflare',
+    ) ||
+    (has('http error 403') && has('impersonate', 'cloudflare', 'blocked', 'access denied'))
   ) {
     return seraError('SOURCE_BLOCKED', { detail });
   }

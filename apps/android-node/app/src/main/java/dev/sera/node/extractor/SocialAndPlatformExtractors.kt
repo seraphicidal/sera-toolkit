@@ -1,6 +1,7 @@
 package dev.sera.node.extractor
 
 import dev.sera.node.model.ConversionSpec
+import dev.sera.node.model.FetchHeaders
 import dev.sera.node.model.FetchPlan
 import dev.sera.node.model.ResolvedItem
 import dev.sera.node.model.ResolvedMedia
@@ -124,6 +125,11 @@ class VimeoExtractor(
         if (!hash.isNullOrBlank()) embedBuilder.setQueryParameter("h", hash)
         return normalizeUrl(embedBuilder.build())
     }
+
+    override fun requestHeaders(
+        url: HttpUrl,
+        context: ExtractionExecutionContext,
+    ): FetchHeaders = FetchHeaders(referer = "https://vimeo.com/")
 }
 
 class SoundcloudExtractor(

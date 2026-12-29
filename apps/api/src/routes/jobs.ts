@@ -5,10 +5,18 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createJobRequestSchema } from '@sera/contracts';
 import type { Job } from '@sera/contracts/types';
 import type { SeraEngine } from '@sera/engine';
-import { contentDispositionValue, isActive, mimeTypeFor, seraError, SeraError } from '@sera/engine';
+import {
+  contentDispositionValue,
+  isActive,
+  logSafeUrl,
+  mimeTypeFor,
+  seraError,
+  SeraError,
+} from '@sera/engine';
 import { ZodError } from 'zod';
 import { abuseGuardFor, requesterSnapshotFor } from '../plugins/client.js';
 import { clientAbortSignal } from '../plugins/disconnect.js';
+import { formatZodError } from '../plugins/errors.js';
 
 const JOB_ID = /^[a-f0-9]{16,64}$/;
 const MAX_SSE_STREAMS_GLOBAL = 200;
@@ -50,6 +58,38 @@ function isEnoentError(error: unknown): boolean {
   );
 }
 
+function hostOf(rawUrl: string): string | undefined {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+function peekJobSource(
+  engine: SeraEngine,
+  body: unknown,
+): { readonly provider: string; readonly targetHost?: string; readonly url?: string } {
+  if (typeof body !== 'object' || body === null || !('infoId' in body)) {
+    return { provider: 'other' };
+  }
+  const rawInfoId = (body as { infoId?: unknown }).infoId;
+  if (typeof rawInfoId !== 'string' || !rawInfoId) {
+    return { provider: 'other' };
+  }
+  try {
+    const info = engine.resolver.verifyInfoId(rawInfoId);
+    const targetHost = hostOf(info.u);
+    return {
+      provider: info.p,
+      ...(targetHost ? { targetHost } : {}),
+      url: logSafeUrl(info.u),
+    };
+  } catch {
+    return { provider: 'other' };
+  }
+}
+
 export function registerJobRoutes(app: FastifyInstance, engine: SeraEngine): void {
   let activeSseGlobal = 0;
   const activeSseByClient = new Map<string, number>();
@@ -65,6 +105,7 @@ export function registerJobRoutes(app: FastifyInstance, engine: SeraEngine): voi
       const startedAt = Date.now();
       const requester = requesterSnapshotFor(engine, request);
       let validated = false;
+      let activityRecorded = false;
 
       try {
         abuse.assertAllowed();
@@ -78,6 +119,9 @@ export function registerJobRoutes(app: FastifyInstance, engine: SeraEngine): voi
         const job = await engine.jobs.create(body, request.clientKey, {
           uncounted: request.canary,
           requester,
+          onActivityRecorded: () => {
+            activityRecorded = true;
+          },
         });
         if (!request.canary && geoPromise) {
           void geoPromise.then((geo) => {
@@ -94,20 +138,21 @@ export function registerJobRoutes(app: FastifyInstance, engine: SeraEngine): voi
         if (validated) {
           abuse.recordFailure(error instanceof SeraError ? error.code : undefined);
         }
-        if (!request.canary) {
+        if (!request.canary && !activityRecorded) {
           const failureId = `req_${randomUUID().replace(/-/g, '')}`;
           const now = Date.now();
+          const source = peekJobSource(engine, request.body);
           const errCode =
             error instanceof ZodError ? 'VALIDATION_ERROR' : SeraError.from(error).code;
           const errMessage =
-            error instanceof ZodError
-              ? (error.issues[0]?.message ?? 'That request was not valid.')
-              : SeraError.from(error).message;
+            error instanceof ZodError ? formatZodError(error) : SeraError.from(error).message;
           await engine.activity.record({
             id: failureId,
             kind: 'job',
             status: 'failed',
-            provider: 'other',
+            provider: source.provider,
+            ...(source.targetHost ? { targetHost: source.targetHost } : {}),
+            ...(source.url ? { url: source.url } : {}),
             ip: requester.ip,
             ...(requester.place ? { place: requester.place } : {}),
             ...(requester.countryCode ? { countryCode: requester.countryCode } : {}),

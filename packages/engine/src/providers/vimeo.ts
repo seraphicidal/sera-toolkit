@@ -1,5 +1,6 @@
 import type { ProviderCapabilities } from '@sera/contracts/types';
 import { declare } from './capabilities.js';
+import type { FetchHeaders, ProviderContext } from './types.js';
 import { YtdlpProvider } from './ytdlp-base.js';
 
 export class VimeoProvider extends YtdlpProvider {
@@ -27,5 +28,9 @@ export class VimeoProvider extends YtdlpProvider {
     const hash = match[2] ?? out.searchParams.get('h');
     if (hash) embed.searchParams.set('h', hash);
     return embed;
+  }
+
+  protected override requestHeaders(_url: URL, context: ProviderContext): FetchHeaders {
+    return { referer: context.referer ?? 'https://vimeo.com/' };
   }
 }

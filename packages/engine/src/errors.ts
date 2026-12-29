@@ -39,11 +39,26 @@ export class SeraError extends Error {
 
   static from(value: unknown, fallback?: Partial<{ code: ErrorCode; message: string }>): SeraError {
     if (value instanceof SeraError) return value;
+    if (isAbortError(value)) {
+      return seraError('CANCELLED', {
+        cause: value,
+        detail: value instanceof Error ? value.message : 'aborted',
+      });
+    }
     return new SeraError(fallback?.code ?? 'INTERNAL', fallback?.message ?? MESSAGES.INTERNAL, {
       cause: value,
       detail: value instanceof Error ? value.message : String(value),
     });
   }
+}
+
+function isAbortError(value: unknown): boolean {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'name' in value &&
+    (value as { name?: unknown }).name === 'AbortError'
+  );
 }
 
 const DEFAULT_RETRYABLE = new Set<ErrorCode>([

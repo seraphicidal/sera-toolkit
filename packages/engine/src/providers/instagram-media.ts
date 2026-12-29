@@ -1,7 +1,7 @@
 import * as cheerio from 'cheerio';
 import { MAX_IMPORTED_ITEMS } from '@sera/contracts';
 import type { ContainerFormat } from '@sera/contracts/types';
-import { seraError, type SeraError } from '../errors.js';
+import { SeraError, seraError } from '../errors.js';
 import { ensureRecommendations } from '../normalize/plans.js';
 import { hostMatchesAny } from '../security/url.js';
 import { decodeHtmlEntities, nonEmpty, truncate } from '../util/format.js';
@@ -9,8 +9,35 @@ import type { DownloadPlan, ResolvedItem, ResolvedMedia } from './types.js';
 
 const APP_ID = '936619743392459';
 export const INSTAGRAM_EMBED_AGENT = 'SERA.toolkit (+https://github.com/seraphicidal/sera-toolkit)';
+export const INSTAGRAM_SHARE_AGENTS = [INSTAGRAM_EMBED_AGENT, 'curl/8.7.1'] as const;
 export const INSTAGRAM_BROWSER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const LINK_TAG_REGEX = /<link\b[^>]*>/gi;
+const META_TAG_REGEX = /<meta\b[^>]*>/gi;
+const ATTR_REL_CANONICAL_REGEX = /\brel=["']canonical["']/i;
+const ATTR_HREF_REGEX = /\bhref=["']([^"']+)["']/i;
+const ATTR_OG_URL_REGEX = /\b(?:property|name)=["']og:url["']/i;
+const ATTR_CONTENT_REGEX = /\bcontent=["']([^"']+)["']/i;
+const META_REFRESH_URL_REGEX = /content=["']\d+;\s*url=([^"'>]+)["']/i;
+
+export function extractShareRedirectFromHtml(html: string): string | undefined {
+  for (const match of html.matchAll(LINK_TAG_REGEX)) {
+    const tag = match[0];
+    if (!ATTR_REL_CANONICAL_REGEX.test(tag)) continue;
+    const href = ATTR_HREF_REGEX.exec(tag)?.[1];
+    if (href) return decodeHtmlEntities(href.replace(/\\\//g, '/'));
+  }
+  for (const match of html.matchAll(META_TAG_REGEX)) {
+    const tag = match[0];
+    if (!ATTR_OG_URL_REGEX.test(tag)) continue;
+    const content = ATTR_CONTENT_REGEX.exec(tag)?.[1];
+    if (content) return decodeHtmlEntities(content.replace(/\\\//g, '/'));
+  }
+  const refresh = META_REFRESH_URL_REGEX.exec(html)?.[1];
+  if (refresh) return decodeHtmlEntities(refresh.replace(/\\\//g, '/'));
+  return undefined;
+}
 
 export interface InstagramCandidate {
   readonly url?: string;
@@ -47,7 +74,19 @@ export async function oembedFor(
 ): Promise<InstagramOembed> {
   const endpoint = new URL('https://www.instagram.com/api/v1/oembed/');
   endpoint.searchParams.set('url', url.toString());
-  const { body } = await fetchText(endpoint, 256 * 1024);
+  let body: string;
+  try {
+    ({ body } = await fetchText(endpoint, 256 * 1024));
+  } catch (error) {
+    const failure = SeraError.from(error);
+    if (failure.code === 'TOO_LARGE') {
+      throw seraError('PROVIDER_AUTH_REQUIRED', {
+        detail: 'instagram: oembed endpoint returned oversized response',
+        cause: failure,
+      });
+    }
+    throw failure;
+  }
   try {
     return JSON.parse(body) as InstagramOembed;
   } catch (cause) {

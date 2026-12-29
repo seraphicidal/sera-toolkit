@@ -20,6 +20,8 @@ class ErrorClassificationAndUtilsTest {
             "ERROR: Protected by FairPlay DRM" to SeraErrorCode.DRM_PROTECTED,
             "ERROR: This content is behind a paywall; subscription required" to SeraErrorCode.PROVIDER_AUTH_REQUIRED,
             "ERROR: [youtube] Xz3UMZvhgeY: Sign in to confirm you\u2019re not a bot." to SeraErrorCode.SOURCE_BLOCKED,
+            """ERROR: [vimeo] 22439234: Got HTTP Error 403 when using impersonate target "chrome-152:windows-10"""" to SeraErrorCode.SOURCE_BLOCKED,
+            "ERROR: [vimeo] 22439234: HTTP Error 403: Your IP may be blocked" to SeraErrorCode.SOURCE_BLOCKED,
             "ERROR: [vimeo] 123: The web client only works when logged-in. Use --cookies" to SeraErrorCode.LOGIN_REQUIRED,
             "ERROR: [youtube] abc: The uploader has not made this video available in your country" to SeraErrorCode.GEO_RESTRICTED,
             "ERROR: [youtube] abc: This live event will begin in 3 hours." to SeraErrorCode.LIVE_IN_PROGRESS,

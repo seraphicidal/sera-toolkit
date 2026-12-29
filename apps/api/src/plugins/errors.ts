@@ -4,6 +4,27 @@ import { SeraError } from '@sera/engine';
 import type { ApiErrorBody, ErrorCode } from '@sera/contracts/types';
 import { ZodError } from 'zod';
 
+export function formatZodError(error: ZodError): string {
+  const first = error.issues[0];
+  if (!first) return 'That request was not valid.';
+  const path = first.path
+    .map((segment) => (typeof segment === 'number' ? `[${String(segment)}]` : String(segment)))
+    .join('.');
+  if (!path) return first.message;
+  const isGenericCode =
+    first.code === 'invalid_type' ||
+    first.code === 'too_small' ||
+    first.code === 'too_big' ||
+    first.code === 'invalid_value' ||
+    first.code === 'unrecognized_keys';
+  const looksGenericMessage =
+    /^Invalid input\b|^Too (?:small|big):|^Invalid option:|^Unrecognized key/i.test(first.message);
+  if (isGenericCode && looksGenericMessage) {
+    return `${path}: ${first.message}`;
+  }
+  return first.message;
+}
+
 export const errorHandlerPlugin = fp(function errorHandlerPlugin(
   app: FastifyInstance,
   _options: unknown,
@@ -33,11 +54,10 @@ export const errorHandlerPlugin = fp(function errorHandlerPlugin(
     }
 
     if (error instanceof ZodError) {
-      const first = error.issues[0];
       const body: ApiErrorBody = {
         error: {
           code: 'VALIDATION_ERROR',
-          message: first?.message ?? 'That request was not valid.',
+          message: formatZodError(error),
           retryable: false,
         },
       };

@@ -153,6 +153,7 @@ object YtdlpCommandBuilder {
         if (options.flatPlaylist) {
             args.add("--flat-playlist")
         }
+        appendHeaderArgs(args, options.headers)
         args.addAll(listOf("--dump-single-json", "--", url))
         return args
     }
@@ -214,17 +215,7 @@ object YtdlpCommandBuilder {
                 "--no-post-overwrites",
             ),
         )
-        options.headers?.let { headers ->
-            headers.referer?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("-") && '\r' !in it && '\n' !in it }?.let {
-                args.addAll(listOf("--add-header", "Referer:$it"))
-            }
-            headers.origin?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("-") && '\r' !in it && '\n' !in it }?.let {
-                args.addAll(listOf("--add-header", "Origin:$it"))
-            }
-            headers.userAgent?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("-") && '\r' !in it && '\n' !in it }?.let {
-                args.addAll(listOf("--user-agent", it))
-            }
-        }
+        appendHeaderArgs(args, options.headers)
         options.sections?.let { sec ->
             val range = "*${sec.start}-${sec.end?.toString() ?: "inf"}"
             args.addAll(listOf("--download-sections", range))
@@ -297,6 +288,22 @@ object YtdlpCommandBuilder {
             ),
         )
         return args
+    }
+
+    private fun appendHeaderArgs(
+        args: MutableList<String>,
+        headers: dev.sera.node.model.FetchHeaders?,
+    ) {
+        headers ?: return
+        headers.referer?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("-") && '\r' !in it && '\n' !in it }?.let {
+            args.addAll(listOf("--add-header", "Referer:$it"))
+        }
+        headers.origin?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("-") && '\r' !in it && '\n' !in it }?.let {
+            args.addAll(listOf("--add-header", "Origin:$it"))
+        }
+        headers.userAgent?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("-") && '\r' !in it && '\n' !in it }?.let {
+            args.addAll(listOf("--user-agent", it))
+        }
     }
 
     fun subtitleArgs(track: YtdlpSubtitleFilter): List<String> =

@@ -161,7 +161,9 @@ export class ExtractionRouter {
     signal?: AbortSignal,
     context?: ResolveContext,
   ): Promise<{ media: ResolvedMedia; rawInfoJson?: string; rawInfoUrl?: string } | undefined> {
-    if (!this.deps.lastResort || isDefinitive(failure)) return undefined;
+    if (!this.deps.lastResort || isDefinitive(failure) || failure === 'OUTPUT_ERROR') {
+      return undefined;
+    }
     try {
       const res = await this.deps.lastResort(url, providerId, signal, context);
       if (!res) return undefined;
@@ -197,7 +199,7 @@ export class ExtractionRouter {
       }
     | undefined
   > {
-    if (isDefinitive(failure)) return undefined;
+    if (isDefinitive(failure) || failure === 'OUTPUT_ERROR') return undefined;
     const backend = this.deps.authenticated?.(providerId);
     if (!backend?.isHealthy()) return undefined;
     let handledBy: string | undefined;
@@ -207,7 +209,6 @@ export class ExtractionRouter {
       ...(context?.referer ? { referer: context.referer } : {}),
       onHandledBy: (nodeId) => {
         handledBy = nodeId;
-        context?.onHandledBy?.(nodeId);
       },
     };
     try {
@@ -219,6 +220,9 @@ export class ExtractionRouter {
         'networkClass' in outcome && outcome.networkClass
           ? outcome.networkClass
           : backend.networkClass;
+      if (handledBy) {
+        context?.onHandledBy?.(handledBy);
+      }
       this.deps.logger.info(
         { provider: providerId, backend: backend.id, items: media.items.length },
         'extraction succeeded on a node holding an account',
@@ -238,7 +242,12 @@ export class ExtractionRouter {
         { provider: providerId, backend: backend.id, failureClass: failed },
         'the node holding an account could not read it either',
       );
-      if (isDefinitive(failed)) throw SeraError.from(error);
+      if (isDefinitive(failed)) {
+        if (handledBy) {
+          context?.onHandledBy?.(handledBy);
+        }
+        throw SeraError.from(error);
+      }
       return undefined;
     }
   }
@@ -254,6 +263,7 @@ export class ExtractionRouter {
 
     let firstError: unknown;
     let firstFailure: FailureClass | undefined;
+    let firstHandledBy: string | undefined;
 
     for (const [index, backend] of chain.entries()) {
       if (signal?.aborted) throw seraError('CANCELLED');
@@ -275,6 +285,37 @@ export class ExtractionRouter {
         const media = 'media' in outcome ? outcome.media : outcome;
         const rawInfoJson = 'rawInfoJson' in outcome ? outcome.rawInfoJson : undefined;
         const rawInfoUrl = 'rawInfoUrl' in outcome ? outcome.rawInfoUrl : undefined;
+        if (media.metadata?.degraded) {
+          try {
+            const upgraded = await this.withAccount(
+              url,
+              providerId,
+              'LOGIN_REQUIRED',
+              signal,
+              context,
+            );
+            if (upgraded && !upgraded.media.metadata?.degraded) {
+              return {
+                media: upgraded.media,
+                backend: upgraded.backend,
+                ...(upgraded.handledBy ? { handledBy: upgraded.handledBy } : {}),
+                networkClass: upgraded.networkClass,
+                remote: true,
+                fallbackUsed: true,
+                attempts: index + 2,
+                ...(firstFailure ? { firstFailure } : {}),
+                ...(upgraded.rawInfoJson ? { rawInfoJson: upgraded.rawInfoJson } : {}),
+                ...(upgraded.rawInfoUrl ? { rawInfoUrl: upgraded.rawInfoUrl } : {}),
+                resolvedAt: Date.now(),
+              };
+            }
+          } catch (upgradeError) {
+            rethrowIfCancelled(upgradeError, signal);
+          }
+          if (handledBy) {
+            context?.onHandledBy?.(handledBy);
+          }
+        }
         if (index > 0) {
           logger.info(
             {
@@ -320,6 +361,7 @@ export class ExtractionRouter {
         if (index === 0) {
           firstError = error;
           firstFailure = failure;
+          firstHandledBy = handledBy;
         }
 
         const next = chain[index + 1];
@@ -379,7 +421,11 @@ export class ExtractionRouter {
             },
             'extraction failed with no useful alternative',
           );
-          throw SeraError.from(isDefinitive(failure) ? error : (firstError ?? error));
+          const reportCurrent = isDefinitive(failure);
+          if (!reportCurrent && index > 0 && firstHandledBy && firstHandledBy !== handledBy) {
+            context?.onHandledBy?.(firstHandledBy);
+          }
+          throw SeraError.from(reportCurrent ? error : (firstError ?? error));
         }
 
         logger.warn(

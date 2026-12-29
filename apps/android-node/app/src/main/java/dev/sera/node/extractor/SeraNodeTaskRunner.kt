@@ -443,7 +443,8 @@ class SeraNodeTaskRunner(
             if (
                 extractor.id == "instagram" &&
                 !requireSession &&
-                !isDefinitive(failure)
+                !isDefinitive(failure) &&
+                failure != FailureClass.OUTPUT_ERROR
             ) {
                 try {
                     extractor.resolve(canonical, execContext.copy(allowDegraded = true))
