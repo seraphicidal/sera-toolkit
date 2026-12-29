@@ -136,7 +136,7 @@ class SeraNodeTaskRunner(
     private val defaultWorkRoot: File,
 ) : NodeTaskRunner {
 
-    private val youtubeExtractor = YoutubeExtractor(executor)
+    private val youtubeExtractor = YoutubeExtractor(executor, httpFetcher)
     private val instagramExtractor = InstagramExtractor(executor, httpFetcher)
     private val twitterExtractor = TwitterExtractor(executor, httpFetcher)
     private val tiktokExtractor = TiktokExtractor(executor)

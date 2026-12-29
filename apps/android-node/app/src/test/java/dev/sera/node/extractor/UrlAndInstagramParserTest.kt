@@ -42,6 +42,22 @@ class UrlAndInstagramParserTest {
             "https://www.youtube.com/playlist?list=PL999",
             normalizeUrl(normalizeYoutubeUrl("https://youtube.com/playlist?list=PL999&si=123".toHttpUrl())).toString(),
         )
+        assertEquals(
+            "https://www.youtube.com/post/UgkxzYHXN_AZxRuPd_6Rzhco1SIKT3ifYZqj",
+            normalizeUrl(normalizeYoutubeUrl("https://youtube.com/post/UgkxzYHXN_AZxRuPd_6Rzhco1SIKT3ifYZqj?si=abc".toHttpUrl())).toString(),
+        )
+        assertEquals(
+            "https://www.youtube.com/post/UgkxzYHXN_AZxRuPd_6Rzhco1SIKT3ifYZqj",
+            normalizeUrl(normalizeYoutubeUrl("https://www.youtube.com/channel/UC123/community?lb=UgkxzYHXN_AZxRuPd_6Rzhco1SIKT3ifYZqj".toHttpUrl())).toString(),
+        )
+        assertEquals(
+            "https://www.youtube.com/post/UgkxzYHXN_AZxRuPd_6Rzhco1SIKT3ifYZqj",
+            normalizeUrl(normalizeYoutubeUrl("https://www.youtube.com/@creator/posts?lb=UgkxzYHXN_AZxRuPd_6Rzhco1SIKT3ifYZqj".toHttpUrl())).toString(),
+        )
+        assertEquals(
+            "https://www.youtube.com/@creator/posts",
+            normalizeUrl(normalizeYoutubeUrl("https://m.youtube.com/@creator/Posts?si=abc".toHttpUrl())).toString(),
+        )
     }
 
     @Test

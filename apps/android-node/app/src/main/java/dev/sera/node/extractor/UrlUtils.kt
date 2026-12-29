@@ -698,8 +698,10 @@ fun normalizeYoutubeUrl(url: HttpUrl): HttpUrl {
         val id = url.pathSegments.firstOrNull { it.isNotEmpty() }
         if (id != null) return youtubeWatchUrl(id, url)
     }
+    val community = normalizeYoutubeCommunityUrl(url)
+    if (community != null) return community
     val segments = url.pathSegments.filter { it.isNotEmpty() }
-    if (segments.size >= 2 && segments[0] in YOUTUBE_WATCH_PATH_TYPES) {
+    if (segments.size >= 2 && segments[0].lowercase() in YOUTUBE_WATCH_PATH_TYPES) {
         return youtubeWatchUrl(segments[1], url)
     }
     return url.newBuilder()
